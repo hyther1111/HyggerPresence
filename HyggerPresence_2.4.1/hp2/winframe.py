@@ -123,6 +123,11 @@ def apply_native_frame(widget):
         style |= (WS_THICKFRAME | WS_CAPTION | WS_SYSMENU
                   | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN)
         user32.SetWindowLongPtrW(hwnd, GWL_STYLE, style)
+        # Notify Windows that the frame styles changed (required on some builds)
+        try:
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)
+        except Exception:
+            pass
         # ask DWM to keep the native shadow
         try:
             margins = wintypes.MARGINS(1, 1, 1, 1)
@@ -214,22 +219,28 @@ def handle_native_event(widget, event_type, message, title_height=36,
     height = rect.bottom - rect.top
 
     edge = max(4, int(round(border * ratio)))
-    if y < edge and x < edge:
-        return True, HTTOPLEFT
-    if y < edge and x > width - edge:
-        return True, HTTOPRIGHT
-    if y > height - edge and x < edge:
-        return True, HTBOTTOMLEFT
-    if y > height - edge and x > width - edge:
-        return True, HTBOTTOMRIGHT
-    if y < edge:
-        return True, HTTOP
-    if y > height - edge:
-        return True, HTBOTTOM
-    if x < edge:
-        return True, HTLEFT
-    if x > width - edge:
-        return True, HTRIGHT
+    maximised = False
+    try:
+        maximised = bool(handle and user32.IsZoomed(int(handle)))
+    except Exception:
+        maximised = False
+    if not maximised:
+        if y < edge and x < edge:
+            return True, HTTOPLEFT
+        if y < edge and x > width - edge:
+            return True, HTTOPRIGHT
+        if y > height - edge and x < edge:
+            return True, HTBOTTOMLEFT
+        if y > height - edge and x > width - edge:
+            return True, HTBOTTOMRIGHT
+        if y < edge:
+            return True, HTTOP
+        if y > height - edge:
+            return True, HTBOTTOM
+        if x < edge:
+            return True, HTLEFT
+        if x > width - edge:
+            return True, HTRIGHT
 
     title = int(round(title_height * ratio))
     if 0 <= y <= title:

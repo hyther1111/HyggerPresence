@@ -12,7 +12,7 @@ import os
 
 # HP_APP_DIR lets a test build point at another copy of the sources without
 # editing this file, e.g. set HP_APP_DIR=HyggerPresence_2.1.1_pretest
-APP_DIR = Path(SPECPATH) / os.environ.get("HP_APP_DIR", "HyggerPresence_2.4.0")
+APP_DIR = Path(SPECPATH) / os.environ.get("HP_APP_DIR", "HyggerPresence_2.4.1")
 ICON = str(APP_DIR / "icon.ico")
 
 datas = [
@@ -48,7 +48,7 @@ a = Analysis(
     pathex=[str(APP_DIR)],
     binaries=[],
     datas=datas,
-    hiddenimports=["pypresence", "psutil", "hp2.vndb", "hp2.ratings"],
+    hiddenimports=["pypresence", "psutil", "hp2.vndb", "hp2.ratings", "hp2.emulators"],
     hookspath=[],
     runtime_hooks=[],
     excludes=excludes,

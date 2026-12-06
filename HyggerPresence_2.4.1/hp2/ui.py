@@ -49,6 +49,170 @@ from .hotkey import describe, from_qt
 from . import hotkey as hotkey_mod
 from .stats import StatsStore
 from . import store
+from .emulators import (
+    emulator_key_from_exe,
+    emulator_label,
+    entry_emulator_key,
+    inspect_ryujinx_open_files,
+    inspect_ryujinx_pid,
+    is_emulator_entry,
+    is_known_emulator_exe,
+    normalize_title_id,
+    normalize_vita3k_title_id,
+    parse_vita3k_window_title,
+)
+
+EMULATOR_CHOICES = (
+    ("", "None (PC game)"),
+    ("vita3k", "Vita3K (PS Vita)"),
+    ("ryujinx", "Ryujinx (Nintendo Switch)"),
+)
+
+
+def executable_cell_text(game):
+    """Display text for the Library 'Executable' column."""
+    if is_emulator_entry(game):
+        label = emulator_label(entry_emulator_key(game)) or tr("Emulator")
+        tid = (game.get("emulator_title_id") or "").strip()
+        return f"{label} \u00b7 {tid}" if tid else label
+    raw_exe = (game.get("exe") or "").strip()
+    return Path(raw_exe).name if raw_exe else tr("Not linked")
+
+
+def detect_running_vita3k():
+    """Scan currently running Vita3K processes and visible game windows.
+
+    Returns (games, vita3k_exes):
+      games: [{"pid", "exe", "title_id", "game_title", "window_title"}, ...]
+      vita3k_exes: [exe_path, ...] for running Vita3K processes
+    """
+    import psutil
+    from .winapi import enum_windows
+
+    vita_procs = {}
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if emulator_key_from_exe(name) != "vita3k":
+                continue
+            pid = int(proc.info["pid"])
+            try:
+                exe = str(Path(proc.exe()).resolve())
+            except Exception:
+                exe = ""
+            vita_procs[pid] = exe
+        except Exception:
+            continue
+
+    games = []
+    seen_ids = set()
+    if vita_procs:
+        for _hwnd, pid, title, _klass, visible in enum_windows(max_age=0):
+            if not visible or pid not in vita_procs:
+                continue
+            parsed = parse_vita3k_window_title(title)
+            if not parsed:
+                continue
+            tid = parsed["title_id"]
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            games.append({
+                "pid": pid,
+                "exe": vita_procs[pid],
+                "title_id": tid,
+                "game_title": parsed.get("game_title") or "",
+                "window_title": title,
+            })
+    exes = [e for e in vita_procs.values() if e]
+    return games, exes
+
+
+def detect_running_ryujinx():
+    """Scan currently running Ryujinx processes and active game handles.
+
+    Returns (games, ryujinx_exes):
+      games: [{"pid", "exe", "title_id", "game_title", "rom_path"}, ...]
+      ryujinx_exes: [exe_path, ...] for running Ryujinx processes
+    """
+    import psutil
+    from .winapi import process_open_files
+
+    ryu_procs = {}
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if emulator_key_from_exe(name) != "ryujinx":
+                continue
+            pid = int(proc.info["pid"])
+            try:
+                exe = str(Path(proc.exe()).resolve())
+            except Exception:
+                exe = ""
+            ryu_procs[pid] = exe
+        except Exception:
+            continue
+
+    games = []
+    seen_ids = set()
+    for pid, exe in ryu_procs.items():
+        info = inspect_ryujinx_pid(pid, exe_path=exe)
+        rom_path = ""
+        if info is None:
+            # Fallback if file logging is disabled in Ryujinx
+            opened = process_open_files(pid, max_age=0)
+            info = inspect_ryujinx_open_files(opened)
+            if info:
+                rom_path = info.get("rom_path") or ""
+        else:
+            # One-shot check on user click to capture .nsp/.xci path for Start button
+            opened = process_open_files(pid, max_age=0)
+            open_info = inspect_ryujinx_open_files(opened)
+            if open_info:
+                rom_path = open_info.get("rom_path") or ""
+        if not info:
+            continue
+        tid = info["title_id"]
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        games.append({
+            "pid": pid,
+            "exe": exe,
+            "title_id": tid,
+            "game_title": info.get("game_title") or "",
+            "rom_path": rom_path,
+        })
+    exes = [e for e in ryu_procs.values() if e]
+    return games, exes
+
+
+def detect_running_emulator(emu_key):
+    """Dispatch running-game detection for the selected emulator."""
+    key = (emu_key or "").strip().lower()
+    if key == "vita3k":
+        return detect_running_vita3k()
+    if key == "ryujinx":
+        return detect_running_ryujinx()
+    return [], []
+
+
+def _emulator_tid_placeholder(emu_key):
+    if emu_key == "ryujinx":
+        return "0100CA7025EB0000"
+    return "PCSG00181"
+
+
+def _emulator_tid_hint(emu_key):
+    if emu_key == "ryujinx":
+        return tr(
+            "Matches the exact 16-character Switch Title ID (e.g. 0100CA7025EB0000) "
+            "while the game is running. Menu screens are ignored."
+        )
+    return tr(
+        "Matches the exact PS Vita Title ID (e.g. PCSG00181) while the game is running. "
+        "Menu and loading screens are ignored."
+    )
 
 def _as_point(value):
     """Qt gives QPointF; accept a plain QPoint too (tests / other wrappers)."""
@@ -781,12 +945,14 @@ class TitleBar(QWidget):
 
         self.icon_label = QLabel()
         self.icon_label.setFixedSize(18, 18)
+        self.icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         row.addWidget(self.icon_label)
         self.title = QLabel("Hygger Presence")
         self.title.setObjectName("h2")
         # the first glyph was clipped: give the label a little breathing room
         self.title.setContentsMargins(3, 0, 0, 0)
         self.title.setIndent(0)
+        self.title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         row.addWidget(self.title)
         row.addStretch(1)
 
@@ -834,18 +1000,17 @@ class TitleBar(QWidget):
         self.refresh_caption_icons()
 
     def mousePressEvent(self, event):
-        if getattr(self._window, "native_snap", False):
-            super().mousePressEvent(event)
-            return
         if event.button() == Qt.LeftButton:
+            if getattr(self._window, "native_snap", False):
+                wh = self._window.windowHandle()
+                if wh is not None and wh.startSystemMove():
+                    event.accept()
+                    return
             self._drag = _as_point(event.globalPosition()) - self._window.frameGeometry().topLeft()
             self._was_maximized = self._window.isMaximized()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if getattr(self._window, "native_snap", False):
-            super().mouseMoveEvent(event)
-            return
         if self._drag and event.buttons() & Qt.LeftButton:
             if self._was_maximized:
                 # restore to the size the window had before it was maximised and
@@ -886,7 +1051,7 @@ class TitleBar(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if getattr(self._window, "native_snap", False):
+        if self._drag is None:
             super().mouseReleaseEvent(event)
             return
         if self._window.snap_preview_visible():
@@ -899,10 +1064,10 @@ class TitleBar(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
-        if getattr(self._window, "native_snap", False):
-            super().mouseDoubleClickEvent(event)
+        if event.button() == Qt.LeftButton:
+            self._toggle_max()
+            event.accept()
             return
-        self._toggle_max()
         super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, event):
@@ -2080,7 +2245,7 @@ class LibraryPage(Page):
                     continue
             blob = " ".join(str(game.get(key, "")) for key in
                             ("original", "title", "romanized", "developer", "year",
-                             "vndb_id", "exe")).lower()
+                             "vndb_id", "exe", "emulator", "emulator_title_id")).lower()
             if needle and needle not in blob:
                 continue
             games.append(game)
@@ -2112,7 +2277,7 @@ class LibraryPage(Page):
             if self.engine.game is game:
                 total = self.engine.total_seconds     # includes the open stretch
             raw_exe = (game.get("exe") or "").strip()
-            exe_cell = Path(raw_exe).name if raw_exe else tr("Not linked")
+            exe_cell = executable_cell_text(game)
             cells = (self.display_title(game), format_time(total),
                      self.last_read_text(game), exe_cell)
             is_manual = bool(game.get("manual", True))
@@ -2202,7 +2367,18 @@ class LibraryPage(Page):
             return
         if launcher is None:
             try:
-                subprocess.Popen([str(exe)], cwd=str(exe.parent))
+                cmd = [str(exe)]
+                if is_emulator_entry(game):
+                    emu = entry_emulator_key(game)
+                    if emu == "vita3k":
+                        tid = normalize_vita3k_title_id(game.get("emulator_title_id") or "")
+                        if tid:
+                            cmd.extend(["-r", tid])
+                    elif emu == "ryujinx":
+                        rom = (game.get("emulator_rom_path") or "").strip()
+                        if rom and Path(rom).exists():
+                            cmd.append(rom)
+                subprocess.Popen(cmd, cwd=str(exe.parent))
             except OSError as error:
                 QMessageBox.warning(self, "Start", "Failed:\n%s" % error)
             return
@@ -2917,7 +3093,7 @@ def menu_qss(window):
     values = dict(getattr(window, "palette", None) or {})
     values.setdefault("menuarrow", menu_arrow_icon_path())
     return MENU_QSS % values
-APP_VERSION = "2.4.0"          # shown in Settings -> Updates and used by the update check
+APP_VERSION = "2.4.1"          # shown in Settings -> Updates and used by the update check
 
 CHART_COLOURS = ("#e64980", "#f0a020", "#4d5bf0", "#2fa8f0", "#7ad1c8",
                  "#c9a227", "#ef6b3a", "#e0413a", "#8f6fe8", "#3ba55d",
@@ -9448,8 +9624,37 @@ class GameEditorDialog(QDialog):
         exe_row.addWidget(browse)
         form.addLayout(exe_row, 2, 1, 1, 2)
 
+        # Emulator dropdown + aligned Title ID row
+        self._detected_rom_path = (game.get("emulator_rom_path") or "").strip()
+        form.addWidget(field_label("Emulator"), 3, 0)
+        self.emu_combo = QComboBox()
+        for key, label in EMULATOR_CHOICES:
+            self.emu_combo.addItem(tr(label), key)
+        cur_emu = entry_emulator_key(game) if is_emulator_entry(game) else ""
+        emu_idx = self.emu_combo.findData(cur_emu)
+        self.emu_combo.setCurrentIndex(emu_idx if emu_idx >= 0 else 0)
+        form.addWidget(self.emu_combo, 3, 1, 1, 2)
+
+        self.emu_label = field_label("Title ID")
+        form.addWidget(self.emu_label, 4, 0)
+        self.emu_row_widget = QWidget()
+        self.emu_row_widget.setStyleSheet("background:transparent;")
+        emu_row = QHBoxLayout(self.emu_row_widget)
+        emu_row.setContentsMargins(0, 0, 0, 0)
+        emu_row.setSpacing(8)
+        self.emu_tid_edit = QLineEdit(game.get("emulator_title_id") or "")
+        emu_row.addWidget(self.emu_tid_edit, 1)
+        self.emu_detect_btn = QPushButton(tr("Detect running\u2026"))
+        self.emu_detect_btn.setAutoDefault(False)
+        self.emu_detect_btn.clicked.connect(self._detect_emulator)
+        emu_row.addWidget(self.emu_detect_btn)
+        form.addWidget(self.emu_row_widget, 4, 1, 1, 2)
+        self.exe_edit.textChanged.connect(self._on_exe_changed)
+        self.emu_combo.currentIndexChanged.connect(self._sync_emulator_fields)
+        self._sync_emulator_fields()
+
         from .core import format_time
-        form.addWidget(field_label("Total time"), 3, 0)
+        form.addWidget(field_label("Total time"), 5, 0)
         time_row = QHBoxLayout()
         time_row.setSpacing(10)
         self.time_edit = QLineEdit(format_time(game.get("total_seconds", 0)))
@@ -9459,12 +9664,12 @@ class GameEditorDialog(QDialog):
         cur_time = QLabel(tr("Current: %s") % format_time(game.get("total_seconds", 0)))
         cur_time.setObjectName("sub")
         time_row.addWidget(cur_time)
-        form.addLayout(time_row, 3, 1, 1, 2)
+        form.addLayout(time_row, 5, 1, 1, 2)
 
-        form.addWidget(field_label("VNDB ID / link"), 4, 0)
+        form.addWidget(field_label("VNDB ID / link"), 6, 0)
         self.vndb_edit = QLineEdit(game.get("vndb_id") or "")
         self.vndb_edit.setPlaceholderText("v64038 or https://vndb.org/v64038")
-        form.addWidget(self.vndb_edit, 4, 1)
+        form.addWidget(self.vndb_edit, 6, 1)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
@@ -9484,7 +9689,7 @@ class GameEditorDialog(QDialog):
         cover_button.setAutoDefault(False)
         cover_button.clicked.connect(self._pick_cover)
         btn_row.addWidget(cover_button)
-        form.addLayout(btn_row, 4, 2)
+        form.addLayout(btn_row, 6, 2)
 
         src_row = QHBoxLayout()
         src_row.setSpacing(16)
@@ -9497,12 +9702,12 @@ class GameEditorDialog(QDialog):
         self.vndb_list_box.toggled.connect(self._refresh_summary)
         src_row.addWidget(self.vndb_list_box)
         src_row.addStretch(1)
-        form.addLayout(src_row, 5, 1, 1, 2)
+        form.addLayout(src_row, 7, 1, 1, 2)
 
         # Collapsible Advanced fields on a transparent background (no dark box)
         self.adv_toggle = QCheckBox(tr("Show advanced fields (extra processes, Bangumi / EGS IDs)"))
         self.adv_toggle.setChecked(False)
-        form.addWidget(self.adv_toggle, 6, 1, 1, 2)
+        form.addWidget(self.adv_toggle, 8, 1, 1, 2)
 
         self.adv_panel = QWidget()
         self.adv_panel.setObjectName("transparentpanel")
@@ -9531,7 +9736,7 @@ class GameEditorDialog(QDialog):
         adv_grid.addLayout(id_row, 1, 1)
         self.adv_panel.setVisible(False)
         self.adv_toggle.toggled.connect(self.adv_panel.setVisible)
-        form.addWidget(self.adv_panel, 7, 0, 1, 3)
+        form.addWidget(self.adv_panel, 9, 0, 1, 3)
 
         details_box.addLayout(form)
         body.addWidget(details_card)
@@ -9772,12 +9977,94 @@ class GameEditorDialog(QDialog):
         self._refresh_summary()
         self._refresh_cover()
 
+    def _on_exe_changed(self, text):
+        emu = emulator_key_from_exe(text)
+        if emu:
+            idx = self.emu_combo.findData(emu)
+            if idx >= 0 and self.emu_combo.currentIndex() != idx:
+                self.emu_combo.setCurrentIndex(idx)
+
+    def _sync_emulator_fields(self, *_args):
+        emu = (self.emu_combo.currentData() or "").strip()
+        show = bool(emu)
+        self.emu_label.setVisible(show)
+        self.emu_row_widget.setVisible(show)
+        if emu:
+            self.emu_tid_edit.setPlaceholderText(_emulator_tid_placeholder(emu))
+
+    def _detect_emulator(self):
+        emu = (self.emu_combo.currentData() or "").strip()
+        if not emu:
+            return
+        emu_name = emulator_label(emu) or emu
+        games, exes = detect_running_emulator(emu)
+        if not games:
+            if exes:
+                if not self.exe_edit.text().strip():
+                    self.exe_edit.setText(exes[0])
+                QMessageBox.information(
+                    self, tr("Detect running emulator"),
+                    tr("%s is running, but no game is started yet.\n\n"
+                       "Launch the game inside %s first, then click Detect again "
+                       "(or type its Title ID manually).") % (emu_name, emu_name),
+                )
+            else:
+                QMessageBox.information(
+                    self, tr("Detect running emulator"),
+                    tr("No running %s process was found.\n\n"
+                       "Start the game in %s first, or type its Title ID manually.") % (emu_name, emu_name),
+                )
+            return
+        picked = games[0]
+        if len(games) > 1:
+            labels = [
+                f"{g['title_id']} \u2014 {g['game_title']}" if g["game_title"] else g["title_id"]
+                for g in games
+            ]
+            choice, ok = QInputDialog.getItem(
+                self, tr("Detect running emulator"),
+                tr("Pick the running %s game:") % emu_name, labels, 0, False,
+            )
+            if not ok:
+                return
+            picked = games[labels.index(choice)]
+        if picked.get("exe"):
+            self.exe_edit.setText(picked["exe"])
+        self.emu_tid_edit.setText(picked["title_id"])
+        if picked.get("rom_path"):
+            self._detected_rom_path = picked["rom_path"]
+        self._sync_emulator_fields()
+
     def _save(self):
         from .core import parse_time_input
+        exe_text = self.exe_edit.text().strip()
+        emu = (self.emu_combo.currentData() or "").strip() or emulator_key_from_exe(exe_text)
+        raw_tid = self.emu_tid_edit.text().strip()
+        if emu:
+            tid = normalize_title_id(emu, raw_tid)
+            if not tid:
+                emu_name = emulator_label(emu) or emu
+                example = _emulator_tid_placeholder(emu)
+                QMessageBox.warning(
+                    self, tr("Game Details"),
+                    tr("Enter a valid %s Title ID (e.g. %s), or start the game and click Detect.")
+                    % (emu_name, example),
+                )
+                return
+            self.game["emulator"] = emu
+            self.game["emulator_title_id"] = tid
+            if emu == "ryujinx" and self._detected_rom_path:
+                self.game["emulator_rom_path"] = self._detected_rom_path
+            elif emu != "ryujinx":
+                self.game.pop("emulator_rom_path", None)
+        else:
+            self.game.pop("emulator", None)
+            self.game.pop("emulator_title_id", None)
+            self.game.pop("emulator_rom_path", None)
         self.game["original"] = self.title_edit.text().strip()
         self.game["title"] = self.game["original"]
         self.game["romanized"] = self.romanised_edit.text().strip()
-        self.game["exe"] = self.exe_edit.text().strip()
+        self.game["exe"] = exe_text
         raw_vndb = (self.vndb_edit.text() or "").strip()
         m = re.search(r"(v\d+)", raw_vndb, re.I)
         self.game["vndb_id"] = m.group(1).lower() if m else raw_vndb
@@ -9967,6 +10254,10 @@ class SessionsDialog(QDialog):
 
 
 
+class _AddGameSignals(QObject):
+    done = Signal(int, str, str, object)
+
+
 class AddGameDialog(QDialog):
     """Add a game by executable + VNDB search (or link/ID) + optional playtime."""
 
@@ -9975,6 +10266,8 @@ class AddGameDialog(QDialog):
         self.window = window
         self.game = None
         self._req_id = 0
+        self._add_req_id = 0
+        self._adding = False
         self.setWindowTitle(tr("Add game"))
         self.setMinimumWidth(600)
         outer = QVBoxLayout(self)
@@ -9999,8 +10292,36 @@ class AddGameDialog(QDialog):
         form.addWidget(browse, 0, 2)
         help_label("Select the .exe file you launch to play the game.", 1)
 
-        search_enabled = bool(((window.config or {}).get("vndb") or {}).get("enable_search", True))
+        self._detected_rom_path = ""
         row_idx = 2
+        form.addWidget(QLabel(tr("Emulator")), row_idx, 0)
+        self.emu_combo = QComboBox()
+        for key, label in EMULATOR_CHOICES:
+            self.emu_combo.addItem(tr(label), key)
+        form.addWidget(self.emu_combo, row_idx, 1, 1, 2)
+        row_idx += 1
+
+        self.emu_tid_label = QLabel(tr("Title ID"))
+        self.emu_tid_edit = QLineEdit()
+        self.emu_detect_btn = QPushButton(tr("Detect running\u2026"))
+        self.emu_detect_btn.setAutoDefault(False)
+        self.emu_detect_btn.clicked.connect(self._detect_emulator)
+        form.addWidget(self.emu_tid_label, row_idx, 0)
+        form.addWidget(self.emu_tid_edit, row_idx, 1)
+        form.addWidget(self.emu_detect_btn, row_idx, 2)
+        row_idx += 1
+
+        self.emu_hint = QLabel("")
+        self.emu_hint.setObjectName("help")
+        self.emu_hint.setWordWrap(True)
+        form.addWidget(self.emu_hint, row_idx, 1, 1, 2)
+        row_idx += 1
+
+        self.emu_combo.currentIndexChanged.connect(self._sync_emulator_fields)
+        self.exe_edit.textChanged.connect(self._on_exe_changed)
+        self._sync_emulator_fields()
+
+        search_enabled = bool(((window.config or {}).get("vndb") or {}).get("enable_search", True))
         if search_enabled:
             form.addWidget(QLabel(tr("Search VNDB")), row_idx, 0)
             self.search_edit = QLineEdit()
@@ -10063,29 +10384,98 @@ class AddGameDialog(QDialog):
         outer.addLayout(form)
 
         buttons = QHBoxLayout()
+        self.add_status = QLabel("")
+        self.add_status.setObjectName("sub")
+        self.add_status.hide()
+        buttons.addWidget(self.add_status)
         buttons.addStretch(1)
-        cancel = QPushButton(tr("Cancel"))
-        cancel.setAutoDefault(False)
-        cancel.clicked.connect(self.reject)
+        self.cancel_btn = QPushButton(tr("Cancel"))
+        self.cancel_btn.setAutoDefault(False)
+        self.cancel_btn.clicked.connect(self.reject)
         self.add_btn = QPushButton(tr("Add"))
         self.add_btn.setObjectName("primary")
         self.add_btn.setAutoDefault(False)
         self.add_btn.setDefault(False)
         self.add_btn.clicked.connect(self._add)
-        buttons.addWidget(cancel)
+        buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.add_btn)
         outer.addLayout(buttons)
 
         self._search_signals = VndbSearchSignals(self)
         self._search_signals.done.connect(self._on_search_results)
+        self._add_signals = _AddGameSignals(self)
+        self._add_signals.done.connect(self._on_add_fetched)
+
+    def _on_exe_changed(self, text):
+        emu = emulator_key_from_exe(text)
+        if emu:
+            idx = self.emu_combo.findData(emu)
+            if idx >= 0 and self.emu_combo.currentIndex() != idx:
+                self.emu_combo.setCurrentIndex(idx)
+
+    def _sync_emulator_fields(self, *_args):
+        emu = (self.emu_combo.currentData() or "").strip()
+        show = bool(emu)
+        for w in (self.emu_tid_label, self.emu_tid_edit, self.emu_detect_btn, self.emu_hint):
+            w.setVisible(show)
+        if emu:
+            self.emu_tid_edit.setPlaceholderText(_emulator_tid_placeholder(emu))
+            self.emu_hint.setText(_emulator_tid_hint(emu))
+
+    def _detect_emulator(self):
+        emu = (self.emu_combo.currentData() or "").strip()
+        if not emu:
+            return
+        emu_name = emulator_label(emu) or emu
+        games, exes = detect_running_emulator(emu)
+        if not games:
+            if exes:
+                if not self.exe_edit.text().strip():
+                    self.exe_edit.setText(exes[0])
+                QMessageBox.information(
+                    self, tr("Detect running emulator"),
+                    tr("%s is running, but no game is started yet.\n\n"
+                       "Launch the game inside %s first, then click Detect again "
+                       "(or type its Title ID manually).") % (emu_name, emu_name),
+                )
+            else:
+                QMessageBox.information(
+                    self, tr("Detect running emulator"),
+                    tr("No running %s process was found.\n\n"
+                       "Start the game in %s first, or type its Title ID manually.") % (emu_name, emu_name),
+                )
+            return
+        picked = games[0]
+        if len(games) > 1:
+            labels = [
+                f"{g['title_id']} \u2014 {g['game_title']}" if g["game_title"] else g["title_id"]
+                for g in games
+            ]
+            choice, ok = QInputDialog.getItem(
+                self, tr("Detect running emulator"),
+                tr("Pick the running %s game:") % emu_name, labels, 0, False,
+            )
+            if not ok:
+                return
+            picked = games[labels.index(choice)]
+        if picked.get("exe"):
+            self.exe_edit.setText(picked["exe"])
+        self.emu_tid_edit.setText(picked["title_id"])
+        if picked.get("rom_path"):
+            self._detected_rom_path = picked["rom_path"]
+        if self.search_edit is not None and picked.get("game_title") and not self.search_edit.text().strip():
+            self.search_edit.setText(picked["game_title"])
 
     def _browse(self):
         from PySide6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getOpenFileName(self, tr("Select game executable"), "",
                                               "Executable (*.exe)")
         if path:
-            self.exe_edit.setText(str(Path(path).resolve()))
-            if self.search_edit is not None and not self.search_edit.text().strip():
+            resolved = str(Path(path).resolve())
+            self.exe_edit.setText(resolved)
+            if (self.search_edit is not None
+                    and not self.search_edit.text().strip()
+                    and not is_known_emulator_exe(resolved)):
                 self.search_edit.setText(Path(path).stem)
 
     def _search_vndb(self):
@@ -10139,28 +10529,80 @@ class AddGameDialog(QDialog):
         if info.get("id"):
             self.vndb_edit.setText(info["id"])
 
+    def reject(self):
+        self._add_req_id += 1
+        self._adding = False
+        super().reject()
+
+    def _set_adding_state(self, busy):
+        self._adding = bool(busy)
+        self.add_btn.setEnabled(not busy)
+        self.add_btn.setText(tr("Adding\u2026") if busy else tr("Add"))
+        for w in (self.exe_edit, self.vndb_edit, self.time_edit, self.proc_edit,
+                  self.emu_combo, self.emu_tid_edit, self.emu_detect_btn):
+            w.setEnabled(not busy)
+        if self.search_edit is not None:
+            self.search_edit.setEnabled(not busy)
+            self.search_btn.setEnabled(not busy)
+        if busy:
+            self.add_status.setText(tr("Fetching metadata & ratings\u2026"))
+            self.add_status.show()
+        else:
+            self.add_status.setText("")
+            self.add_status.hide()
+
     def _add(self):
-        from .core import parse_time_input
+        if self._adding:
+            return
         exe = self.exe_edit.text().strip()
         if not exe or not Path(exe).exists():
             QMessageBox.warning(self, tr("Add game"), tr("Pick an existing .exe first."))
             return
+        emu = (self.emu_combo.currentData() or "").strip() or emulator_key_from_exe(exe)
+        if emu:
+            tid = normalize_title_id(emu, self.emu_tid_edit.text())
+            if not tid:
+                emu_name = emulator_label(emu) or emu
+                example = _emulator_tid_placeholder(emu)
+                QMessageBox.warning(
+                    self, tr("Add game"),
+                    tr("Enter a valid %s Title ID (e.g. %s), or start the game and click Detect.")
+                    % (emu_name, example),
+                )
+                return
         match = re.search(r"(v\d+)", self.vndb_edit.text() or "", re.I)
         if not match:
             QMessageBox.warning(self, tr("Add game"),
                                 tr("Enter a VNDB ID (e.g. v64038) or pick a game from VNDB search."))
             return
         vndb_id = match.group(1).lower()
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            info = self.window.app.fetch_game_ratings(
-                {"vndb_id": vndb_id}, skip_egs_if_blocked=True)
-        finally:
-            QApplication.restoreOverrideCursor()
+        self._add_req_id += 1
+        rid = self._add_req_id
+        self._set_adding_state(True)
+        app = self.window.app
+        signals = self._add_signals
+
+        def worker():
+            try:
+                info = app.fetch_game_ratings({"vndb_id": vndb_id}, skip_egs_if_blocked=True)
+            except Exception:
+                info = None
+            try:
+                signals.done.emit(rid, exe, vndb_id, info)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_add_fetched(self, rid, exe, vndb_id, info):
+        if rid != self._add_req_id:
+            return
+        self._set_adding_state(False)
         if not info or not info.get("id"):
             QMessageBox.warning(self, tr("Add game"),
                                 tr("Could not fetch that VN from VNDB (network?)."))
             return
+        from .core import parse_time_input
         self.game = {
             "exe": exe, "vndb_id": vndb_id,
             "title": info.get("title") or Path(exe).stem,
@@ -10188,6 +10630,14 @@ class AddGameDialog(QDialog):
                               (self.proc_edit.text() or "").split(",") if name.strip()],
             "total_seconds": parse_time_input(self.time_edit.text()),
         }
+        emu = (self.emu_combo.currentData() or "").strip() or emulator_key_from_exe(exe)
+        if emu:
+            tid = normalize_title_id(emu, self.emu_tid_edit.text())
+            if tid:
+                self.game["emulator"] = emu
+                self.game["emulator_title_id"] = tid
+                if emu == "ryujinx" and self._detected_rom_path:
+                    self.game["emulator_rom_path"] = self._detected_rom_path
         self.accept()
 
 
@@ -10892,7 +11342,7 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         self._focus_bridge.fired.connect(self._focus_changed)
         self._focus_timer = QTimer(self)
         self._focus_timer.setSingleShot(True)
-        self._focus_timer.setInterval(120)
+        self._focus_timer.setInterval(60)
         self._focus_timer.timeout.connect(self.tick)
         try:
             self.engine.start_focus_hook(self._focus_bridge.fired.emit)

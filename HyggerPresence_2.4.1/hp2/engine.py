@@ -17,7 +17,8 @@ from pathlib import Path
 
 from .core import format_time, debug_log, SMART_TIME_FORMAT
 from .detector import DetectorMixin
-from .winapi import snapshot_processes, wait_for_process_exit
+from .emulators import is_emulator_entry, is_known_emulator_exe
+from .winapi import effective_idle_seconds, snapshot_processes, wait_for_process_exit
 
 MAX_LINE = 128
 RPC_CALL_TIMEOUT = 10.0      # a single Discord call may not take longer
@@ -27,6 +28,7 @@ KEEPALIVE = 20.0            # Discord allows 5 updates / 20 s; 3 of them as keep
 # own exe, or a slow Toolhelp snapshot, is back a moment later, and clearing on
 # the first miss made the Discord card vanish for no reason.
 MISSING_GRACE = 2.0
+EMULATOR_MISSING_GRACE = 0.5  # emulator games don't swap exes on close; clear promptly
 # Startup repairs a total that fell behind stats.db, but a card handover can add
 # a fraction *after* that repair (the old process writes its last second while
 # the new one has already healed), which left the two displays up to a second
@@ -177,7 +179,18 @@ class Engine(DetectorMixin):
             force = True
         if not force and self._scan_cache_game is not None and \
                 (now - self._scan_cache_time) < SCAN_INTERVAL:
-            return self._scan_cache_game, self._scan_cache_pids
+            if is_emulator_entry(self._scan_cache_game):
+                # Re-verify the emulator game is still actively running (window/ROM
+                # still open), so closing a game inside an emulator clears on the
+                # very next tick instead of waiting out SCAN_INTERVAL (3 s).
+                still_active = any(
+                    self._emulator_score_for_pid(self._scan_cache_game, pid)[0] > 0
+                    for pid in (self._scan_cache_pids or ())
+                )
+                if still_active:
+                    return self._scan_cache_game, self._scan_cache_pids
+            else:
+                return self._scan_cache_game, self._scan_cache_pids
         game, pids = self.find_active_game()
         self._scan_cache_game, self._scan_cache_pids = game, pids
         self._scan_cache_time = now
@@ -263,8 +276,7 @@ class Engine(DetectorMixin):
         if self._reading_start is None:
             return 0.0
         if (self.status if status is None else status) == "Idle":
-            from .winapi import get_idle_seconds
-            return max(0.0, (now - get_idle_seconds()) - self._reading_start)
+            return max(0.0, (now - effective_idle_seconds()) - self._reading_start)
         return max(0.0, now - self._reading_start)
 
     def sample_clock(self, now=None):
@@ -356,7 +368,7 @@ class Engine(DetectorMixin):
         Games that hand over to a launcher (sayagatari_chs.exe -> SiglusEngine.exe)
         are only found by the folder rule.
         """
-        if not name:
+        if not name or is_emulator_entry(game) or self._is_blocked_emulator_exe(game):
             return False
         lowered = str(name).lower()
         if lowered in self._names_of(game):
@@ -429,6 +441,11 @@ class Engine(DetectorMixin):
         names_now = {name for _pid, _ppid, name in rows if name}
         alive = []
         for game in self.games:
+            if is_emulator_entry(game) or self._is_blocked_emulator_exe(game):
+                if self.pids_for_game(game):
+                    hit = Path(game.get("exe", "")).name or game.get("title", "")
+                    alive.append((game, hit))
+                continue
             names = self._names_of(game)
             hit = next((name for name in names if name in names_now), "")
             if not hit:
@@ -466,6 +483,8 @@ class Engine(DetectorMixin):
                 path = None
         except Exception:
             return None
+        if is_known_emulator_exe(name):
+            return self.emulator_game_for_pid(pid, name)
         for game in self.games:
             if self.process_matches(game, name, path):
                 return game
@@ -489,6 +508,8 @@ class Engine(DetectorMixin):
                 path = None
         except Exception:
             return None
+        if is_known_emulator_exe(name):
+            return self.emulator_game_for_pid(pid, name)
         for game in self.games:
             if self.process_matches(game, name, path):
                 return game
@@ -500,8 +521,7 @@ class Engine(DetectorMixin):
         focus, why = self.resolve_focus(game, pids)
         if focus == "paused":
             return "Paused"
-        from .winapi import get_idle_seconds
-        if get_idle_seconds() >= self.idle_seconds:
+        if effective_idle_seconds() >= self.idle_seconds:
             return "Idle"
         return "Reading"
 
@@ -778,6 +798,8 @@ class Engine(DetectorMixin):
         """True when both entries are the same game (e.g. launcher -> engine)."""
         if not first or not second:
             return False
+        if is_emulator_entry(first) or is_emulator_entry(second):
+            return self._game_key(first) == self._game_key(second)
         title_a = (first.get("original") or first.get("title") or "").strip()
         title_b = (second.get("original") or second.get("title") or "").strip()
         if title_a and title_a == title_b:
@@ -814,7 +836,8 @@ class Engine(DetectorMixin):
     def _game_key(game):
         """Stable identity of a game for session bookkeeping."""
         return (game.get("exe") or "", game.get("vndb_id") or "",
-                game.get("title") or game.get("original") or "")
+                game.get("title") or game.get("original") or "",
+                game.get("emulator_title_id") or "")
 
     def _apply_clock(self, game, status, now):
         """Move the session clock to `game`, banking what the last one earned.
@@ -894,8 +917,7 @@ class Engine(DetectorMixin):
             # 1.x: the clock stops at the last real input, not at the moment
             # we noticed the user was away, so AFK time never reaches the
             # session, the total or stats.db.
-            from .winapi import get_idle_seconds
-            stop = max(start, now - float(get_idle_seconds()))
+            stop = max(start, now - float(effective_idle_seconds()))
         segment = max(0.0, stop - start)
         self._session_accumulated += segment
         self._reading_start = None
@@ -1179,12 +1201,14 @@ class Engine(DetectorMixin):
                     now = time.time()
                     if self._missing_since is None:
                         self._missing_since = now
-                    if now - self._missing_since < MISSING_GRACE:
+                    grace = (EMULATOR_MISSING_GRACE
+                             if is_emulator_entry(self.game) else MISSING_GRACE)
+                    if now - self._missing_since < grace:
                         # a single snapshot without the game proves nothing: a
                         # game that swapped its exe is back within a few hundred
                         # milliseconds, and clearing here wiped the card
                         debug_log("game missing for %.1fs, waiting for %.1fs"
-                                  % (now - self._missing_since, MISSING_GRACE))
+                                  % (now - self._missing_since, grace))
                         return
                     folder = self._folder_of(self.game)
                     title = (self.game.get("original")
@@ -1210,7 +1234,7 @@ class Engine(DetectorMixin):
             if self.pinned_exe:
                 pinned = next((g for g in self.games
                                if g.get("exe") == self.pinned_exe), None)
-                pinned_pids = self.pids_for_exe(self.pinned_exe)
+                pinned_pids = self.pids_for_game(pinned) if pinned is not None else set()
                 if pinned is not None and pinned_pids:
                     game, pids = pinned, pinned_pids
                 else:
@@ -1218,7 +1242,7 @@ class Engine(DetectorMixin):
             else:
                 focused = self._focused_library_game()
                 if focused is not None and focused is not game:
-                    focused_pids = self.pids_for_exe(focused.get("exe"))
+                    focused_pids = self.pids_for_game(focused)
                     if focused_pids:
                         game, pids = focused, focused_pids
                 elif focused is None and self.game is not None:
@@ -1239,7 +1263,8 @@ class Engine(DetectorMixin):
             self.total_seconds = (float(game.get("total_seconds", 0) or 0.0)
                                   + current)
             self.game = game
-            identity = (game.get("exe"), game.get("vndb_id"))
+            identity = (game.get("exe"), game.get("vndb_id"),
+                        game.get("emulator_title_id") or "")
             # A status change has to survive a moment before it reaches Discord:
             # focus flapping used to push Reading/Paused/Reading in a second and
             # burn the whole 5-per-20s budget.
@@ -1741,14 +1766,18 @@ class Engine(DetectorMixin):
                                            wintypes.DWORD, wintypes.DWORD)
             callback = proc_type(timer_proc)
             self._hook_callback = callback        # keep alive
-            flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            # Do NOT skip own process on EVENT_SYSTEM_FOREGROUND: clicking directly
+            # onto Hygger Presence's own window is a real focus change (Reading -> Paused)
+            # and must fire immediately instead of waiting for the 1 s poll timer.
+            fg_flags = WINEVENT_OUTOFCONTEXT
+            show_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
             hook = user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                          0, callback, 0, 0, flags)
+                                          0, callback, 0, 0, fg_flags)
             # A game that starts in the background (windowed launcher, another
             # monitor) never takes the foreground, so also listen for windows
             # appearing: this is what lets the idle tick go from 1 s to 10 s.
             self._hook_show = user32.SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
-                                                     0, callback, 0, 0, flags)
+                                                     0, callback, 0, 0, show_flags)
             if not hook and not self._hook_show:
                 return
             try:

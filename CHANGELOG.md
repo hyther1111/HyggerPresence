@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.4.1 - 2026-12-06
+
+**In short:** Zero-false-positive console emulator support for **Vita3K** and **Ryujinx / Ryubing**, controller-aware idle detection (XInput + DirectInput/HID), non-blocking **Add game** metadata fetching, and instant left-click focus switching.
+
+### Added
+- **Console emulator detection (`hp2/emulators.py`):**
+  - **Vita3K (PS Vita):** Matches running games strictly by the exact 9-character PS Vita Title ID (e.g. `PCSG00181`, `PCSE00400`) in visible Vita3K game windows. Menu screens (`Vita3K v…`), loading screens (`Please wait, loading…`), and hidden/internal windows are ignored. Focusing Vita3K's launcher/settings window while a game is open cleanly pauses the timer without flickering through *Waiting for a game*.
+  - **Ryujinx / Ryubing (Nintendo Switch):** Matches running games strictly by the exact 16-character Switch Title ID (e.g. `0100CA7025EB0000`) via an incremental, ~0.03 ms log-file state reader (`inspect_ryujinx_pid`) that tracks `Application Loaded`, `Emulation Pause` / `Resume`, and `Action → Stop Emulation` (`ReloadConfig` / `ServiceNv Close` / GPU flush) with ~0% idle CPU usage and zero false positives on the game list.
+  - **Emulator dropdown & 1-click detection (`Add game` & `Game Details`):** Added a scalable **Emulator** dropdown (`None (PC game)`, `Vita3K (PS Vita)`, `Ryujinx (Nintendo Switch)`) with a **Title ID** field and **Detect running…** button. Selecting `Vita3K.exe` or `Ryujinx.exe` / `Ryubing.exe` auto-selects the matching emulator; **Detect running…** auto-fills the `.exe`, Title ID, VNDB search query, and (for Ryujinx) ROM path.
+  - **Direct emulator launching:** Library **Start** launches Vita3K entries with `Vita3K.exe -r <TitleID>` and Ryujinx entries with `Ryujinx.exe "<rom_path>"` (when captured). Library **Executable** column displays `Vita3K · PCSG00181` / `Ryujinx · 0100…`.
+  - **Plain-exe false-positive guard:** Library entries pointing directly at a known emulator `.exe` without an emulator Title ID are blocked from bare-exe matching so opening an emulator's game list never counts playtime.
+- **Controller-aware idle detection (`hp2/winapi.py`):**
+  - Added `gamepad_idle_seconds()` and `effective_idle_seconds()` using Windows **XInput** (`XInputGetState` with `dwPacketNumber` tracking) plus a low-overhead **DirectInput/HID** fallback (`winmm.joyGetPosEx`), preventing false `Idle` states when playing with a controller.
+- **Translations:** Added full `en`, `zh_TW`, and `zh_CN` translations for all emulator UI strings and dialogs.
+
+### Changed
+- **Non-blocking Add game dialog:** Fetching VNDB/Bangumi/ErogameScape metadata & ratings when clicking **Add** now runs on a background thread with `Adding…` / `Fetching metadata & ratings…` progress feedback and working **Cancel** instead of freezing the UI.
+- **Faster emulator close detection:** `Engine.scan()` re-verifies active emulator matches instead of serving a stale 3 s scan cache, and emulator entries use `EMULATOR_MISSING_GRACE = 0.5 s` so closing a game clears within ~1 s instead of ~5 s.
+- **Session isolation for shared emulators:** Emulator entries sharing one `.exe` folder never merge sessions (`_same_game`), and `running_games()` / focus switching use per-game PID resolution (`pids_for_game`).
+
+### Fixed
+- **Fixed slower `Reading → Paused` transition when left-clicking Hygger Presence:** Removed `WINEVENT_SKIPOWNPROCESS` from `EVENT_SYSTEM_FOREGROUND` (keeping it only on `EVENT_OBJECT_SHOW`) and tightened `_focus_timer` from `120 ms` to `60 ms`, so clicking directly onto Hygger Presence updates status as instantly as Alt-Tabbing.
+
 ## 2.4.0 - 2026-11-19
 
 **In short:** Optional VNDB API token integration (title search, full list sync, inline VNDB list editing, and auto-"Playing" status), multi-platform ratings & rankings (VNDB, Bangumi, ErogameScape), a redesigned **Game Details** dialog, Library pagination & dual-source labels, an interactive **Share Statistics** canvas creator, screenshot cursor control, and major theme-switching & resource optimizations.

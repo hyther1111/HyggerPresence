@@ -17,13 +17,19 @@ from .core import PROCESS_SNAPSHOT_MAX_AGE
 _proc_cache = {"time": 0.0, "rows": [], "parents": {}, "names": {}}
 _resolve_cache = {}
 _folder_exe_cache = {}
+_window_cache = {"time": 0.0, "rows": ()}
+_open_files_cache = {}
 
 __all__ = [
     "user32", "kernel32", "LASTINPUTINFO", "PROCESSENTRY32W",
-    "get_foreground_pid", "get_window_pid", "get_idle_seconds", "snapshot_processes",
+    "foreground_window", "get_foreground_pid", "get_window_pid",
+    "window_title", "window_class", "enum_windows",
+    "windows_for_pid", "visible_window_titles_for_pid", "process_open_files",
+    "get_idle_seconds", "gamepad_idle_seconds", "effective_idle_seconds",
+    "snapshot_processes",
     "expire_process_snapshot", "get_parent_map", "get_ancestor_pids", "is_under",
     "folder_exe_names", "wait_for_process_exit",
-    "_proc_cache", "_resolve_cache", "_folder_exe_cache",
+    "_proc_cache", "_resolve_cache", "_folder_exe_cache", "_window_cache",
 ]
 
 
@@ -71,6 +77,326 @@ kernel32.Process32NextW.restype = wintypes.BOOL
 kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
 kernel32.CloseHandle.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+
+
+def foreground_window():
+    """HWND of the current foreground window, or None."""
+    try:
+        return user32.GetForegroundWindow() or None
+    except Exception:
+        return None
+
+
+def window_title(hwnd):
+    """Top-level window title string, or '' when empty/unreadable."""
+    if not hwnd:
+        return ""
+    try:
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        copied = user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value[:copied] if copied > 0 else ""
+    except Exception:
+        return ""
+
+
+def window_class(hwnd):
+    """Win32 window class name, or '' when unreadable."""
+    if not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        copied = user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value[:copied] if copied > 0 else ""
+    except Exception:
+        return ""
+
+
+def enum_windows(max_age=0.4):
+    """[(hwnd, pid, title, class_name, visible)] for titled top-level windows."""
+    now = time.monotonic()
+    if max_age > 0 and _window_cache["rows"] and (now - _window_cache["time"]) < max_age:
+        return _window_cache["rows"]
+
+    rows = []
+
+    def _cb(hwnd, _lparam):
+        try:
+            title = window_title(hwnd)
+            if not title:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return True
+            visible = bool(user32.IsWindowVisible(hwnd))
+            klass = window_class(hwnd)
+            rows.append((int(hwnd), int(pid.value), title, klass, visible))
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    frozen = tuple(rows)
+    _window_cache["time"] = now
+    _window_cache["rows"] = frozen
+    return frozen
+
+
+def windows_for_pid(pid, max_age=0.4):
+    """[(hwnd, title, class_name, visible)] for one process."""
+    if not pid:
+        return []
+    target = int(pid)
+    return [
+        (hwnd, title, klass, visible)
+        for hwnd, wpid, title, klass, visible in enum_windows(max_age=max_age)
+        if wpid == target
+    ]
+
+
+def visible_window_titles_for_pid(pid, max_age=0.4):
+    """[title, ...] for visible top-level windows belonging to `pid`."""
+    if not pid:
+        return []
+    target = int(pid)
+    return [
+        title
+        for _hwnd, wpid, title, _klass, visible in enum_windows(max_age=max_age)
+        if wpid == target and visible
+    ]
+
+
+def process_open_files(pid, max_age=0.5):
+    """Tuple of open file paths held by `pid`, briefly cached to avoid handle spam."""
+    if not pid:
+        return ()
+    key = int(pid)
+    now = time.monotonic()
+    hit = _open_files_cache.get(key)
+    if max_age > 0 and hit and (now - hit[0]) < max_age:
+        return hit[1]
+    paths = []
+    try:
+        import psutil
+        for entry in psutil.Process(key).open_files():
+            p = getattr(entry, "path", None)
+            if p:
+                paths.append(p)
+    except Exception:
+        pass
+    frozen = tuple(paths)
+    if len(_open_files_cache) > 64:
+        _open_files_cache.clear()
+    _open_files_cache[key] = (now, frozen)
+    return frozen
+
+
+# ---------- XInput gamepad activity (so controller play is not marked Idle) ----------
+class _XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", wintypes.WORD),
+        ("bLeftTrigger", ctypes.c_ubyte),
+        ("bRightTrigger", ctypes.c_ubyte),
+        ("sThumbLX", ctypes.c_short),
+        ("sThumbLY", ctypes.c_short),
+        ("sThumbRX", ctypes.c_short),
+        ("sThumbRY", ctypes.c_short),
+    ]
+
+
+class _XINPUT_STATE(ctypes.Structure):
+    _fields_ = [
+        ("dwPacketNumber", wintypes.DWORD),
+        ("Gamepad", _XINPUT_GAMEPAD),
+    ]
+
+
+_XINPUT_STICK_DEADZONE = 3000
+_XINPUT_TRIGGER_DEADZONE = 30
+_xinput_dll = None
+_xinput_loaded = False
+_xinput_packets = {}
+_xinput_last_activity = None
+
+# Also support DirectInput / HID gamepads via built-in winmm.dll joyGetPosEx
+class _JOYINFOEX(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("dwXpos", wintypes.DWORD),
+        ("dwYpos", wintypes.DWORD),
+        ("dwZpos", wintypes.DWORD),
+        ("dwRpos", wintypes.DWORD),
+        ("dwUpos", wintypes.DWORD),
+        ("dwVpos", wintypes.DWORD),
+        ("dwButtons", wintypes.DWORD),
+        ("dwButtonNumber", wintypes.DWORD),
+        ("dwPOV", wintypes.DWORD),
+        ("dwReserved1", wintypes.DWORD),
+        ("dwReserved2", wintypes.DWORD),
+    ]
+
+
+_winmm_dll = None
+_winmm_loaded = False
+_winmm_prev = {}
+_winmm_last_probe = 0.0
+_winmm_has_device = False
+_JOY_RETURNALL = 0xFF
+_JOY_AXIS_DEADZONE = 4000
+
+
+def _load_winmm():
+    global _winmm_dll, _winmm_loaded
+    if _winmm_loaded:
+        return _winmm_dll
+    _winmm_loaded = True
+    try:
+        dll = ctypes.windll.winmm
+        dll.joyGetPosEx.restype = wintypes.UINT
+        dll.joyGetPosEx.argtypes = [wintypes.UINT, ctypes.POINTER(_JOYINFOEX)]
+        _winmm_dll = dll
+        return dll
+    except Exception:
+        return None
+
+
+def _poll_winmm_active():
+    """Return (connected, active_now) for DirectInput/HID controllers via winmm.
+
+    Only probes disconnected slots every 10 s to avoid winmm's ~2 ms/slot HID cost.
+    """
+    global _winmm_last_probe, _winmm_has_device
+    now = time.monotonic()
+    if not _winmm_has_device and (now - _winmm_last_probe) < 10.0:
+        return False, False
+    dll = _load_winmm()
+    if dll is None:
+        return False, False
+    _winmm_last_probe = now
+    connected = False
+    active = False
+    info = _JOYINFOEX()
+    info.dwSize = ctypes.sizeof(_JOYINFOEX)
+    info.dwFlags = _JOY_RETURNALL
+    slots = tuple(_winmm_prev.keys()) if _winmm_has_device else (0, 1, 2, 3)
+    for slot in slots:
+        try:
+            res = dll.joyGetPosEx(slot, ctypes.byref(info))
+        except Exception:
+            continue
+        if res != 0:
+            _winmm_prev.pop(slot, None)
+            continue
+        connected = True
+        sig = (
+            int(info.dwButtons),
+            int(info.dwPOV),
+            int(info.dwXpos) // _JOY_AXIS_DEADZONE,
+            int(info.dwYpos) // _JOY_AXIS_DEADZONE,
+            int(info.dwZpos) // _JOY_AXIS_DEADZONE,
+            int(info.dwRpos) // _JOY_AXIS_DEADZONE,
+        )
+        prev = _winmm_prev.get(slot)
+        _winmm_prev[slot] = sig
+        if info.dwButtons or (prev is not None and prev != sig):
+            active = True
+    _winmm_has_device = connected
+    return connected, active
+
+
+def _load_xinput():
+    global _xinput_dll, _xinput_loaded
+    if _xinput_loaded:
+        return _xinput_dll
+    _xinput_loaded = True
+    for dll_name in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
+        try:
+            dll = ctypes.windll.LoadLibrary(dll_name)
+            dll.XInputGetState.restype = wintypes.DWORD
+            dll.XInputGetState.argtypes = [wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE)]
+            _xinput_dll = dll
+            return dll
+        except Exception:
+            continue
+    return None
+
+
+def _gamepad_is_active(gp):
+    if gp.wButtons:
+        return True
+    if gp.bLeftTrigger > _XINPUT_TRIGGER_DEADZONE or gp.bRightTrigger > _XINPUT_TRIGGER_DEADZONE:
+        return True
+    if (abs(gp.sThumbLX) > _XINPUT_STICK_DEADZONE
+            or abs(gp.sThumbLY) > _XINPUT_STICK_DEADZONE
+            or abs(gp.sThumbRX) > _XINPUT_STICK_DEADZONE
+            or abs(gp.sThumbRY) > _XINPUT_STICK_DEADZONE):
+        return True
+    return False
+
+
+def gamepad_idle_seconds():
+    """Seconds since last XInput or DirectInput/HID controller activity, or None if none connected."""
+    global _xinput_last_activity
+    dll = _load_xinput()
+    now = time.monotonic()
+    connected = False
+    active_now = False
+    if dll is not None:
+        state = _XINPUT_STATE()
+        for slot in range(4):
+            try:
+                res = dll.XInputGetState(slot, ctypes.byref(state))
+            except Exception:
+                continue
+            if res != 0:
+                _xinput_packets.pop(slot, None)
+                continue
+            connected = True
+            pkt = int(state.dwPacketNumber)
+            prev = _xinput_packets.get(slot)
+            _xinput_packets[slot] = pkt
+            if _gamepad_is_active(state.Gamepad) or (prev is not None and prev != pkt):
+                active_now = True
+    if not connected:
+        w_conn, w_act = _poll_winmm_active()
+        connected = connected or w_conn
+        active_now = active_now or w_act
+    if not connected:
+        return None
+    if active_now:
+        _xinput_last_activity = now
+        return 0.0
+    if _xinput_last_activity is None:
+        return 3600.0
+    return max(0.0, now - _xinput_last_activity)
+
+
+def effective_idle_seconds():
+    """Minimum of keyboard/mouse idle and XInput gamepad idle."""
+    kb = float(get_idle_seconds())
+    pad = gamepad_idle_seconds()
+    if pad is None:
+        return kb
+    return min(kb, float(pad))
 
 
 def get_foreground_pid(retries=3, delay=0.01):

@@ -24,10 +24,11 @@ Automatic Discord Rich Presence, playtime tracking, multi-platform VN ratings, r
 ### Automatic Detection & Smart Clock
 - **Reading / Paused / Idle:**
   - **Reading:** The game window is focused and you are active.
-  - **Paused:** Another window is in front of the game.
-  - **Idle:** No keyboard or mouse input for a configurable duration (*Settings → General → Idle after*, 5 minutes by default). Idle time is excluded from session time, total playtime, and statistics.
+  - **Paused:** Another window is in front of the game (or emulation is paused).
+  - **Idle:** No keyboard, mouse, or controller (XInput / DirectInput) input for a configurable duration (*Settings → General → Idle after*, 5 minutes by default). Idle time is excluded from session time, total playtime, and statistics.
 - **Record Time toggle:** On the **Detection** page, you can pause all timers at any time without losing recorded progress.
 - **Process Tree Aware:** Automatically handles Locale Emulator, GalFC, launcher handovers, and executables inside the game's folder.
+- **Console Emulators (Vita3K & Ryujinx / Ryubing):** Match console visual novels by exact **Title ID** (`PCSG00181` for PS Vita, `0100CA7025EB0000` for Nintendo Switch) with zero false positives on emulator menus or loading screens. Select the emulator in **Add game** / **Game Details** and click **Detect running…** while a game is running to auto-fill everything.
 
 ### Library & Optional VNDB Integration
 - **List & Cover Grid Views + Pagination:** Switch between a detailed table and a visual cover wall from the top-right toggle, with configurable page sizes (`25 / 50 / 100 / 200 / All`, default `50`) and persistent filter selection.
@@ -96,7 +97,7 @@ Requirements: Windows 10/11 and Python 3.11+.
 
 ```bash
 git clone https://github.com/hyther1111/HyggerPresence.git
-cd HyggerPresence/HyggerPresence_2.4.0
+cd HyggerPresence/HyggerPresence_2.4.1
 pip install -r requirements.txt
 python main.py
 ```
@@ -117,7 +118,7 @@ build.bat
 |---|---|
 | **Discord card does not appear** | Ensure the Discord desktop app is running and your Application ID is saved in **Settings → General**. |
 | **Discord card stops updating briefly** | Discord rate-limits activity updates to 5 per 20 seconds; it recovers automatically within ~20 seconds. |
-| **Game is not detected** | Use the **Detect** dropdown on the Detection page to pin it, or add its process name under **Edit → Extra process names**. |
+| **Game is not detected** | Use the **Detect** dropdown on the Detection page to pin it, or add its process name under **Edit → Extra process names**. For **Vita3K / Ryujinx**, make sure **Emulator** and **Title ID** are set in **Game Details** (and for Ryujinx, keep file logging enabled). |
 | **ErogameScape shows `N/A`** | ErogameScape restricts connections from many non-Japanese IP ranges; `N/A` is shown automatically when unreachable. |
 | **Wrong Bangumi / EGS match** | Open **Edit** on the game, enter the exact Bangumi or ErogameScape ID, and click **Fetch metadata & ratings**. |
 
