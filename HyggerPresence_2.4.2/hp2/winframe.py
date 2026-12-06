@@ -70,8 +70,36 @@ try:
     user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.SetWindowLongPtrW.restype = _LONG_PTR
     user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, _LONG_PTR]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    ]
 except Exception:                                    # pragma: no cover
     pass
+
+
+class _MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+try:
+    _dwmapi = ctypes.windll.dwmapi
+    _dwmapi.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+    _dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(_MARGINS)]
+except Exception:                                    # pragma: no cover
+    _dwmapi = None
 
 
 def native_snap_enabled():
@@ -130,8 +158,9 @@ def apply_native_frame(widget):
             pass
         # ask DWM to keep the native shadow
         try:
-            margins = wintypes.MARGINS(1, 1, 1, 1)
-            ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
+            if _dwmapi is not None:
+                margins = _MARGINS(1, 1, 1, 1)
+                _dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
         except Exception:
             pass
         widget.update()

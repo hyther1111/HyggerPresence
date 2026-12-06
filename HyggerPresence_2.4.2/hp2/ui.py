@@ -3093,7 +3093,7 @@ def menu_qss(window):
     values = dict(getattr(window, "palette", None) or {})
     values.setdefault("menuarrow", menu_arrow_icon_path())
     return MENU_QSS % values
-APP_VERSION = "2.4.1"          # shown in Settings -> Updates and used by the update check
+APP_VERSION = "2.4.2"          # shown in Settings -> Updates and used by the update check
 
 CHART_COLOURS = ("#e64980", "#f0a020", "#4d5bf0", "#2fa8f0", "#7ad1c8",
                  "#c9a227", "#ef6b3a", "#e0413a", "#8f6fe8", "#3ba55d",
@@ -11331,21 +11331,29 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         except Exception:
             pass
 
-        # 1.0.4-style foreground hook: status flips in milliseconds, not seconds
+        # 1.0.4-style foreground hook: status flips in milliseconds, not seconds.
+        # Use a zero-argument Signal + SimpleQueue so no Python `object` ref is
+        # ever marshalled through shiboken6 from the Win32 ctypes hook thread.
         class _FocusBridge(QObject):
-            # The hook runs on its own thread, so the event is handed to the GUI
-            # thread through a signal. It carries the window handle because the
-            # focused window is the cheapest way to see which game came up.
-            fired = Signal(object)
+            fired = Signal()
 
+        self._focus_queue = queue.SimpleQueue()
         self._focus_bridge = _FocusBridge(self)
-        self._focus_bridge.fired.connect(self._focus_changed)
+        self._focus_bridge.fired.connect(self._drain_focus_queue)
         self._focus_timer = QTimer(self)
         self._focus_timer.setSingleShot(True)
         self._focus_timer.setInterval(60)
         self._focus_timer.timeout.connect(self.tick)
+
+        def _enqueue_focus(hwnd=None):
+            try:
+                self._focus_queue.put_nowait(hwnd)
+                self._focus_bridge.fired.emit()
+            except Exception:
+                pass
+
         try:
-            self.engine.start_focus_hook(self._focus_bridge.fired.emit)
+            self.engine.start_focus_hook(_enqueue_focus)
         except Exception as error:
             print("focus hook unavailable:", error)
 
@@ -12006,6 +12014,24 @@ class MainWindow(ScreenshotMixin, QMainWindow):
             self.now_page.refresh_preview_timer()
         if self.stats_page.isVisible():
             self.stats_page.refresh_now(now)
+
+    def _drain_focus_queue(self):
+        """Drain queued WinEvent handles on the GUI thread (coalesced)."""
+        latest = None
+        got_any = False
+        while True:
+            try:
+                item = self._focus_queue.get_nowait()
+            except queue.Empty:
+                break
+            got_any = True
+            # Prefer a foreground event (None) over an earlier window-show hwnd
+            if item is None:
+                latest = None
+            elif latest is None:
+                latest = item
+        if got_any:
+            self._focus_changed(latest)
 
     def _focus_changed(self, hwnd=None):
         """Coalesce a burst of focus events into a single tick.

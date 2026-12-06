@@ -97,7 +97,7 @@ Requirements: Windows 10/11 and Python 3.11+.
 
 ```bash
 git clone https://github.com/hyther1111/HyggerPresence.git
-cd HyggerPresence/HyggerPresence_2.4.1
+cd HyggerPresence/HyggerPresence_2.4.2
 pip install -r requirements.txt
 python main.py
 ```

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.4.2 - 2026-12-07
+
+**In short:** Stability hotfix eliminating rare, silent native crashes (`shiboken6.abi3.dll` `0xc0000005` access violations and `ntdll.dll` `0xc0000374` heap corruption) and adding a native crash log (`crash.log`).
+
+### Fixed
+- **Eliminated cross-thread `shiboken6` Python object marshalling in the focus hook (`hp2/ui.py`):** Replaced `Signal(object)` on `_FocusBridge` with a zero-argument `Signal()` backed by a thread-safe `queue.SimpleQueue`, preventing rare `shiboken6.abi3.dll` (`0xc0000005`) crashes when the Win32 WinEvent hook fires concurrently with Python GC / GUI thread activity.
+- **Fixed unprototyped 64-bit Win32 `ctypes` calls (`hp2/engine.py`, `hp2/winapi.py`, `hp2/winframe.py`, `hp2/hotkey.py`, `main.py`):**
+  - Switched `start_focus_hook` to private `ctypes.WinDLL("user32")` / `ole32` instances with explicit 64-bit `argtypes` / `restype` for `SetWinEventHook` (`HANDLE`), `UnhookWinEvent`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `MsgWaitForMultipleObjectsEx`, and `CoInitialize`.
+  - Moved `OpenProcess` / `WaitForSingleObject` / `CloseHandle` prototypes to module load in `hp2/winapi.py` so `wait_for_process_exit()` never mutates global `ctypes.windll.kernel32` prototypes at runtime.
+  - Added explicit 64-bit prototypes for `CreateMutexW`, `FindWindowW`, `ShowWindow`, `SetForegroundWindow`, `SetWindowPos`, `RegisterWindowMessageW`, `PostMessageW`, `DwmExtendFrameIntoClientArea` (with proper `_MARGINS` struct), and `RegisterHotKey` / `UnregisterHotKey`.
+
+### Added
+- **Native crash logging (`main.py`):** Enabled `faulthandler` at startup writing to `%APPDATA%\HyggerPresence\crash.log` so any future native crash leaves an exact thread & Python stack trace.
+
 ## 2.4.1 - 2026-12-06
 
 **In short:** Zero-false-positive console emulator support for **Vita3K** and **Ryujinx / Ryubing**, controller-aware idle detection (XInput + DirectInput/HID), non-blocking **Add game** metadata fetching, and instant left-click focus switching.

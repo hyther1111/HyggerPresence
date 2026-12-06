@@ -21,7 +21,7 @@ setlocal
 cd /d "%~dp0"
 
 REM Source folder to package. Bump this when the folder is renamed for a release.
-set "APPSRC=HyggerPresence_2.4.1"
+set "APPSRC=HyggerPresence_2.4.2"
 
 REM ---- find a Python 3.11 or newer -----------------------------------------
 set "PY="

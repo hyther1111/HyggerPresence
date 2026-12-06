@@ -92,6 +92,16 @@ class HotkeyManager(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+        if self._user32 is not None:
+            try:
+                self._user32.RegisterHotKey.restype = wintypes.BOOL
+                self._user32.RegisterHotKey.argtypes = [
+                    wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT,
+                ]
+                self._user32.UnregisterHotKey.restype = wintypes.BOOL
+                self._user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+            except Exception:
+                pass
         self._filter = None
         self._id = None
         self._name = ""

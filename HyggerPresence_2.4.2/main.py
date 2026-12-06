@@ -6,12 +6,30 @@
 Needs: PySide6, pypresence, psutil, requests, Pillow (the engine reuses the
 detection code from the 1.x package, which lives next to this folder).
 """
+import faulthandler
 import os
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+_CRASH_LOG_HANDLE = None
+
+
+def _enable_crash_log():
+    """Write native C/Qt crash tracebacks to %APPDATA%\\HyggerPresence\\crash.log."""
+    global _CRASH_LOG_HANDLE
+    try:
+        from hp2.core import APP_DIR
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        _CRASH_LOG_HANDLE = open(APP_DIR / "crash.log", "a", encoding="utf-8", errors="replace")
+        faulthandler.enable(file=_CRASH_LOG_HANDLE, all_threads=True)
+    except Exception:
+        pass
+
+
+_enable_crash_log()
 
 from PySide6.QtWidgets import QApplication          # noqa: E402
 
@@ -24,11 +42,16 @@ def _claim_single_instance():
     if os.name != "nt":
         return None
     import ctypes
-    kernel32 = ctypes.windll.kernel32
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel32.CreateMutexW(None, False, "Local\\HyggerPresence_SingleInstance")
     if not handle:
         return None
-    if kernel32.GetLastError() == 183:          # ERROR_ALREADY_EXISTS
+    if ctypes.get_last_error() == 183:          # ERROR_ALREADY_EXISTS
         kernel32.CloseHandle(handle)
         return "exists"
     return handle
@@ -51,7 +74,14 @@ def _wake_running_copy():
         pass
     try:
         import ctypes
-        user32 = ctypes.windll.user32
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
         hwnd = user32.FindWindowW(None, "Hygger Presence")
         if hwnd:
             user32.ShowWindow(hwnd, 9)      # SW_RESTORE

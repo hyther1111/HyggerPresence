@@ -1728,10 +1728,17 @@ class Engine(DetectorMixin):
         def hook_thread():
             import ctypes
             from ctypes import wintypes
-            user32 = ctypes.windll.user32
-            ole32 = ctypes.windll.ole32
+            # Use private WinDLL instances on this thread with explicit 64-bit
+            # prototypes so handles (HWINEVENTHOOK / HWND) are never truncated
+            # to 32-bit c_int and the global ctypes.windll cache is never mutated.
+            user32 = ctypes.WinDLL("user32")
+            ole32 = ctypes.WinDLL("ole32")
             try:
-                ole32.CoInitialize(0)
+                ole32.CoInitialize.restype = ctypes.c_long
+                ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+                ole32.CoUninitialize.restype = None
+                ole32.CoUninitialize.argtypes = []
+                ole32.CoInitialize(None)
             except Exception:
                 pass
             EVENT_SYSTEM_FOREGROUND = 0x0003
@@ -1752,7 +1759,7 @@ class Engine(DetectorMixin):
                 try:
                     # the window handle lets the idle path check "is this a
                     # game window?" instead of guessing from the foreground
-                    self._hook_on_focus(hwnd if event == EVENT_OBJECT_SHOW else None)
+                    self._hook_on_focus(int(hwnd) if (event == EVENT_OBJECT_SHOW and hwnd) else None)
                 except TypeError:
                     try:
                         self._hook_on_focus()
@@ -1766,43 +1773,62 @@ class Engine(DetectorMixin):
                                            wintypes.DWORD, wintypes.DWORD)
             callback = proc_type(timer_proc)
             self._hook_callback = callback        # keep alive
+            try:
+                user32.SetWinEventHook.restype = wintypes.HANDLE
+                user32.SetWinEventHook.argtypes = [
+                    wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE,
+                    proc_type, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                ]
+                user32.UnhookWinEvent.restype = wintypes.BOOL
+                user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+                user32.MsgWaitForMultipleObjectsEx.restype = wintypes.DWORD
+                user32.MsgWaitForMultipleObjectsEx.argtypes = [
+                    wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                    wintypes.DWORD, wintypes.DWORD,
+                ]
+                user32.PeekMessageW.restype = wintypes.BOOL
+                user32.PeekMessageW.argtypes = [
+                    ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                    wintypes.UINT, wintypes.UINT, wintypes.UINT,
+                ]
+                user32.TranslateMessage.restype = wintypes.BOOL
+                user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+                user32.DispatchMessageW.restype = ctypes.c_ssize_t
+                user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            except Exception:
+                pass
             # Do NOT skip own process on EVENT_SYSTEM_FOREGROUND: clicking directly
             # onto Hygger Presence's own window is a real focus change (Reading -> Paused)
             # and must fire immediately instead of waiting for the 1 s poll timer.
             fg_flags = WINEVENT_OUTOFCONTEXT
             show_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
             hook = user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                          0, callback, 0, 0, fg_flags)
+                                          None, callback, 0, 0, fg_flags)
             # A game that starts in the background (windowed launcher, another
             # monitor) never takes the foreground, so also listen for windows
             # appearing: this is what lets the idle tick go from 1 s to 10 s.
             self._hook_show = user32.SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
-                                                     0, callback, 0, 0, show_flags)
+                                                     None, callback, 0, 0, show_flags)
             if not hook and not self._hook_show:
                 return
-            try:
-                user32.MsgWaitForMultipleObjectsEx.restype = wintypes.DWORD
-                user32.MsgWaitForMultipleObjectsEx.argtypes = [
-                    wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
-                    wintypes.DWORD, wintypes.DWORD]
-            except Exception:
-                pass
             message = wintypes.MSG()
             while not self._hook_stop.is_set():
                 user32.MsgWaitForMultipleObjectsEx(0, None, 250, QS_ALLINPUT, 0)
-                while user32.PeekMessageW(ctypes.byref(message), 0, 0, 0, PM_REMOVE):
+                while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, PM_REMOVE):
                     user32.TranslateMessage(ctypes.byref(message))
                     user32.DispatchMessageW(ctypes.byref(message))
                     if self._hook_stop.is_set():
                         break
-            try:
-                user32.UnhookWinEvent(hook)
-            except Exception:
-                pass
-            try:
-                user32.UnhookWinEvent(self._hook_show)
-            except Exception:
-                pass
+            if hook:
+                try:
+                    user32.UnhookWinEvent(hook)
+                except Exception:
+                    pass
+            if self._hook_show:
+                try:
+                    user32.UnhookWinEvent(self._hook_show)
+                except Exception:
+                    pass
             try:
                 ole32.CoUninitialize()
             except Exception:
