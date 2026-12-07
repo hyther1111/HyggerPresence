@@ -1,13 +1,15 @@
-"""Hygger Presence - Emulator detection helpers (Vita3K & Ryujinx).
+"""Hygger Presence - Emulator detection helpers (Vita3K, Ryujinx, & Eden).
 
 Design principles to prevent false detections:
   1. Never match an emulator just because its .exe is running.
   2. Never fall back to a "single game in library" guess on menu screens.
   3. Match each emulator strictly by an unambiguous per-game Title ID:
      - Vita3K: 9-char PS Vita Title ID (e.g. PCSG00181) in a visible game window title.
-     - Ryujinx: 16-hex Switch Title ID (e.g. 0100CA7025EB0000) backed by an
-       actively open game ROM or per-game cache handle (paired with Ryujinx's
-       open log file when the ROM filename omits the Title ID).
+     - Ryujinx: 16-hex Switch Title ID (e.g. 0100CA7025EB0000) via Ryujinx's
+       active log lifecycle (falling back to open ROM / cache handles).
+     - Eden (nightly & master): 16-hex Switch Title ID via Eden's active
+       `eden_log.txt` lifecycle (`Booting game:` / `Core ... Load: Loading`),
+       never triggering on main menu or patch/config reads.
 """
 from pathlib import Path
 import os
@@ -23,11 +25,14 @@ EMULATOR_EXES = {
     "ryujinx-canary.exe": "ryujinx",
     "ryujinx.canary.exe": "ryujinx",
     "ryubing.exe": "ryujinx",
+    "eden.exe": "eden",
+    "eden-cli.exe": "eden",
 }
 
 EMULATOR_LABELS = {
     "vita3k": "Vita3K",
     "ryujinx": "Ryujinx",
+    "eden": "Eden",
 }
 
 # PS Vita Title ID: 4 ASCII uppercase letters followed by 5 digits
@@ -82,6 +87,11 @@ def emulator_key_from_exe(exe_path_or_name):
     # Handle versioned Ryujinx / Ryubing builds (e.g. Ryujinx_1.4.4.exe, Ryubing-Canary.exe)
     if (name.startswith("ryujinx") or name.startswith("ryubing")) and name.endswith(".exe"):
         return "ryujinx"
+    # Handle versioned Eden nightly/master builds (e.g. eden-nightly.exe, eden-master.exe)
+    # while ignoring helper tools like eden-updater.exe / eden-room.exe.
+    if name.startswith("eden") and name.endswith(".exe"):
+        if "updater" not in name and "room" not in name:
+            return "eden"
     return ""
 
 
@@ -122,11 +132,11 @@ def normalize_ryujinx_title_id(raw):
 
 
 def normalize_title_id(emu_key, raw):
-    """Normalize a Title ID for the given emulator key ('vita3k' or 'ryujinx')."""
+    """Normalize a Title ID for the given emulator key ('vita3k', 'ryujinx', or 'eden')."""
     key = (emu_key or "").strip().lower()
     if key == "vita3k":
         return normalize_vita3k_title_id(raw)
-    if key == "ryujinx":
+    if key in ("ryujinx", "eden"):
         return normalize_ryujinx_title_id(raw)
     return ""
 
@@ -503,6 +513,260 @@ def match_ryujinx_game(game, open_paths):
     if not wanted_id:
         return 0, None
     info = inspect_ryujinx_open_files(open_paths)
+    if info and info["title_id"] == wanted_id:
+        return 100, info
+    return 0, None
+
+
+# ---------------- Eden (Nintendo Switch — nightly & master) ----------------
+_EDEN_LOG_BOOT_RE = re.compile(
+    r"Booting game:\s*([0-9A-Fa-f]{16})\s*\|\s*(.+?)(?:\s*\|\s*[^|]+)?\s*$",
+    re.I,
+)
+_EDEN_LOG_LOAD_RE = re.compile(
+    r"\bCore\s+<Info>.*\bLoad:\s*Loading\s+(.+?)\s+\(([0-9A-Fa-f]{16})\)",
+    re.I,
+)
+_EDEN_ARCH_SUFFIX_RE = re.compile(r"\s*\((?:64|32)-bit\)\s*$", re.I)
+_EDEN_CACHE_ID_RE = re.compile(r"[/\\](?:shader|cache|custom|load)[/\\]([0-9A-Fa-f]{16})(?:[/\\]|\.ini$)", re.I)
+_EDEN_LOG_STOP_MARKERS = (
+    "shutting down emulation",
+    "force stopping emuthread",
+    "shutdown complete",
+    "emulationstopped",
+    "emulationstopping",
+)
+_EDEN_LOG_PAUSE_MARKERS = (
+    "emulation paused",
+    "emulation was paused",
+)
+_EDEN_LOG_RESUME_MARKERS = (
+    "emulation resumed",
+    "emulation was resumed",
+)
+
+_eden_log_cache = {}  # pid -> {"create_time": float, "log_path": str, "offset": int, "state": dict}
+
+
+def _new_eden_state():
+    return {"running": False, "paused": False, "title_id": "", "game_title": ""}
+
+
+def _clean_eden_title(raw_title):
+    text = _EDEN_ARCH_SUFFIX_RE.sub("", (raw_title or "").strip()).strip()
+    if text.casefold() in ("<unknown name>", "unknown"):
+        return ""
+    return text
+
+
+def update_eden_log_state(state, log_text):
+    """Incrementally advance an Eden (nightly/master) lifecycle state dict with new log lines."""
+    if not log_text:
+        return state
+    for line in log_text.splitlines():
+        m = _EDEN_LOG_BOOT_RE.search(line)
+        if m:
+            tid = m.group(1).upper()
+            if not tid.startswith("010000000000"):
+                state["running"] = True
+                state["paused"] = False
+                state["title_id"] = tid
+                state["game_title"] = _clean_eden_title(m.group(2))
+            continue
+        m2 = _EDEN_LOG_LOAD_RE.search(line)
+        if m2:
+            tid = m2.group(2).upper()
+            if not tid.startswith("010000000000"):
+                state["running"] = True
+                state["paused"] = False
+                state["title_id"] = tid
+                name = _clean_eden_title(m2.group(1))
+                if name:
+                    state["game_title"] = name
+            continue
+        low = line.casefold()
+        if any(marker in low for marker in _EDEN_LOG_STOP_MARKERS):
+            state["running"] = False
+            state["paused"] = False
+            state["title_id"] = ""
+            state["game_title"] = ""
+            continue
+        if state["running"]:
+            if any(marker in low for marker in _EDEN_LOG_PAUSE_MARKERS):
+                state["paused"] = True
+            elif any(marker in low for marker in _EDEN_LOG_RESUME_MARKERS):
+                state["paused"] = False
+    return state
+
+
+def parse_eden_log_state(log_text):
+    """Parse full emulation lifecycle state from an Eden log file."""
+    return update_eden_log_state(_new_eden_state(), log_text)
+
+
+def _find_eden_log_path(exe_path, create_time):
+    """Locate the active Eden `eden_log.txt` (portable `user/log` or `%APPDATA%/eden/log`)."""
+    candidates = []
+    if exe_path:
+        try:
+            exe_dir = Path(exe_path).parent
+            candidates.append(exe_dir / "user" / "log" / "eden_log.txt")
+            candidates.append(exe_dir / "log" / "eden_log.txt")
+        except Exception:
+            pass
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "eden" / "log" / "eden_log.txt")
+
+    best_path = ""
+    best_mtime = -1.0
+    min_mtime = float(create_time or 0.0) - 5.0
+    for p in candidates:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_mtime >= min_mtime and st.st_mtime > best_mtime:
+            best_mtime = st.st_mtime
+            best_path = str(p)
+    return best_path
+
+
+def inspect_eden_pid(pid, exe_path="", create_time=None):
+    """Fast (~0.02 ms) incremental log-based inspection of a running Eden process.
+
+    Works identically for Eden Nightly, Eden Master, and eden-cli.exe (both
+    portable `user/log/eden_log.txt` and `%APPDATA%/eden/log/eden_log.txt`).
+    Returns {"title_id", "game_title", "paused"} when a game is running, or None.
+    """
+    if not pid:
+        return None
+    key = int(pid)
+    if create_time is None:
+        try:
+            import psutil
+            proc = psutil.Process(key)
+            create_time = proc.create_time()
+            if not exe_path:
+                exe_path = proc.exe()
+        except Exception:
+            return None
+
+    cached = _eden_log_cache.get(key)
+    if cached is None or abs(cached["create_time"] - create_time) > 1.0:
+        log_path = _find_eden_log_path(exe_path, create_time)
+        cached = {
+            "create_time": create_time,
+            "log_path": log_path,
+            "offset": 0,
+            "state": _new_eden_state(),
+        }
+        if len(_eden_log_cache) > 16:
+            _eden_log_cache.clear()
+        _eden_log_cache[key] = cached
+    elif not cached["log_path"]:
+        cached["log_path"] = _find_eden_log_path(exe_path, create_time)
+
+    log_path = cached["log_path"]
+    if not log_path:
+        return None
+
+    try:
+        size = os.stat(log_path).st_size
+    except OSError:
+        cached["log_path"] = ""
+        cached["offset"] = 0
+        cached["state"] = _new_eden_state()
+        return None
+
+    if size < cached["offset"]:
+        cached["offset"] = 0
+        cached["state"] = _new_eden_state()
+
+    if size > cached["offset"]:
+        try:
+            with open(log_path, "rb") as fh:
+                if cached["offset"] == 0 and size > 524288:
+                    fh.seek(size - 524288)
+                else:
+                    fh.seek(cached["offset"])
+                chunk = fh.read()
+                cached["offset"] = fh.tell()
+            if chunk:
+                update_eden_log_state(cached["state"], chunk.decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    st = cached["state"]
+    if not st["running"] or not st["title_id"]:
+        return None
+    return {
+        "title_id": st["title_id"],
+        "game_title": st["game_title"],
+        "paused": bool(st["paused"]),
+    }
+
+
+def inspect_eden_open_files(open_paths):
+    """One-shot handle inspection for Eden (captures ROM path for Start, or fallback if logging off)."""
+    cache_title_id = ""
+    rom_path = ""
+    rom_title_id = ""
+    log_path = ""
+
+    for raw in open_paths or ():
+        path = str(raw or "").strip()
+        if not path:
+            continue
+        low = path.lower()
+        if low.endswith("eden_log.txt"):
+            log_path = path
+            continue
+        m_cache = _EDEN_CACHE_ID_RE.search(path)
+        if m_cache:
+            tid = m_cache.group(1).upper()
+            if not tid.startswith("010000000000"):
+                cache_title_id = tid
+            continue
+        ext = Path(path).suffix.lower()
+        if ext in RYUJINX_ROM_EXTENSIONS:
+            if "\\registered\\" in low or "/registered/" in low:
+                continue
+            rom_path = path
+            m_rom = _SWITCH_ANY_ID_RE.search(Path(path).name)
+            if m_rom:
+                rom_title_id = m_rom.group(1).upper()
+
+    if log_path:
+        log_state = parse_eden_log_state(_read_ryujinx_log(log_path))
+        if not log_state["running"] or not log_state["title_id"]:
+            return None
+        return {
+            "title_id": log_state["title_id"],
+            "game_title": log_state["game_title"] or (_clean_rom_title(rom_path) if rom_path else ""),
+            "rom_path": rom_path,
+            "paused": bool(log_state["paused"]),
+        }
+
+    if not cache_title_id and not rom_path:
+        return None
+    title_id = cache_title_id or rom_title_id
+    if not title_id:
+        return None
+    return {
+        "title_id": title_id,
+        "game_title": _clean_rom_title(rom_path) if rom_path else "",
+        "rom_path": rom_path,
+        "paused": False,
+    }
+
+
+def match_eden_pid(game, pid, exe_path="", create_time=None):
+    """Match an Eden library entry against a running pid using the fast log reader."""
+    wanted_id = normalize_ryujinx_title_id(game.get("emulator_title_id") or "")
+    if not wanted_id:
+        return 0, None
+    info = inspect_eden_pid(pid, exe_path=exe_path, create_time=create_time)
     if info and info["title_id"] == wanted_id:
         return 100, info
     return 0, None

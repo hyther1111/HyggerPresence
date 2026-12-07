@@ -81,6 +81,10 @@ try:
     user32.PostMessageW.argtypes = [
         wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
     ]
+    user32.IsZoomed.restype = wintypes.BOOL
+    user32.IsZoomed.argtypes = [wintypes.HWND]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 except Exception:                                    # pragma: no cover
     pass
 
@@ -170,7 +174,7 @@ def apply_native_frame(widget):
 
 
 def handle_native_event(widget, event_type, message, title_height=36,
-                        border=6, skip_rects=()):
+                        border=8, skip_rects=()):
     """Answer WM_NCCALCSIZE / WM_NCHITTEST.
 
     All hit testing is done in PHYSICAL window coordinates (what Windows sends),
@@ -247,22 +251,24 @@ def handle_native_event(widget, event_type, message, title_height=36,
     width = rect.right - rect.left
     height = rect.bottom - rect.top
 
-    edge = max(4, int(round(border * ratio)))
+    edge = max(6, int(round(border * ratio)))
+    top_edge = max(5, int(round(5 * ratio)))
+    corner = max(edge, int(round(14 * ratio)))
     maximised = False
     try:
         maximised = bool(handle and user32.IsZoomed(int(handle)))
     except Exception:
         maximised = False
     if not maximised:
-        if y < edge and x < edge:
+        if y < corner and x < corner:
             return True, HTTOPLEFT
-        if y < edge and x > width - edge:
+        if y < corner and x > width - corner:
             return True, HTTOPRIGHT
-        if y > height - edge and x < edge:
+        if y > height - corner and x < corner:
             return True, HTBOTTOMLEFT
-        if y > height - edge and x > width - edge:
+        if y > height - corner and x > width - corner:
             return True, HTBOTTOMRIGHT
-        if y < edge:
+        if y < top_edge:
             return True, HTTOP
         if y > height - edge:
             return True, HTBOTTOM

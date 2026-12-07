@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QInputDialog, QLineEdit, QListWidget,
                                QListWidgetItem, QMenu,
                                QMainWindow, QMessageBox, QProgressBar,
-                               QPushButton, QSizeGrip, QSizePolicy, QSpinBox,
+                               QProxyStyle, QPushButton, QSizeGrip, QSizePolicy, QSpinBox,
                                QStackedWidget, QStyle, QTableWidget,
                                QTableWidgetItem, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
@@ -53,6 +53,8 @@ from .emulators import (
     emulator_key_from_exe,
     emulator_label,
     entry_emulator_key,
+    inspect_eden_open_files,
+    inspect_eden_pid,
     inspect_ryujinx_open_files,
     inspect_ryujinx_pid,
     is_emulator_entry,
@@ -66,6 +68,7 @@ EMULATOR_CHOICES = (
     ("", "None (PC game)"),
     ("vita3k", "Vita3K (PS Vita)"),
     ("ryujinx", "Ryujinx (Nintendo Switch)"),
+    ("eden", "Eden (Nintendo Switch)"),
 )
 
 
@@ -187,6 +190,63 @@ def detect_running_ryujinx():
     return games, exes
 
 
+def detect_running_eden():
+    """Scan currently running Eden (nightly/master) processes and active games.
+
+    Returns (games, eden_exes):
+      games: [{"pid", "exe", "title_id", "game_title", "rom_path"}, ...]
+      eden_exes: [exe_path, ...] for running Eden processes
+    """
+    import psutil
+    from .winapi import process_open_files
+
+    eden_procs = {}
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if emulator_key_from_exe(name) != "eden":
+                continue
+            pid = int(proc.info["pid"])
+            try:
+                exe = str(Path(proc.exe()).resolve())
+            except Exception:
+                exe = ""
+            eden_procs[pid] = exe
+        except Exception:
+            continue
+
+    games = []
+    seen_ids = set()
+    for pid, exe in eden_procs.items():
+        info = inspect_eden_pid(pid, exe_path=exe)
+        rom_path = ""
+        if info is None:
+            opened = process_open_files(pid, max_age=0)
+            info = inspect_eden_open_files(opened)
+            if info:
+                rom_path = info.get("rom_path") or ""
+        else:
+            opened = process_open_files(pid, max_age=0)
+            open_info = inspect_eden_open_files(opened)
+            if open_info:
+                rom_path = open_info.get("rom_path") or ""
+        if not info:
+            continue
+        tid = info["title_id"]
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        games.append({
+            "pid": pid,
+            "exe": exe,
+            "title_id": tid,
+            "game_title": info.get("game_title") or "",
+            "rom_path": rom_path,
+        })
+    exes = [e for e in eden_procs.values() if e]
+    return games, exes
+
+
 def detect_running_emulator(emu_key):
     """Dispatch running-game detection for the selected emulator."""
     key = (emu_key or "").strip().lower()
@@ -194,17 +254,19 @@ def detect_running_emulator(emu_key):
         return detect_running_vita3k()
     if key == "ryujinx":
         return detect_running_ryujinx()
+    if key == "eden":
+        return detect_running_eden()
     return [], []
 
 
 def _emulator_tid_placeholder(emu_key):
-    if emu_key == "ryujinx":
+    if emu_key in ("ryujinx", "eden"):
         return "0100CA7025EB0000"
     return "PCSG00181"
 
 
 def _emulator_tid_hint(emu_key):
-    if emu_key == "ryujinx":
+    if emu_key in ("ryujinx", "eden"):
         return tr(
             "Matches the exact 16-character Switch Title ID (e.g. 0100CA7025EB0000) "
             "while the game is running. Menu screens are ignored."
@@ -319,16 +381,151 @@ def _build_qpalette(theme):
 
 
 # --------------------------------------------------------------------------- themes
+class NoFocusRectStyle(QProxyStyle):
+    """Strip Qt's dotted Windows focus rectangle (PE_FrameFocusRect) globally."""
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element == QStyle.PE_FrameFocusRect:
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
 DARK = {
-    "bg": "#121212", "surface": "#1c1c1e", "surface2": "#26262a", "border": "#2f2f34",
+    "bg": "#121212", "sidebar_bg": "#121212", "surface": "#1c1c1e",
+    "surface2": "#26262a", "border": "#2f2f34",
     "text": "#e8e8ea", "subtext": "#9aa0aa", "accent": "#5b8def",
     "green": "#4ade80", "red": "#ef4444", "yellow": "#facc15",
+    "dark": True, "expressive": False,
 }
 LIGHT = {
-    "bg": "#f4f5f7", "surface": "#ffffff", "surface2": "#e9ebef", "border": "#d5d8de",
+    "bg": "#f4f5f7", "sidebar_bg": "#f4f5f7", "surface": "#ffffff",
+    "surface2": "#e9ebef", "border": "#d5d8de",
     "text": "#17181a", "subtext": "#5d626b", "accent": "#2f6fed",
     "green": "#16a34a", "red": "#dc2626", "yellow": "#d97706",
+    "dark": False, "expressive": False,
 }
+# Material 3 Expressive (tonal surface hierarchy, pill shapes, expressive violet seed)
+M3E_DARK = {
+    "bg": "#141218", "sidebar_bg": "#1c1923", "surface": "#211e29",
+    "surface2": "#2c2838", "border": "#3f3850",
+    "text": "#ece6f5", "subtext": "#b8aec9", "accent": "#b69df8",
+    "on_accent": "#21005d",
+    "primary_container": "#4f378b", "on_primary_container": "#eaddff",
+    "tertiary": "#f2b8d8",
+    "green": "#6ee7a8", "red": "#f28b82", "yellow": "#fdd663",
+    "dark": True, "expressive": True,
+}
+M3E_LIGHT = {
+    "bg": "#fef7ff", "sidebar_bg": "#f3edf7", "surface": "#ffffff",
+    "surface2": "#ece6f0", "border": "#d6cde0",
+    "text": "#1d1b20", "subtext": "#5c5569", "accent": "#6750a4",
+    "on_accent": "#ffffff",
+    "primary_container": "#eaddff", "on_primary_container": "#21005d",
+    "tertiary": "#7d5260",
+    "green": "#1e8e3e", "red": "#b3261e", "yellow": "#d97706",
+    "dark": False, "expressive": True,
+}
+
+THEMES = {
+    "dark": DARK,
+    "light": LIGHT,
+    "m3e_dark": M3E_DARK,
+    "m3e_light": M3E_LIGHT,
+}
+THEME_CHOICES = (
+    ("dark", "Dark"),
+    ("light", "Light"),
+    ("m3e_dark", "Material 3 Expressive (Dark)"),
+    ("m3e_light", "Material 3 Expressive (Light)"),
+)
+
+
+M3E_SEED_DEFAULT = "#6750a4"
+M3E_SEED_PRESETS = (
+    ("#6750a4", "Violet"),
+    ("#d81b60", "Rose"),
+    ("#1976d2", "Ocean"),
+    ("#0f9d58", "Emerald"),
+    ("#ef6c00", "Amber"),
+    ("#00838f", "Teal"),
+)
+
+
+def _hsl_hex(h, s, l):
+    """Convert h in [0,360), s in [0,1], l in [0,1] to '#rrggbb'."""
+    c = QColor.fromHslF((h % 360.0) / 360.0, max(0.0, min(1.0, s)), max(0.0, min(1.0, l)))
+    return c.name()
+
+
+def build_m3e_palette(seed_hex=M3E_SEED_DEFAULT, dark=True):
+    """Generate a cohesive Material 3 Expressive tonal palette from any seed color."""
+    col = QColor(seed_hex or M3E_SEED_DEFAULT)
+    if not col.isValid():
+        col = QColor(M3E_SEED_DEFAULT)
+    h = col.hslHueF()
+    h_deg = (h * 360.0) if h >= 0 else 260.0
+    sat = max(0.28, min(0.85, col.hslSaturationF() if h >= 0 else 0.45))
+
+    if dark:
+        return {
+            "bg": _hsl_hex(h_deg, min(0.18, sat * 0.25), 0.075),
+            "sidebar_bg": _hsl_hex(h_deg, min(0.22, sat * 0.30), 0.11),
+            "surface": _hsl_hex(h_deg, min(0.22, sat * 0.30), 0.135),
+            "surface2": _hsl_hex(h_deg, min(0.24, sat * 0.34), 0.185),
+            "surface3": _hsl_hex(h_deg, min(0.26, sat * 0.36), 0.23),
+            "border": _hsl_hex(h_deg, min(0.22, sat * 0.30), 0.27),
+            "text": _hsl_hex(h_deg, 0.22, 0.94),
+            "subtext": _hsl_hex(h_deg, 0.16, 0.72),
+            "accent": _hsl_hex(h_deg, min(0.85, sat * 1.1), 0.78),
+            "on_accent": _hsl_hex(h_deg, min(0.9, sat * 1.1), 0.15),
+            "primary_container": _hsl_hex(h_deg, min(0.55, sat * 0.85), 0.30),
+            "on_primary_container": _hsl_hex(h_deg, 0.78, 0.94),
+            "secondary_container": _hsl_hex((h_deg + 28.0) % 360.0, min(0.38, sat * 0.55), 0.23),
+            "on_secondary_container": _hsl_hex((h_deg + 28.0) % 360.0, 0.55, 0.92),
+            "tertiary_container": _hsl_hex((h_deg + 62.0) % 360.0, min(0.45, sat * 0.65), 0.25),
+            "on_tertiary_container": _hsl_hex((h_deg + 62.0) % 360.0, 0.72, 0.93),
+            "tertiary": _hsl_hex((h_deg + 62.0) % 360.0, 0.65, 0.82),
+            "titlebar": _hsl_hex(h_deg, min(0.18, sat * 0.25), 0.075),
+            "green": "#6ee7a8", "red": "#f28b82", "yellow": "#fdd663",
+            "dark": True, "expressive": True, "seed": col.name(),
+        }
+    return {
+        "bg": _hsl_hex(h_deg, min(0.45, sat * 0.55), 0.985),
+        "sidebar_bg": _hsl_hex(h_deg, min(0.38, sat * 0.48), 0.945),
+        "surface": _hsl_hex(h_deg, min(0.28, sat * 0.35), 0.965),
+        "surface2": _hsl_hex(h_deg, min(0.32, sat * 0.42), 0.915),
+        "surface3": _hsl_hex(h_deg, min(0.35, sat * 0.45), 0.875),
+        "border": _hsl_hex(h_deg, min(0.26, sat * 0.35), 0.83),
+        "text": _hsl_hex(h_deg, 0.18, 0.12),
+        "subtext": _hsl_hex(h_deg, 0.15, 0.38),
+        "accent": _hsl_hex(h_deg, min(0.75, sat * 1.0), 0.44),
+        "on_accent": "#ffffff",
+        "primary_container": _hsl_hex(h_deg, min(0.80, sat * 1.0), 0.90),
+        "on_primary_container": _hsl_hex(h_deg, min(0.85, sat * 1.1), 0.18),
+        "secondary_container": _hsl_hex((h_deg + 28.0) % 360.0, min(0.50, sat * 0.65), 0.91),
+        "on_secondary_container": _hsl_hex((h_deg + 28.0) % 360.0, 0.55, 0.20),
+        "tertiary_container": _hsl_hex((h_deg + 62.0) % 360.0, min(0.65, sat * 0.80), 0.91),
+        "on_tertiary_container": _hsl_hex((h_deg + 62.0) % 360.0, 0.65, 0.22),
+        "tertiary": _hsl_hex((h_deg + 62.0) % 360.0, 0.40, 0.40),
+        "titlebar": _hsl_hex(h_deg, min(0.45, sat * 0.55), 0.985),
+        "green": "#1e8e3e", "red": "#b3261e", "yellow": "#d97706",
+        "dark": False, "expressive": True, "seed": col.name(),
+    }
+
+
+def resolve_theme_palette(theme_key, seed_hex=M3E_SEED_DEFAULT):
+    key = (theme_key or "dark").strip().lower()
+    if key == "light":
+        return LIGHT
+    if key == "m3e_dark":
+        return build_m3e_palette(seed_hex, dark=True)
+    if key == "m3e_light":
+        return build_m3e_palette(seed_hex, dark=False)
+    return DARK
+
+
+def is_dark_palette(palette):
+    return bool((palette or {}).get("dark", palette is DARK))
 
 
 def arrow_icon_path():
@@ -443,7 +640,7 @@ def qss(p):
         p["arrowdown"] = arrow_down_icon_path()
     # the title bar must be visibly different from the window background
     p.setdefault("titlebar", p["surface2"])
-    return f"""
+    base = f"""
     QWidget {{ background: {p['bg']}; color: {p['text']};
                font-family: "Segoe UI"; font-size: 9pt; }}
     /* labels/checkboxes must not paint the window colour inside cards
@@ -591,7 +788,7 @@ QComboBox QAbstractItemView::item:selected {{ background: {p['accent']};
                font-size: 8pt; }}
     QProgressBar::chunk {{ background: {p['accent']}; border-radius: 6px; }}
     QPushButton#nav {{ text-align: left; border: none; border-radius: 8px;
-               padding: 9px 12px; background: transparent;
+               padding: 9px 12px; background: {p.get('sidebar_bg', p['bg'])};
                color: {p['subtext']}; }}
     QPushButton#nav:hover {{ background: {p['surface2']}; color: {p['text']}; }}
     QPushButton#nav:checked {{ background: {p['accent']}; color: #ffffff; }}
@@ -647,6 +844,8 @@ QComboBox QAbstractItemView::item:selected {{ background: {p['accent']};
                color: {p['text']}; }}
     QMessageBox QLabel, QInputDialog QLabel {{ color: {p['text']}; }}
     QPushButton:focus, QToolButton:focus, QComboBox:focus, QCheckBox:focus,
+    QRadioButton:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+    QTabBar:focus, QTabBar::tab, QTabBar::tab:focus,
     QTableWidget:focus, QLineEdit:focus, QListWidget:focus {{ outline: none; }}
     QAbstractItemView {{ outline: 0; }}
     QTableWidget::item {{ border: none; }}
@@ -711,6 +910,162 @@ QComboBox QAbstractItemView::item:selected {{ background: {p['accent']};
     QToolTip {{ background: {p['surface2']}; color: {p['text']};
                border: 1px solid {p['border']}; }}
     """
+    if p.get("expressive"):
+        on_acc = p.get("on_accent", "#ffffff")
+        p_cont = p.get("primary_container", p["accent"])
+        on_p_cont = p.get("on_primary_container", "#ffffff")
+        s_cont = p.get("secondary_container", p["surface2"])
+        on_s_cont = p.get("on_secondary_container", p["text"])
+        t_cont = p.get("tertiary_container", p["surface2"])
+        on_t_cont = p.get("on_tertiary_container", p["text"])
+        surf3 = p.get("surface3", p["surface2"])
+        sb_bg = p.get("sidebar_bg", p["bg"])
+        # Note: in Qt QSS, border-radius MUST be <= height/2 or Qt drops rounding
+        # completely and draws sharp square corners! Every pill below pairs an
+        # explicit min-height with a safe radius (radius <= min-height/2).
+        base += f"""
+        /* ---- Material 3 Expressive: borderless tonal containers & true pill shapes ---- */
+        QFrame#sidebar {{ background: {sb_bg}; border: none;
+                          border-top-right-radius: 24px; border-bottom-right-radius: 24px; }}
+        QFrame#statusbar {{ background: {sb_bg}; border: none; margin: 0; }}
+        QFrame#card, QFrame#panel {{ background: {p['surface']}; border: none;
+                                     border-radius: 20px; }}
+        QFrame#card[selected="true"] {{ border: 2px solid {p['accent']}; }}
+        QFrame#kpi0 {{ background: {p_cont}; border: none; border-radius: 20px; }}
+        QFrame#kpi0 QLabel {{ color: {on_p_cont}; }}
+        QFrame#kpi1 {{ background: {s_cont}; border: none; border-radius: 20px; }}
+        QFrame#kpi1 QLabel {{ color: {on_s_cont}; }}
+        QFrame#kpi2 {{ background: {t_cont}; border: none; border-radius: 20px; }}
+        QFrame#kpi2 QLabel {{ color: {on_t_cont}; }}
+        QLabel#h1 {{ font-size: 22pt; font-weight: 700; }}
+        QLabel#h2 {{ font-size: 13pt; font-weight: 700; }}
+        QLabel#caps {{ font-size: 8.5pt; font-weight: 700; color: {p['accent']}; }}
+        QLabel#metric {{ font-size: 23pt; font-weight: 700; }}
+        QPushButton {{ background: {p['surface2']}; color: {p['text']};
+                       border: none; border-radius: 14px;
+                       min-height: 20px; padding: 6px 12px; font-weight: 600; }}
+        QPushButton:hover {{ background: {surf3}; }}
+        QPushButton#primary {{ background: {p['accent']}; color: {on_acc};
+                               border: none; border-radius: 16px;
+                               min-height: 22px; padding: 6px 15px; font-weight: 700; }}
+        QPushButton#primary:hover {{ background: {p_cont}; color: {on_p_cont}; }}
+        QPushButton#ghost {{ background: transparent; color: {p['subtext']};
+                             border: 1px solid {p['border']}; border-radius: 14px;
+                             min-height: 20px; padding: 6px 12px; }}
+        QPushButton#ghost:hover {{ background: {p['surface2']}; color: {p['text']};
+                                   border-color: transparent; }}
+        QPushButton#nav {{ text-align: left; border: none; border-radius: 18px;
+                           min-height: 24px; padding: 9px 16px; background: {sb_bg};
+                           color: {p['subtext']}; font-size: 9.5pt; font-weight: 500; }}
+        QPushButton#nav:hover {{ background: {p['surface2']}; color: {p['text']}; }}
+        QPushButton#nav:checked {{ background: {p_cont}; color: {on_p_cont};
+                                   font-weight: 700; }}
+        QPushButton#segment {{ background: {p['surface2']}; color: {p['subtext']};
+                               border: none; border-radius: 15px;
+                               min-height: 20px; padding: 7px 20px; }}
+        QPushButton#segment:checked {{ background: {p_cont}; color: {on_p_cont};
+                                       font-weight: 700; }}
+        QPushButton#chip {{ background: {p['surface2']}; color: {p['subtext']};
+                            border: none; border-radius: 13px;
+                            min-height: 18px; padding: 5px 14px; }}
+        QPushButton#chip:checked {{ background: {p_cont}; color: {on_p_cont};
+                                    font-weight: 700; }}
+        QToolButton#range {{ background: {p['surface2']}; border: none;
+                             border-radius: 13px; padding: 6px 14px; font-weight: 600; }}
+        QToolButton#range:hover {{ background: {surf3}; }}
+        QPushButton#date {{ background: {p['surface2']}; border: none;
+                            border-radius: 13px; min-height: 18px; padding: 5px 12px; }}
+        QPushButton#date:hover {{ background: {surf3}; }}
+        QToolButton#step {{ background: {p['surface2']}; border: none;
+                            border-radius: 13px; padding: 5px 10px; }}
+        QToolButton#step:hover {{ background: {surf3}; }}
+        QLineEdit, QComboBox {{
+            background: {p['surface2']}; border: 2px solid transparent;
+            border-radius: 14px; min-height: 20px; padding: 5px 14px; }}
+        QSpinBox, QDoubleSpinBox {{
+            background: {p['surface2']}; border: 2px solid transparent;
+            border-radius: 12px; min-height: 20px; padding: 5px 26px 5px 12px; }}
+        QSpinBox > QLineEdit, QDoubleSpinBox > QLineEdit {{
+            background: transparent; border: none; border-radius: 0;
+            min-height: 0; padding: 0 4px 0 6px; }}
+        QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+            background: {p['surface']}; border: 2px solid {p['accent']}; }}
+        QSpinBox::up-button, QSpinBox::down-button,
+        QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+            subcontrol-origin: border; width: 22px; background: transparent; border: none; }}
+        QTableWidget {{ background: {p['surface']}; border: none;
+                        border-radius: 18px; gridline-color: transparent; }}
+        QHeaderView::section {{ background: {p['surface2']}; color: {p['subtext']};
+                                border: none; padding: 8px 10px; font-weight: 600; }}
+        QTableWidget::item {{ padding: 6px 8px; }}
+        QTableWidget::item:selected {{ background: {p_cont}; color: {on_p_cont}; }}
+        QTabWidget::pane {{ border: none; border-radius: 18px;
+                            background: transparent; margin-top: 8px; }}
+        QTabBar::tab {{ background: {p['surface2']}; color: {p['subtext']};
+                        border: none; padding: 8px 18px; margin-right: 6px;
+                        border-radius: 15px; font-weight: 600; }}
+        QTabBar::tab:hover:!selected {{ background: {surf3}; color: {p['text']}; }}
+        QTabBar::tab:selected {{ background: {p_cont}; color: {on_p_cont};
+                                 font-weight: 700; }}
+        QTabWidget#sub > QTabBar::tab {{ background: {p['surface2']}; border-radius: 13px;
+                                         padding: 6px 14px; border-bottom: none;
+                                         margin-right: 6px; }}
+        QTabWidget#sub > QTabBar::tab:selected {{ background: {p_cont}; color: {on_p_cont};
+                                                  border-bottom: none; font-weight: 700; }}
+        QMenu {{ background: {p['surface']}; border: 1px solid {p['border']};
+                 border-radius: 16px; padding: 6px; }}
+        QMenu::item {{ border-radius: 10px; padding: 7px 16px; }}
+        QMenu::item:selected {{ background: {p_cont}; color: {on_p_cont}; }}
+        QComboBox QAbstractItemView {{ background: {p['surface']}; border: 1px solid {p['border']};
+                                       border-radius: 14px; padding: 4px;
+                                       selection-background-color: {p_cont};
+                                       selection-color: {on_p_cont}; }}
+        QCheckBox::indicator {{ width: 17px; height: 17px; border-radius: 6px;
+                                border: 2px solid {p['subtext']}; background: transparent; }}
+        QCheckBox::indicator:checked {{ background: {p['accent']}; border-color: {p['accent']}; }}
+        QProgressBar {{ background: {p['surface2']}; border: none; border-radius: 9px; }}
+        QProgressBar::chunk {{ border-radius: 9px; background: {p['accent']}; }}
+        """
+    return base
+
+
+def paint_nav_icon(kind, colour="#b8aec9", size=18):
+    """Crisp vector navigation icons for Material 3 Expressive navigation drawer."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(colour), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    if kind == "library":
+        p.drawRoundedRect(QRectF(2.5, 2.5, 5.5, 5.5), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(10.0, 2.5, 5.5, 5.5), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(2.5, 10.0, 5.5, 5.5), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(10.0, 10.0, 5.5, 5.5), 1.5, 1.5)
+    elif kind == "detection":
+        p.drawEllipse(QRectF(2.5, 2.5, 13.0, 13.0))
+        poly = QPainterPath()
+        poly.moveTo(7.4, 6.0)
+        poly.lineTo(12.2, 9.0)
+        poly.lineTo(7.4, 12.0)
+        poly.closeSubpath()
+        p.fillPath(poly, QColor(colour))
+    elif kind == "statistics":
+        p.drawRoundedRect(QRectF(2.5, 10.0, 3.2, 5.5), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(7.4, 6.0, 3.2, 9.5), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(12.3, 3.0, 3.2, 12.5), 1.2, 1.2)
+    elif kind == "screenshots":
+        p.drawRoundedRect(QRectF(2.0, 4.5, 14.0, 10.5), 2.5, 2.5)
+        p.drawEllipse(QRectF(6.5, 7.2, 5.0, 5.0))
+        p.drawLine(QPointF(6.0, 4.5), QPointF(7.2, 2.8))
+        p.drawLine(QPointF(7.2, 2.8), QPointF(10.8, 2.8))
+        p.drawLine(QPointF(10.8, 2.8), QPointF(12.0, 4.5))
+    elif kind == "settings":
+        p.drawEllipse(QRectF(6.5, 6.5, 5.0, 5.0))
+        p.drawEllipse(QRectF(3.0, 3.0, 12.0, 12.0))
+    p.end()
+    return QIcon(pix)
 
 
 def paint_sun(size=18, colour="#f5c451"):
@@ -956,14 +1311,6 @@ class TitleBar(QWidget):
         row.addWidget(self.title)
         row.addStretch(1)
 
-        self.theme_button = QToolButton()
-        self.theme_button.setObjectName("titlebar")
-        self.theme_button.setFixedSize(28, 28)
-        self.theme_button.setIconSize(QSize(18, 18))
-        self.theme_button.setToolTip(tr("Dark / light mode"))
-        self.theme_button.clicked.connect(on_theme)
-        row.addWidget(self.theme_button)
-
         for name, kind, handler, object_name, tooltip in (
                 ("minimise", "min", self._window.showMinimized, "winbtn", tr("Minimise")),
                 ("maximise", "max", self._toggle_max, "winbtn", tr("Maximise")),
@@ -1201,6 +1548,8 @@ class NoWheelSpinBox(QSpinBox):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
+        if self.lineEdit() is not None:
+            self.lineEdit().setTextMargins(8, 0, 0, 0)
 
     def wheelEvent(self, event):            # noqa: N802 - Qt naming
         if self.hasFocus():
@@ -1597,11 +1946,16 @@ class LibraryPage(Page):
 
         self.grid_host = FlowPanel()
         self.grid_flow = self.grid_host.flow
+        self.grid_flow.setContentsMargins(0, 0, 0, 8)
         self.grid_scroll = QScrollArea()
         self.grid_scroll.setWidgetResizable(True)
         self.grid_scroll.setFrameShape(QFrame.NoFrame)
         self.grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.grid_scroll.setWidget(self.grid_host)
+        # Repaint viewport cleanly on scroll to prevent 1px fractional-DPI
+        # bit-blit ghost slivers of previous cover rows at the bottom edge.
+        self.grid_scroll.verticalScrollBar().valueChanged.connect(
+            lambda _v: self.grid_scroll.viewport().update())
         self.grid_scroll.hide()
 
         outer.addWidget(self.empty_hint, 1)
@@ -1640,6 +1994,7 @@ class LibraryPage(Page):
         outer.addWidget(self.pager_row)
 
         toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
         self.start_button = QPushButton(tr("Start"))
         self.start_button.setObjectName("primary")
         self.start_button.setMenu(self._build_start_menu())
@@ -2378,6 +2733,13 @@ class LibraryPage(Page):
                         rom = (game.get("emulator_rom_path") or "").strip()
                         if rom and Path(rom).exists():
                             cmd.append(rom)
+                    elif emu == "eden":
+                        rom = (game.get("emulator_rom_path") or "").strip()
+                        if rom and Path(rom).exists():
+                            if exe.name.lower() == "eden-cli.exe":
+                                cmd.append(rom)
+                            else:
+                                cmd.extend(["-g", rom])
                 subprocess.Popen(cmd, cwd=str(exe.parent))
             except OSError as error:
                 QMessageBox.warning(self, "Start", "Failed:\n%s" % error)
@@ -3100,6 +3462,269 @@ CHART_COLOURS = ("#e64980", "#f0a020", "#4d5bf0", "#2fa8f0", "#7ad1c8",
                  "#d9d24a", "#4aa8d8", "#f06fb5", "#9b8cff")
 
 
+class _SVSquare(QWidget):
+    """2D Saturation-Value color picker square."""
+    changed = Signal(float, float)
+
+    def __init__(self, h=0.6, s=0.7, v=0.85, parent=None):
+        super().__init__(parent)
+        self._h = h
+        self._s = s
+        self._v = v
+        self._dragging = False
+        self.setFixedSize(230, 180)
+        self.setCursor(Qt.CrossCursor)
+
+    def set_hsv(self, h, s, v):
+        self._h = max(0.0, min(1.0, h))
+        self._s = max(0.0, min(1.0, s))
+        self._v = max(0.0, min(1.0, v))
+        self.update()
+
+    def _pick(self, pos):
+        pt = _as_point(pos)
+        s = max(0.0, min(1.0, pt.x() / max(1, self.width() - 1)))
+        v = max(0.0, min(1.0, 1.0 - pt.y() / max(1, self.height() - 1)))
+        self._s, self._v = s, v
+        self.update()
+        self.changed.emit(s, v)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._pick(event.position())
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._pick(event.position())
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(0, 0, self.width(), self.height())
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10, 10)
+        p.setClipPath(path)
+
+        hue_col = QColor.fromHsvF(self._h, 1.0, 1.0)
+        p.fillRect(rect, hue_col)
+        white_grad = QLinearGradient(0, 0, self.width(), 0)
+        white_grad.setColorAt(0.0, QColor(255, 255, 255, 255))
+        white_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(rect, white_grad)
+        black_grad = QLinearGradient(0, 0, 0, self.height())
+        black_grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+        black_grad.setColorAt(1.0, QColor(0, 0, 0, 255))
+        p.fillRect(rect, black_grad)
+
+        cx = self._s * (self.width() - 1)
+        cy = (1.0 - self._v) * (self.height() - 1)
+        p.setClipping(False)
+        p.setPen(QPen(QColor("#000000"), 3.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
+        p.setPen(QPen(QColor("#ffffff"), 2.0))
+        p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
+        p.end()
+
+
+class _HueBar(QWidget):
+    """Vertical Hue rainbow slider."""
+    changed = Signal(float)
+
+    def __init__(self, h=0.6, parent=None):
+        super().__init__(parent)
+        self._h = h
+        self._dragging = False
+        self.setFixedSize(22, 180)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_hue(self, h):
+        self._h = max(0.0, min(1.0, h))
+        self.update()
+
+    def _pick(self, pos):
+        pt = _as_point(pos)
+        h = max(0.0, min(0.999, pt.y() / max(1, self.height() - 1)))
+        self._h = h
+        self.update()
+        self.changed.emit(h)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._pick(event.position())
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._pick(event.position())
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(3, 0, self.width() - 6, self.height())
+        path = QPainterPath()
+        path.addRoundedRect(rect, 7, 7)
+        grad = QLinearGradient(0, 0, 0, self.height())
+        for step in range(7):
+            grad.setColorAt(step / 6.0, QColor.fromHsvF(min(0.999, step / 6.0), 1.0, 1.0))
+        p.fillPath(path, grad)
+        cy = self._h * (self.height() - 1)
+        p.setPen(QPen(QColor("#ffffff"), 2.0))
+        p.setBrush(QColor.fromHsvF(self._h, 1.0, 1.0))
+        p.drawRoundedRect(QRectF(1, max(1, min(self.height() - 9, cy - 4)),
+                                 self.width() - 2, 8), 4, 4)
+        p.end()
+
+
+class ColorPickerDialog(QDialog):
+    """Modern themed color picker replacing Qt's legacy Windows 98 QColorDialog."""
+
+    def __init__(self, parent, initial_hex="#5b8def", title="",
+                 swatches=CHART_COLOURS, allow_reset=False):
+        super().__init__(parent)
+        self.setWindowTitle(title or tr("Pick color"))
+        self.setFixedWidth(330)
+        self.selected_hex = None
+        self.reset_requested = False
+
+        col = QColor(initial_hex or "#5b8def")
+        if not col.isValid():
+            col = QColor("#5b8def")
+        h, s, v, _ = col.getHsvF()
+        self._h = h if h >= 0 else 0.6
+        self._s = max(0.0, s)
+        self._v = max(0.0, v)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+
+        picker_row = QHBoxLayout()
+        picker_row.setSpacing(12)
+        self.sv = _SVSquare(self._h, self._s, self._v, self)
+        self.hue = _HueBar(self._h, self)
+        self.sv.changed.connect(self._on_sv)
+        self.hue.changed.connect(self._on_hue)
+        picker_row.addWidget(self.sv)
+        picker_row.addWidget(self.hue)
+        picker_row.addStretch(1)
+        outer.addLayout(picker_row)
+
+        # Curated swatches (2 rows x 7)
+        sw_grid = QGridLayout()
+        sw_grid.setSpacing(6)
+        for i, hex_code in enumerate(swatches[:14]):
+            btn = QPushButton("")
+            btn.setFixedSize(28, 22)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setAutoDefault(False)
+            btn.setStyleSheet(
+                f"QPushButton{{background:{hex_code};border:1px solid rgba(255,255,255,0.18);"
+                f"border-radius:7px;padding:0;}}"
+                f"QPushButton:hover{{border:2px solid #ffffff;}}"
+            )
+            btn.clicked.connect(lambda _c=False, hx=hex_code: self._set_hex(hx))
+            sw_grid.addWidget(btn, i // 7, i % 7)
+        outer.addLayout(sw_grid)
+
+        # Live preview + Hex input
+        hex_row = QHBoxLayout()
+        hex_row.setSpacing(10)
+        self.preview = QLabel("")
+        self.preview.setFixedSize(44, 30)
+        hex_row.addWidget(self.preview)
+        self.hex_edit = QLineEdit()
+        self.hex_edit.setPlaceholderText("#5b8def")
+        self.hex_edit.textEdited.connect(self._on_hex_typed)
+        hex_row.addWidget(self.hex_edit, 1)
+        outer.addLayout(hex_row)
+
+        # Action buttons
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        if allow_reset:
+            reset_btn = QPushButton(tr("Reset"))
+            reset_btn.setAutoDefault(False)
+            reset_btn.clicked.connect(self._do_reset)
+            btns.addWidget(reset_btn)
+        btns.addStretch(1)
+        cancel_btn = QPushButton(tr("Cancel"))
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn = QPushButton(tr("Apply"))
+        ok_btn.setObjectName("primary")
+        ok_btn.setAutoDefault(False)
+        ok_btn.clicked.connect(self._do_accept)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(ok_btn)
+        outer.addLayout(btns)
+
+        self._sync_ui()
+
+    def _current_hex(self):
+        return QColor.fromHsvF(self._h, self._s, self._v).name()
+
+    def _sync_ui(self, update_edit=True):
+        hx = self._current_hex()
+        self.preview.setStyleSheet(
+            f"background:{hx};border-radius:8px;border:1px solid rgba(255,255,255,0.22);"
+        )
+        if update_edit:
+            self.hex_edit.blockSignals(True)
+            self.hex_edit.setText(hx)
+            self.hex_edit.blockSignals(False)
+
+    def _on_sv(self, s, v):
+        self._s, self._v = s, v
+        self._sync_ui()
+
+    def _on_hue(self, h):
+        self._h = h
+        self.sv.set_hsv(self._h, self._s, self._v)
+        self._sync_ui()
+
+    def _set_hex(self, hex_code):
+        col = QColor(hex_code)
+        if not col.isValid():
+            return
+        h, s, v, _ = col.getHsvF()
+        if h >= 0:
+            self._h = h
+        self._s, self._v = max(0.0, s), max(0.0, v)
+        self.hue.set_hue(self._h)
+        self.sv.set_hsv(self._h, self._s, self._v)
+        self._sync_ui()
+
+    def _on_hex_typed(self, text):
+        raw = text.strip()
+        if not raw.startswith("#"):
+            raw = "#" + raw
+        if len(raw) in (4, 7) and QColor(raw).isValid():
+            col = QColor(raw)
+            h, s, v, _ = col.getHsvF()
+            if h >= 0:
+                self._h = h
+            self._s, self._v = max(0.0, s), max(0.0, v)
+            self.hue.set_hue(self._h)
+            self.sv.set_hsv(self._h, self._s, self._v)
+            self._sync_ui(update_edit=False)
+
+    def _do_reset(self):
+        self.reset_requested = True
+        self.accept()
+
+    def _do_accept(self):
+        self.selected_hex = self._current_hex()
+        self.accept()
+
+
 class BarChart(QWidget):
     """Stacked reading time per day, one colour per visual novel (ManicTime style)."""
 
@@ -3519,12 +4144,13 @@ class StatsPage(Page):
         cards = QHBoxLayout()
         cards.setSpacing(12)
         self.card_values = {}
+        self._kpi_cards = []
         for key, caption in (("read", "TIME READ"), ("novels", "VISUAL NOVELS"),
                              ("sessions", "SESSIONS")):
             card = QFrame()
             card.setObjectName("card")
             layout = QVBoxLayout(card)
-            layout.setContentsMargins(14, 12, 14, 12)
+            layout.setContentsMargins(16, 14, 16, 14)
             label = QLabel(tr(caption))
             label.setObjectName("caps")
             value = QLabel("0s")
@@ -3533,6 +4159,7 @@ class StatsPage(Page):
             layout.addWidget(value)
             cards.addWidget(card, 1)
             self.card_values[key] = value
+            self._kpi_cards.append(card)
         content.addLayout(cards)
 
         chart_card = QFrame()
@@ -3540,15 +4167,36 @@ class StatsPage(Page):
         chart_layout = QVBoxLayout(chart_card)
         chart_layout.setContentsMargins(14, 10, 14, 6)
         chart_layout.setSpacing(2)
+        chart_header = QHBoxLayout()
+        chart_header.setContentsMargins(0, 0, 0, 0)
+        chart_header.setSpacing(8)
         self.chart_title = QLabel(tr("PER DAY"))
         self.chart_title.setObjectName("caps")
-        chart_layout.addWidget(self.chart_title)
+        chart_header.addWidget(self.chart_title)
+        chart_header.addStretch(1)
+        color_lbl = QLabel(tr("Colors"))
+        color_lbl.setObjectName("sub")
+        chart_header.addWidget(color_lbl)
+        self.color_mode_box = QComboBox()
+        self.color_mode_box.addItem(tr("Fixed per game"), "fixed")
+        self.color_mode_box.addItem(tr("By date order"), "order")
+        saved_mode = ((self.window.config.get("ui") or {}).get("chart_color_mode") or "fixed")
+        mode_idx = self.color_mode_box.findData(saved_mode)
+        self.color_mode_box.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+        self.color_mode_box.currentIndexChanged.connect(self._color_mode_changed)
+        chart_header.addWidget(self.color_mode_box)
+        chart_layout.addLayout(chart_header)
         self.chart = BarChart()
         chart_layout.addWidget(self.chart)
         self.legend = QLabel("")
         self.legend.setObjectName("help")
         self.legend.setTextFormat(Qt.RichText)
         self.legend.setWordWrap(True)
+        self.legend.setOpenExternalLinks(False)
+        self.legend.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.legend.setToolTip(tr("Click a game to set its chart color"))
+        self.legend.linkActivated.connect(self._on_legend_clicked)
+        self._legend_keys = []
         chart_layout.addWidget(self.legend)
         content.addWidget(chart_card)
 
@@ -3802,8 +4450,7 @@ class StatsPage(Page):
                 for key in buckets.get(label, {}):
                     if key not in keys:
                         keys.append(key)
-            colours = {key: CHART_COLOURS[index % len(CHART_COLOURS)]
-                       for index, key in enumerate(keys)}
+            colours = self._assign_chart_colours(keys)
             self.chart_title.setText(tr("PER DAY"))
             self.chart.set_data(
                 [(label[5:], sorted(buckets.get(label, {}).items(),
@@ -3835,8 +4482,7 @@ class StatsPage(Page):
                 for key in buckets.get(label, {}):
                     if key not in keys:
                         keys.append(key)
-            colours = {key: CHART_COLOURS[index % len(CHART_COLOURS)]
-                       for index, key in enumerate(keys)}
+            colours = self._assign_chart_colours(keys)
             self.chart_title.setText(tr("PER MONTH"))
             self.chart.set_data(
                 [(label, sorted(buckets.get(label, {}).items(),
@@ -3844,10 +4490,81 @@ class StatsPage(Page):
                  for label in months], colours)
             self._update_legend(colours)
 
+    def _assign_chart_colours(self, keys):
+        mode = (self.color_mode_box.currentData()
+                if hasattr(self, "color_mode_box") else "fixed")
+        custom = (self.window.config.get("ui") or {}).get("game_colors") or {}
+        if mode == "order":
+            out = {key: CHART_COLOURS[index % len(CHART_COLOURS)]
+                   for index, key in enumerate(keys)}
+        else:
+            out = {}
+            n = len(CHART_COLOURS)
+            for key in keys:
+                digest = hashlib.md5(str(key).encode("utf-8")).digest()
+                idx = int.from_bytes(digest[:4], "big") % n
+                out[key] = CHART_COLOURS[idx]
+        for key in keys:
+            picked = custom.get(key)
+            if isinstance(picked, str) and picked.startswith("#") and len(picked) in (4, 7):
+                out[key] = picked
+        return out
+
+    def _color_mode_changed(self, _index):
+        mode = self.color_mode_box.currentData() or "fixed"
+        ui_cfg = self.window.config.setdefault("ui", {})
+        if ui_cfg.get("chart_color_mode") != mode:
+            ui_cfg["chart_color_mode"] = mode
+            try:
+                store.save_config(self.window.config)
+            except Exception:
+                pass
+        self.refresh()
+
+    def _on_legend_clicked(self, href):
+        try:
+            idx = int(href)
+        except (TypeError, ValueError):
+            return
+        if not (0 <= idx < len(self._legend_keys)):
+            return
+        key = self._legend_keys[idx]
+        self._pick_game_color(key)
+
+    def _pick_game_color(self, key):
+        ui_cfg = self.window.config.setdefault("ui", {})
+        custom = ui_cfg.setdefault("game_colors", {})
+        current_hex = custom.get(key) or self.chart.colours.get(key) or CHART_COLOURS[0]
+        dlg = ColorPickerDialog(
+            self, initial_hex=current_hex,
+            title=tr("Chart color \u2013 %s") % key,
+            allow_reset=(key in custom),
+        )
+        if not dlg.exec():
+            return
+        if dlg.reset_requested:
+            custom.pop(key, None)
+        elif dlg.selected_hex:
+            custom[key] = dlg.selected_hex
+        try:
+            store.save_config(self.window.config)
+        except Exception:
+            pass
+        self.refresh()
+
     def _update_legend(self, colours):
+        import html as _html
+        items = list(colours.items())[:14]
+        self._legend_keys = [key for key, _colour in items]
+        text_col = self.window.palette.get("subtext", "#a0a0a0")
         parts = []
-        for key, colour in list(colours.items())[:14]:
-            parts.append('<span style="color:%s;">&#9632;</span>&nbsp;%s' % (colour, key))
+        for idx, (key, colour) in enumerate(items):
+            safe_name = _html.escape(str(key))
+            parts.append(
+                '<a href="%d" style="text-decoration:none;color:%s;">'
+                '<span style="color:%s;">&#9632;</span>&nbsp;%s</a>'
+                % (idx, text_col, colour, safe_name)
+            )
         self.legend.setText("&nbsp;&nbsp;&nbsp;".join(parts))
 
     def export_csv(self):
@@ -6433,6 +7150,51 @@ class SettingsPage(ScreenshotSettingsMixin, Page):
                               "ratings once per launch. Requires an internet connection; failures are ignored."))
 
         layout.addSpacing(14)
+        layout.addWidget(QLabel(tr("Theme")))
+        self.theme_box = NoWheelCombo()
+        self.theme_box.setObjectName("theme")
+        for key, label in THEME_CHOICES:
+            self.theme_box.addItem(tr(label), key)
+        cur_theme = config.get("theme") or "dark"
+        t_idx = self.theme_box.findData(cur_theme)
+        self.theme_box.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+        self.theme_box.currentIndexChanged.connect(self._theme_changed)
+        theme_row = QHBoxLayout()
+        theme_row.addWidget(self.theme_box)
+        theme_row.addStretch(1)
+        layout.addLayout(theme_row)
+
+        # Material 3 Expressive seed color picker row (shown only when M3E theme is active)
+        self.m3e_color_row_widget = QWidget()
+        self.m3e_color_row_widget.setStyleSheet("background:transparent;")
+        m3e_row = QHBoxLayout(self.m3e_color_row_widget)
+        m3e_row.setContentsMargins(0, 6, 0, 2)
+        m3e_row.setSpacing(6)
+        m3e_row.addWidget(QLabel(tr("Accent color")))
+        self._m3e_swatch_btns = []
+        for hx, _name in M3E_SEED_PRESETS:
+            sw = QPushButton("")
+            sw.setFixedSize(26, 22)
+            sw.setCursor(Qt.PointingHandCursor)
+            sw.setAutoDefault(False)
+            sw.setStyleSheet(
+                f"QPushButton{{background:{hx};border:1px solid rgba(255,255,255,0.25);"
+                f"border-radius:11px;padding:0;}}"
+                f"QPushButton:hover{{border:2px solid #ffffff;}}"
+            )
+            sw.clicked.connect(lambda _c=False, c=hx: self._set_m3e_seed(c))
+            m3e_row.addWidget(sw)
+            self._m3e_swatch_btns.append(sw)
+        self.m3e_custom_btn = QPushButton(tr("Custom\u2026"))
+        self.m3e_custom_btn.setAutoDefault(False)
+        self.m3e_custom_btn.clicked.connect(self._pick_m3e_seed)
+        m3e_row.addWidget(self.m3e_custom_btn)
+        m3e_row.addStretch(1)
+        layout.addWidget(self.m3e_color_row_widget)
+        self._sync_m3e_seed_row()
+        self._help(layout, tr("Switches between Dark, Light, and Material 3 Expressive themes immediately."))
+
+        layout.addSpacing(14)
         layout.addWidget(QLabel(tr("Language")))
         self.language_box = NoWheelCombo()
         self.language_box.setObjectName("language")
@@ -6525,6 +7287,34 @@ class SettingsPage(ScreenshotSettingsMixin, Page):
         strings.apply_language(self.window.config.get("language") or "en")
         self._retranslate_tabs()
         QMessageBox.information(self, tr("Translations"), "Reloaded from hp2/locales.")
+
+    def _sync_m3e_seed_row(self):
+        key = (self.theme_box.currentData() or "dark") if hasattr(self, "theme_box") else "dark"
+        if hasattr(self, "m3e_color_row_widget"):
+            self.m3e_color_row_widget.setVisible(key in ("m3e_dark", "m3e_light"))
+
+    def _set_m3e_seed(self, seed_hex):
+        self.window.set_m3e_seed(seed_hex)
+
+    def _pick_m3e_seed(self):
+        cur = self.window.config.get("m3e_seed") or M3E_SEED_DEFAULT
+        dlg = ColorPickerDialog(
+            self, initial_hex=cur,
+            title=tr("Material 3 Expressive color"),
+            swatches=tuple(hx for hx, _ in M3E_SEED_PRESETS) + CHART_COLOURS[:8],
+            allow_reset=(cur.lower() != M3E_SEED_DEFAULT),
+        )
+        if not dlg.exec():
+            return
+        if dlg.reset_requested:
+            self.window.set_m3e_seed(M3E_SEED_DEFAULT)
+        elif dlg.selected_hex:
+            self.window.set_m3e_seed(dlg.selected_hex)
+
+    def _theme_changed(self, _index):
+        key = self.theme_box.currentData() or "dark"
+        self._sync_m3e_seed_row()
+        self.window.set_theme(key)
 
     def _language_changed(self, _index):
         code = self.language_box.currentData() or "en"
@@ -9476,7 +10266,7 @@ class GameEditorDialog(QDialog):
         self.setWindowTitle(tr("Game Details"))
         self.setPalette(_build_qpalette(window.palette))
         self.setStyleSheet(f"QDialog{{background:{window.palette['bg']};}}")
-        apply_dark_title(self, window.palette is DARK)
+        apply_dark_title(self, is_dark_palette(window.palette))
         self.setMinimumWidth(840)
         screen = QApplication.primaryScreen()
         max_h = (screen.availableGeometry().height() - 60) if screen else 860
@@ -10053,9 +10843,9 @@ class GameEditorDialog(QDialog):
                 return
             self.game["emulator"] = emu
             self.game["emulator_title_id"] = tid
-            if emu == "ryujinx" and self._detected_rom_path:
+            if emu in ("ryujinx", "eden") and self._detected_rom_path:
                 self.game["emulator_rom_path"] = self._detected_rom_path
-            elif emu != "ryujinx":
+            elif emu not in ("ryujinx", "eden"):
                 self.game.pop("emulator_rom_path", None)
         else:
             self.game.pop("emulator", None)
@@ -10100,13 +10890,24 @@ class SessionsDialog(QDialog):
                             if only_title else tr("All sessions"))
         self.resize(720, 500)
         outer = QVBoxLayout(self)
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(0, 0, 0, 0)
+        head_row.setSpacing(8)
         head = QLabel((tr("Sessions of %s between %s and %s")
                        % (only_title, day_from, day_to))
                       if only_title else
                       tr("Every reading session between %s and %s")
                       % (day_from, day_to))
         head.setObjectName("sub")
-        outer.addWidget(head)
+        head_row.addWidget(head, 1)
+        if only_title:
+            self.color_btn = QPushButton(tr("Chart color"))
+            self.color_btn.setAutoDefault(False)
+            self.color_btn.setCursor(Qt.PointingHandCursor)
+            self.color_btn.clicked.connect(self._pick_chart_color)
+            head_row.addWidget(self.color_btn)
+            self._sync_color_btn()
+        outer.addLayout(head_row)
         self.note = QLabel("")
         self.note.setObjectName("sub")
         outer.addWidget(self.note)
@@ -10166,6 +10967,27 @@ class SessionsDialog(QDialog):
         buttons.addWidget(close)
         outer.addLayout(buttons)
         self._reload()
+
+    def _sync_color_btn(self):
+        if not hasattr(self, "color_btn") or not self.only_title:
+            return
+        custom = ((self.page.window.config.get("ui") or {}).get("game_colors") or {})
+        hx = custom.get(self.only_title) or self.page.chart.colours.get(self.only_title) or CHART_COLOURS[0]
+        pix = QPixmap(12, 12)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QColor(hx))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(1, 1, 10, 10)
+        p.end()
+        self.color_btn.setIcon(QIcon(pix))
+
+    def _pick_chart_color(self):
+        if not self.only_title:
+            return
+        self.page._pick_game_color(self.only_title)
+        self._sync_color_btn()
 
     def _reload(self):
         from .core import format_time
@@ -10636,7 +11458,7 @@ class AddGameDialog(QDialog):
             if tid:
                 self.game["emulator"] = emu
                 self.game["emulator_title_id"] = tid
-                if emu == "ryujinx" and self._detected_rom_path:
+                if emu in ("ryujinx", "eden") and self._detected_rom_path:
                     self.game["emulator_rom_path"] = self._detected_rom_path
         self.accept()
 
@@ -11129,7 +11951,11 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         self.config = app.config
         # 2.3.2: the light theme used to be session-only; the choice is kept now
         stored_theme = str((self.config or {}).get("theme") or "").strip().lower()
-        self.palette = LIGHT if stored_theme == "light" else DARK
+        stored_seed = str((self.config or {}).get("m3e_seed") or M3E_SEED_DEFAULT).strip()
+        self.palette = resolve_theme_palette(stored_theme, stored_seed)
+        qapp = QApplication.instance()
+        if qapp is not None and not isinstance(qapp.style(), NoFocusRectStyle):
+            qapp.setStyle(NoFocusRectStyle(qapp.style()))
         self.visible_games = []
         self._cover_callbacks = {}
 
@@ -11216,6 +12042,7 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         side_column.setContentsMargins(EDGE, 14, EDGE, 10)
         side_column.setSpacing(4)
         self.nav_buttons = []
+        self._nav_icon_kinds = ("library", "detection", "statistics", "screenshots", "settings")
         for index, label in enumerate((tr("Library"), tr("Detection"),
                                        tr("Statistics"), tr("Screenshots"),
                                        tr("Settings"))):
@@ -11223,9 +12050,11 @@ class MainWindow(ScreenshotMixin, QMainWindow):
             button.setObjectName("nav")
             button.setCheckable(True)
             button.setChecked(index == 0)
+            button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda _c=False, i=index: self.go(i))
             side_column.addWidget(button)
             self.nav_buttons.append(button)
+        self._side_layout = side_column
         side_column.addStretch(1)
         self.status_label = QLabel(tr("Waiting for a game…"))
         self.status_label.setObjectName("sub")
@@ -11258,16 +12087,15 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         bar = QHBoxLayout(self.status_bar)
         bar.setContentsMargins(EDGE, 5, EDGE, 7)
         bar.setSpacing(0)
+        self._status_bar_layout = bar
         self.status_text = QLabel("Waiting for a game\u2026")
         self.status_text.setObjectName("sub")
         self.status_text.setTextFormat(Qt.RichText)
         bar.addWidget(self.status_text, 1)
-        column.addWidget(self.status_bar)
-
         self.grip = QSizeGrip(shell)
-        self.grip.setFixedSize(16, 16)
-        column.addWidget(self.grip, 0, Qt.AlignRight)
-        column.addWidget(self.grip, 0, Qt.AlignRight)
+        self.grip.setFixedSize(14, 14)
+        bar.addWidget(self.grip, 0, Qt.AlignBottom)
+        column.addWidget(self.status_bar)
 
         if (self.config.get("ui") or {}).get("sidebar_collapsed"):
             self.sidebar.setVisible(False)
@@ -11291,7 +12119,7 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         self.apply_theme()
         self._setup_icon()
         self._dark_filter = DarkDialogFilter(
-            lambda: self.palette is DARK,
+            lambda: is_dark_palette(self.palette),
             get_palette=lambda: _build_qpalette(self.palette),
         )
         QApplication.instance().installEventFilter(self._dark_filter)
@@ -11771,6 +12599,8 @@ class MainWindow(ScreenshotMixin, QMainWindow):
                             | Qt.WindowActive)
         self.raise_()
         self.activateWindow()
+        if getattr(self, "native_snap", False):
+            winframe.apply_native_frame(self)
         self.update()
 
     def save_window_state(self):
@@ -11807,6 +12637,9 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         self.stack.setCurrentIndex(index)
         for position, button in enumerate(self.nav_buttons):
             button.setChecked(position == index)
+        self._refresh_nav_icons()
+        if hasattr(self, "sidebar"):
+            self.sidebar.update()
         # paint the page the moment it opens: while a game runs the clock tick
         # owns the numbers, and it would otherwise arrive up to a second later
         if index == 2:
@@ -11826,16 +12659,78 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         except Exception:
             pass
 
-    def toggle_theme(self):
-        self.palette = LIGHT if self.palette is DARK else DARK
+    def set_theme(self, theme_key):
+        key = (theme_key or "dark").strip().lower()
+        if key not in THEMES:
+            key = "dark"
+        seed = str((self.config or {}).get("m3e_seed") or M3E_SEED_DEFAULT).strip()
+        self.palette = resolve_theme_palette(key, seed)
         self.apply_theme()
-        # remember the choice: this is why light mode never survived a restart
         try:
-            self.config["theme"] = "light" if self.palette is LIGHT else "dark"
+            self.config["theme"] = key
             store.save_config(self.config)
-            debug_log("theme switched to %s" % self.config["theme"])
+            debug_log("theme switched to %s" % key)
         except Exception:
             pass
+
+    def set_m3e_seed(self, seed_hex):
+        col = QColor(seed_hex or M3E_SEED_DEFAULT)
+        if not col.isValid():
+            return
+        hx = col.name()
+        self.config["m3e_seed"] = hx
+        key = str((self.config or {}).get("theme") or "dark").strip().lower()
+        if key in ("m3e_dark", "m3e_light"):
+            self.palette = resolve_theme_palette(key, hx)
+            self.apply_theme()
+        try:
+            store.save_config(self.config)
+        except Exception:
+            pass
+
+    def toggle_theme(self):
+        cur = (self.config.get("theme") or "dark").lower()
+        self.set_theme("light" if cur == "dark" else "dark")
+
+    def _refresh_nav_icons(self):
+        expressive = bool(self.palette.get("expressive"))
+        active_col = self.palette.get("on_primary_container", "#ffffff")
+        idle_col = self.palette.get("subtext", "#9aa0aa")
+        for idx, button in enumerate(getattr(self, "nav_buttons", ())):
+            if expressive and idx < len(getattr(self, "_nav_icon_kinds", ())):
+                col = active_col if button.isChecked() else idle_col
+                button.setIcon(paint_nav_icon(self._nav_icon_kinds[idx], col, size=18))
+                button.setIconSize(QSize(18, 18))
+            else:
+                button.setIcon(QIcon())
+
+    def _apply_expressive_layout(self):
+        """Switch structural layout geometry between Classic and Material 3 Expressive."""
+        expressive = bool(self.palette.get("expressive"))
+        if hasattr(self, "title_bar"):
+            self.title_bar.setFixedHeight(42 if expressive else 36)
+        if hasattr(self, "title_line"):
+            self.title_line.setVisible(not expressive)
+        if hasattr(self, "sidebar"):
+            self.sidebar.setFixedWidth(196 if expressive else 190)
+        if hasattr(self, "_side_layout"):
+            if expressive:
+                self._side_layout.setContentsMargins(12, 16, 12, 14)
+                self._side_layout.setSpacing(8)
+            else:
+                self._side_layout.setContentsMargins(EDGE, 14, EDGE, 10)
+                self._side_layout.setSpacing(4)
+        if hasattr(self, "_status_bar_layout"):
+            if expressive:
+                self._status_bar_layout.setContentsMargins(18, 7, 18, 7)
+            else:
+                self._status_bar_layout.setContentsMargins(EDGE, 5, EDGE, 7)
+        if hasattr(self, "stats_page") and hasattr(self.stats_page, "_kpi_cards"):
+            for i, card in enumerate(self.stats_page._kpi_cards):
+                card.setObjectName(f"kpi{i}" if expressive else "card")
+                card.style().unpolish(card)
+                card.style().polish(card)
+        self._refresh_nav_icons()
 
     def apply_theme(self):
         self.palette_bg = self.palette["bg"]
@@ -11847,6 +12742,7 @@ class MainWindow(ScreenshotMixin, QMainWindow):
         palette["arrow"] = arrow_icon_path()
         self.setUpdatesEnabled(False)
         try:
+            self._apply_expressive_layout()
             self.setStyleSheet(qss(palette))
             self.title_line.update()
             self.title_frame.update()
@@ -11861,10 +12757,7 @@ class MainWindow(ScreenshotMixin, QMainWindow):
                     self.settings_page.refresh_variables()
                 else:
                     self.settings_page._vars_dirty = True
-            moon = self.palette is DARK
-            self.title_bar.theme_button.setIcon(
-                paint_moon(hole=self.palette["bg"]) if moon
-                else paint_sun())
+            apply_dark_title(self, is_dark_palette(self.palette))
             self.now_page.update_from_engine()
             if hasattr(self, "library_page"):
                 self.library_page.update_icons()

@@ -4,6 +4,7 @@ from .winapi import *        # ctypes layer: foreground window, idle, process sn
 from .emulators import (
     emulator_key_from_exe,
     entry_emulator_key,
+    inspect_eden_pid,
     inspect_ryujinx_pid,
     is_emulator_entry,
     is_known_emulator_exe,
@@ -102,6 +103,19 @@ class DetectorMixin:
             else:
                 exe_hint = game.get("exe") or ""
                 info = inspect_ryujinx_pid(pid, exe_path=exe_hint)
+                if open_files_cache is not None:
+                    open_files_cache[pid] = info
+            wanted_id = normalize_ryujinx_title_id(game.get("emulator_title_id") or "")
+            if info and wanted_id and info.get("title_id") == wanted_id:
+                return 100, info
+            return 0, None
+        if emu == "eden":
+            # Fast incremental log reader (~0.02 ms) for Eden (nightly & master)
+            if open_files_cache is not None and pid in open_files_cache:
+                info = open_files_cache[pid]
+            else:
+                exe_hint = game.get("exe") or ""
+                info = inspect_eden_pid(pid, exe_path=exe_hint)
                 if open_files_cache is not None:
                     open_files_cache[pid] = info
             wanted_id = normalize_ryujinx_title_id(game.get("emulator_title_id") or "")
@@ -496,10 +510,10 @@ class DetectorMixin:
                     wanted_id = normalize_vita3k_title_id(game.get("emulator_title_id") or "")
                     if not parsed or (wanted_id and parsed["title_id"] != wanted_id):
                         return "paused", "vita3k-non-game-window-focused"
-                elif emu == "ryujinx":
+                elif emu in ("ryujinx", "eden"):
                     _sc, parsed = self._emulator_score_for_pid(game, fg)
                     if parsed and parsed.get("paused"):
-                        return "paused", "ryujinx-emulation-paused"
+                        return "paused", f"{emu}-emulation-paused"
             return "focused", "foreground-is-matched-pid"
         # The matched process is a launcher/wrapper and the window belongs to a
         # child of it (Locale Emulator, GalFC, bootstrapper, game relaunching).

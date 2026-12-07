@@ -2,17 +2,26 @@
 
 ## 2.4.2 - 2026-12-07
 
-**In short:** Stability hotfix eliminating rare, silent native crashes (`shiboken6.abi3.dll` `0xc0000005` access violations and `ntdll.dll` `0xc0000374` heap corruption) and adding a native crash log (`crash.log`).
-
-### Fixed
-- **Eliminated cross-thread `shiboken6` Python object marshalling in the focus hook (`hp2/ui.py`):** Replaced `Signal(object)` on `_FocusBridge` with a zero-argument `Signal()` backed by a thread-safe `queue.SimpleQueue`, preventing rare `shiboken6.abi3.dll` (`0xc0000005`) crashes when the Win32 WinEvent hook fires concurrently with Python GC / GUI thread activity.
-- **Fixed unprototyped 64-bit Win32 `ctypes` calls (`hp2/engine.py`, `hp2/winapi.py`, `hp2/winframe.py`, `hp2/hotkey.py`, `main.py`):**
-  - Switched `start_focus_hook` to private `ctypes.WinDLL("user32")` / `ole32` instances with explicit 64-bit `argtypes` / `restype` for `SetWinEventHook` (`HANDLE`), `UnhookWinEvent`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `MsgWaitForMultipleObjectsEx`, and `CoInitialize`.
-  - Moved `OpenProcess` / `WaitForSingleObject` / `CloseHandle` prototypes to module load in `hp2/winapi.py` so `wait_for_process_exit()` never mutates global `ctypes.windll.kernel32` prototypes at runtime.
-  - Added explicit 64-bit prototypes for `CreateMutexW`, `FindWindowW`, `ShowWindow`, `SetForegroundWindow`, `SetWindowPos`, `RegisterWindowMessageW`, `PostMessageW`, `DwmExtendFrameIntoClientArea` (with proper `_MARGINS` struct), and `RegisterHotKey` / `UnregisterHotKey`.
+**In short:** Stability hotfix for rare silent crashes (`crash.log`), **Material 3 Expressive** themes with dynamic accent color selection, customizable Statistics chart colors, **Eden (Nintendo Switch)** emulator support (nightly & master), and UI polish fixes.
 
 ### Added
+- **Material 3 Expressive themes & Theme selector (`Settings → General`):**
+  - Moved theme switching out of the title bar into **Settings → General → Theme** (`Dark`, `Light`, `Material 3 Expressive (Dark)`, `Material 3 Expressive (Light)`) while preserving Classic Dark and Light modes intact.
+  - Added a dynamic **Accent color** seed selector (presets + custom color picker) for Material 3 Expressive, generating full tonal surfaces, rounded tonal navigation drawer with vector icons, pill controls, and 3-tone KPI cards.
+- **Customizable Statistics chart colors (`hp2/ui.py`):**
+  - Added a **Colors** mode selector on the Statistics page (`Fixed per game` default so each game keeps a consistent color across date ranges, or `By date order`).
+  - Added per-game custom chart colors (clickable directly from the chart legend or via the **Chart color** button inside per-game **Sessions**), powered by a new themed `ColorPickerDialog` replacing the legacy system color picker.
+- **Eden (Nintendo Switch) emulator support (`hp2/emulators.py`, `hp2/detector.py`, `hp2/ui.py`):**
+  - Added zero-false-positive support for **Eden** (`eden.exe`, `eden-cli.exe`, and nightly/master builds; both portable `user/log/eden_log.txt` and `%APPDATA%\eden\log\eden_log.txt`), matching strictly by 16-char Switch Title ID via a ~0.04 ms incremental log reader.
+  - Added `Eden (Nintendo Switch)` to the Add/Edit Game emulator dropdown with 1-click **Detect** (capturing `.exe`, Title ID, title, and ROM path) and direct **Start** launching (`eden.exe -g <rom>`).
 - **Native crash logging (`main.py`):** Enabled `faulthandler` at startup writing to `%APPDATA%\HyggerPresence\crash.log` so any future native crash leaves an exact thread & Python stack trace.
+
+### Fixed
+- **Eliminated cross-thread `shiboken6` Python object marshalling in the focus hook (`hp2/ui.py`):** Replaced `Signal(object)` on `_FocusBridge` with a zero-argument `Signal()` backed by a thread-safe `queue.SimpleQueue`, preventing rare `shiboken6.abi3.dll` (`0xc0000005`) crashes.
+- **Fixed unprototyped 64-bit Win32 `ctypes` calls (`hp2/engine.py`, `hp2/winapi.py`, `hp2/winframe.py`, `hp2/hotkey.py`, `main.py`):** Declared explicit 64-bit `argtypes` / `restype` across all Win32 hook, process, window-frame, DWM, and hotkey calls, preventing rare `ntdll.dll` (`0xc0000374`) heap corruption.
+- **UI & window polish (`hp2/ui.py`, `hp2/winframe.py`):**
+  - Removed dotted white focus rectangles globally (`NoFocusRectStyle`) and eliminated 1 px fractional-DPI ghost lines in the sidebar and Library cover grid.
+  - Fixed `QSpinBox` (`Idle after`) left text padding inside rounded pills, tightened M3E toolbar buttons & sidebar width so no button text clips, tucked `QSizeGrip` into the status bar, and widened window edge/corner resize hit zones.
 
 ## 2.4.1 - 2026-12-06
 
