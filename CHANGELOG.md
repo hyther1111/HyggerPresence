@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.4.3 - 2026-12-11
+
+**In short:** Crash hotfix eliminating the `proc-exit-wait` thread leak & background-thread heap corruption (`0xc0000374`), cross-thread Qt `eventFilter` access violations (`0xc0000005`), and the 1 px fractional-DPI cover-grid scroll sliver.
+
+### Fixed
+- **Fixed `proc-exit-wait` thread leak & `0xc0000374` heap corruption on game close (`hp2/winapi.py`, `hp2/engine.py`):**
+  - Replaced `WaitForSingleObject(..., INFINITE)` with `WaitForMultipleObjects` against a manual-reset `CreateEventW` cancel handle so `cancel()` wakes and terminates replaced waiters immediately with zero leaked threads or handles.
+  - Deduplicated `_arm_exit_watch` by `watch_pid = min(pids)` so child-process churn never spawns duplicate waiter threads for the same game.
+  - Stopped calling SQLite (`_flush` / `_expire_sessions`) or `running_games()` from the background `proc-exit-wait` thread; `_on_exit()` now only invalidates the scan cache and wakes the GUI thread safely through `_FocusBridge`.
+- **Fixed cross-thread `eventFilter` access violation & 64-bit DWM call (`hp2/ui.py`, `hp2/i18n.py`):**
+  - Guarded both `DarkDialogFilter.eventFilter` and `i18n._ShowFilter.eventFilter` to return immediately on non-main threads so Qt background threads (e.g. cover downloads) never enter Python `eventFilter` handlers.
+  - Declared explicit 64-bit `argtypes` / `restype` for `dwmapi.DwmSetWindowAttribute` in `apply_dark_title` and stopped forcing `winId()` creation during `QEvent.Polish`.
+- **Fixed 1 px fractional-DPI cover-grid scroll sliver (`hp2/ui.py`):**
+  - Subclassed `QScrollArea` (`_CleanScrollArea`) for the Library cover grid to repaint the 2 px outer viewport seam on `scrollContentsBy`, eliminating the 1-physical-pixel stale bit-blit line at 125% / 150% DPI scaling.
+
 ## 2.4.2 - 2026-12-07
 
 **In short:** Stability hotfix for rare silent crashes (`crash.log`), **Material 3 Expressive** themes with dynamic accent color selection, customizable Statistics chart colors, **Eden (Nintendo Switch)** emulator support (nightly & master), and UI polish fixes.

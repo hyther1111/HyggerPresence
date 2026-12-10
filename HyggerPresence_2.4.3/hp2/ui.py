@@ -326,15 +326,27 @@ def paint_caption(kind, size=13, colour="#9aa4b2"):
     return QIcon(pixmap)
 
 
+_DWM_SET_ATTR = None
+
+
 def apply_dark_title(widget, dark=True):
-    """Ask DWM for a dark title bar (dialogs, message boxes)."""
+    """Ask DWM for a dark title bar (dialogs, message boxes) using 64-bit ctypes."""
+    global _DWM_SET_ATTR
     try:
         import ctypes
+        from ctypes import wintypes
+        if _DWM_SET_ATTR is None:
+            dwmapi = ctypes.WinDLL("dwmapi")
+            fn = dwmapi.DwmSetWindowAttribute
+            fn.restype = ctypes.c_long
+            fn.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPCVOID, wintypes.DWORD]
+            _DWM_SET_ATTR = fn
         hwnd = int(widget.winId())
+        if not hwnd:
+            return
         value = ctypes.c_int(1 if dark else 0)
         for attribute in (20, 19):
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
+            _DWM_SET_ATTR(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
     except Exception:
         pass
 
@@ -348,13 +360,20 @@ class DarkDialogFilter(QObject):
         self._get_palette = get_palette
 
     def eventFilter(self, obj, event):
-        etype = event.type()
-        if isinstance(obj, QDialog) and etype in (QEvent.WinIdChange, QEvent.Polish, QEvent.Show):
-            apply_dark_title(obj, bool(self._get_dark()))
-            if self._get_palette is not None and etype == QEvent.Polish:
+        if threading.current_thread() is not threading.main_thread():
+            return False
+        if obj is None or event is None:
+            return False
+        try:
+            etype = event.type()
+            if etype in (QEvent.Show, QEvent.WinIdChange) and isinstance(obj, QDialog):
+                apply_dark_title(obj, bool(self._get_dark()))
+            elif etype == QEvent.Polish and self._get_palette is not None and isinstance(obj, QDialog):
                 pal = self._get_palette()
                 if pal is not None:
                     obj.setPalette(pal)
+        except Exception:
+            pass
         return False
 
 
@@ -1947,15 +1966,11 @@ class LibraryPage(Page):
         self.grid_host = FlowPanel()
         self.grid_flow = self.grid_host.flow
         self.grid_flow.setContentsMargins(0, 0, 0, 8)
-        self.grid_scroll = QScrollArea()
+        self.grid_scroll = _CleanScrollArea()
         self.grid_scroll.setWidgetResizable(True)
         self.grid_scroll.setFrameShape(QFrame.NoFrame)
         self.grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.grid_scroll.setWidget(self.grid_host)
-        # Repaint viewport cleanly on scroll to prevent 1px fractional-DPI
-        # bit-blit ghost slivers of previous cover rows at the bottom edge.
-        self.grid_scroll.verticalScrollBar().valueChanged.connect(
-            lambda _v: self.grid_scroll.viewport().update())
         self.grid_scroll.hide()
 
         outer.addWidget(self.empty_hint, 1)
@@ -3919,6 +3934,25 @@ def reload_pixmap(size=15, colour="#9aa0aa"):
     painter.drawPath(head)
     painter.end()
     return pixmap.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+
+class _CleanScrollArea(QScrollArea):
+    """QScrollArea that repaints its 2px outer seam on scroll.
+
+    At fractional DPI (125% / 150%), QScrollArea's bit-blit scrolling can leave
+    a 1-physical-pixel sliver of previously scrolled cover cards just outside
+    the viewport's logical bottom edge. Repainting the 2px border on the parent
+    wipes that seam cleanly on every scroll step.
+    """
+
+    def scrollContentsBy(self, dx, dy):     # noqa: N802 - Qt naming
+        super().scrollContentsBy(dx, dy)
+        vp = self.viewport()
+        if vp is not None:
+            vp.update()
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.update(self.geometry().adjusted(-2, -2, 2, 2))
 
 
 class FlowPanel(QWidget):

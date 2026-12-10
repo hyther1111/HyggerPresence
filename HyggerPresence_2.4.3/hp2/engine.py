@@ -1641,8 +1641,10 @@ class Engine(DetectorMixin):
         pids = set(pids or ())
         if not key or not pids:
             return
+        watch_pid = min(pids)
         entry = self._exit_watch.get(key)
-        if entry and entry.get("pids") == pids:
+        if entry and entry.get("watch_pid") == watch_pid:
+            entry["pids"] = pids
             return
         if entry is not None:
             try:
@@ -1651,9 +1653,9 @@ class Engine(DetectorMixin):
                 pass
         # NOTE: watchers of other games stay armed - a game can be closed while a
         # different game is being tracked, and that must still clear its session.
-        thread = wait_for_process_exit(min(pids), lambda: self._on_exit(key, pids))
+        thread = wait_for_process_exit(watch_pid, lambda: self._on_exit(key))
         if thread:
-            self._exit_watch[key] = {"pids": pids, "thread": thread}
+            self._exit_watch[key] = {"watch_pid": watch_pid, "pids": pids, "thread": thread}
 
     def _disarm_exit_watch(self):
         for entry in self._exit_watch.values():
@@ -1663,8 +1665,16 @@ class Engine(DetectorMixin):
                 pass
         self._exit_watch.clear()
 
-    def _on_exit(self, key, pids):
-        self._exit_watch.pop(key, None)
+    def _on_exit(self, key):
+        """Called from the `proc-exit-wait` background thread when a watched pid exits.
+
+        Never touch SQLite (`stats.db`), `running_games()`, or Qt UI widgets from
+        this worker thread — only invalidate the scan cache and wake the main
+        thread via the thread-safe focus bridge so the next tick handles exit /
+        handover cleanly on the GUI thread.
+        """
+        entry = self._exit_watch.pop(key, None)
+        pids = (entry or {}).get("pids") or ()
         for pid in pids:
             try:
                 import psutil
@@ -1675,41 +1685,19 @@ class Engine(DetectorMixin):
         self._scan_cache_game = None
         self._scan_cache_time = 0.0
         tracked = bool(self.game) and (self.game.get("exe") or "") == key
-        if not tracked:
-            # A game that is not on the profile closed: either one you switched
-            # away from, or the old exe of a handover (a game renaming itself).
-            # The card belongs to another game, so clearing it here made the
-            # status vanish while you were playing something else.
-            debug_log("exit watch: %s is not the tracked game (%s), card kept"
-                      % (key, (self.game or {}).get("exe")))
-            self._expire_sessions(time.time())
-            self._notify()
-            return
-        # Another game may still be running: the next tick switches the card
-        # straight over to it, so blanking the profile here would make Discord
-        # show "nothing" for a moment before the other game appears.
-        try:
-            others = [g for g in self.running_games()
-                      if (g.get("exe") or "") != key]
-        except Exception:
-            others = []
-        if others:
-            debug_log("exit watch: %s closed, %d other game(s) still running: "
-                      "switching without clearing" % (key, len(others)))
-            self._flush()
-            self._expire_sessions(time.time())
-            self._notify()
-            return
-        # Do not blank the card yet: a game that hands its window over to an
-        # engine exe (sayagatari_chs.exe -> SiglusEngine.exe) closes the old
-        # process and opens the new one a moment later, and clearing here made
-        # Discord drop and re-add the card in the same second. The tick below
-        # still clears once the game stayed away for MISSING_GRACE.
-        if self._missing_since is None:
+        if tracked and self._missing_since is None:
             self._missing_since = time.time()
-        debug_log("exit watch: %s closed, card kept for %.1fs in case of a "
-                  "handover" % (key, MISSING_GRACE))
-        self._notify()
+            debug_log("exit watch: %s closed, card kept for %.1fs in case of a "
+                      "handover" % (key, MISSING_GRACE))
+        else:
+            debug_log("exit watch: %s closed (tracked=%s)" % (key, tracked))
+        # Wake the GUI thread safely through _FocusBridge (never call Qt directly).
+        wake = getattr(self, "_hook_on_focus", None)
+        if wake is not None:
+            try:
+                wake(None)
+            except Exception:
+                pass
 
     def _notify(self):
         if self.on_change:

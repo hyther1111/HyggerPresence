@@ -232,8 +232,13 @@ class _ShowFilter(QObject):
     """Translate every dialog the moment it is shown."""
 
     def eventFilter(self, obj, event):
+        import threading
+        if threading.current_thread() is not threading.main_thread():
+            return False
+        if obj is None or event is None:
+            return False
         from PySide6.QtCore import QEvent
-        if event.type() == QEvent.Show and obj is not None:
+        if event.type() == QEvent.Show:
             try:
                 from PySide6.QtWidgets import QMessageBox
                 if isinstance(obj, QMessageBox):

@@ -81,6 +81,14 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.WaitForSingleObject.restype = wintypes.DWORD
 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.CreateEventW.restype = wintypes.HANDLE
+kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.SetEvent.restype = wintypes.BOOL
+kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
+kernel32.WaitForMultipleObjects.argtypes = [
+    wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD,
+]
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user32.GetWindowTextLengthW.restype = ctypes.c_int
@@ -612,30 +620,47 @@ def folder_exe_names(folder, max_depth=2, limit=400, max_age=600.0):
 def wait_for_process_exit(pid, callback, timeout=None):
     """Call `callback()` the moment `pid` exits - no polling, no CPU.
 
-    Opening with SYNCHRONIZE and blocking in WaitForSingleObject costs one handle
-    and one sleeping thread, which is how the presence can be cleared the instant
-    a game closes instead of on the next poll. Returns a threading.Thread (daemon)
-    or None when the handle could not be opened (elevated game, etc.).
+    Opening with SYNCHRONIZE and blocking in WaitForMultipleObjects (against
+    the process handle + a manual-reset cancel event) costs one sleeping thread
+    and lets `cancel()` wake and terminate the waiter immediately with zero
+    leaked threads or handles.
     """
     SYNCHRONIZE = 0x00100000
     INFINITE = 0xFFFFFFFF
+    WAIT_OBJECT_0 = 0x00000000
     handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
     if not handle:
         return None
+    cancel_event = kernel32.CreateEventW(None, True, False, None)
+    if not cancel_event:
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+        return None
     ms = INFINITE if timeout is None else int(timeout * 1000)
-    thread_ref = {}
+    lock = threading.Lock()
+    state = {"cancelled": False, "closed": False}
 
     def waiter():
+        wait_res = None
         try:
-            kernel32.WaitForSingleObject(handle, ms)
+            handles = (wintypes.HANDLE * 2)(handle, cancel_event)
+            wait_res = kernel32.WaitForMultipleObjects(2, handles, False, ms)
         except Exception:
             pass
         finally:
-            try:
-                kernel32.CloseHandle(handle)
-            except Exception:
-                pass
-        if thread_ref.get("cancelled"):
+            with lock:
+                state["closed"] = True
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+                try:
+                    kernel32.CloseHandle(cancel_event)
+                except Exception:
+                    pass
+        if state["cancelled"] or wait_res != WAIT_OBJECT_0:
             return
         try:
             callback()
@@ -643,10 +668,15 @@ def wait_for_process_exit(pid, callback, timeout=None):
             pass
 
     def cancel():
-        thread_ref["cancelled"] = True
+        with lock:
+            state["cancelled"] = True
+            if not state["closed"]:
+                try:
+                    kernel32.SetEvent(cancel_event)
+                except Exception:
+                    pass
 
     thread = threading.Thread(target=waiter, daemon=True, name="proc-exit-wait")
-    thread_ref["thread"] = thread
     thread.cancel = cancel
     thread.start()
     return thread

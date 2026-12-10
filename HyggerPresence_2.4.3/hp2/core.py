@@ -36,7 +36,7 @@ import csv
 from datetime import datetime, timedelta
 
 # ====================== CONFIG ======================
-APP_VERSION = "2.4.2"          # bump on every release (match the GitHub tag)
+APP_VERSION = "2.4.3"          # bump on every release (match the GitHub tag)
 GITHUB_REPO = "hyther1111/HyggerPresence"   # owner/repo - used by Check Update
 
 
