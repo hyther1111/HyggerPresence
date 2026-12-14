@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.4.4 - 2026-12-15
+
+**In short:** Full native **Rust + Tauri v2 + React** rewrite of Hygger Presence with 100% feature and data-format parity with `v2.4.3`, dramatically smaller standalone `.exe` footprint and lower memory usage, a 1:1 Discord cover cropper, and improved Bangumi / ErogameScape / VNDB rating sync.
+
+### Added
+- **Rust / Tauri v2 Standalone Architecture:**
+  - Replaced the Python + PySide6 runtime with a native Rust backend (`src-tauri/`) and React + TypeScript + Vite frontend (`src/`), preserving 100% compatibility with existing `%APPDATA%\HyggerPresence` data (`config.json`, `games.json`, `stats.db`, `covers/`, `thumbs/`).
+  - Native Win32 process/focus/idle hooks, XInput/DirectInput gamepad idle detection, Discord IPC Rich Presence, SQLite playtime storage, global screenshot hotkey, tray icon & custom tray menu, and in-app auto-updater.
+  - Custom `hygger-img` local image protocol for fast cover, thumbnail, and screenshot rendering without base64 JSON bloat.
+- **Uncropped App Cover + 1:1 Discord Cover Cropper:**
+  - Keep full uncropped covers in the app Library while framing an optional 1:1 square crop specifically for Discord Rich Presence (`Frame for Discord (1:1)…`), with automatic public image hosting fallback (`kappalol.com` → `i.nuuls.com` → `pomf2.lain.la`) or optional runtime-configured private upload endpoint.
+
+### Improved & Fixed
+- **Bangumi & ErogameScape Rating Accuracy:**
+  - Improved Bangumi candidate scoring for native titles and subtitle separators, with automatic live subject verification and self-healing of mismatched cached subject IDs.
+  - Added WebView2-assisted ErogameScape lookup fallback alongside the on-disk EGS cache.
+- **Release Hygiene & Security:**
+  - Zero hardcoded tokens or secrets in tracked sources or compiled binaries; optional private upload tokens are resolved strictly at runtime (`cover_upload_token` in `config.json` or `HYGGER_COVER_UPLOAD_TOKEN`).
+
 ## 2.4.3 - 2026-12-11
 
 **In short:** Crash hotfix eliminating the `proc-exit-wait` thread leak & background-thread heap corruption (`0xc0000374`), cross-thread Qt `eventFilter` access violations (`0xc0000005`), and the 1 px fractional-DPI cover-grid scroll sliver.

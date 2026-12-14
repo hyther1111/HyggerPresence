@@ -1,0 +1,669 @@
+use chrono::{Local, TimeZone};
+use hygger_presence_lib::core;
+use hygger_presence_lib::detector::SystemEnv;
+use hygger_presence_lib::discord_rpc::{ActivityPayload, RpcConnection, RpcConnector};
+use hygger_presence_lib::emulators::EmulatorMatchInfo;
+use hygger_presence_lib::engine::Engine;
+use hygger_presence_lib::winapi::ProcEntry;
+use hygger_presence_lib::hotkey::{self, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use hygger_presence_lib::ratings::{
+    bgm_search_queries, fmt_bgm_subject, format_egs_row, format_ratings_summary, merge_vndb,
+    norm_title, parse_bangumi_id, parse_egs_id, parse_egs_table, pick_egs_candidate,
+    score_bgm_candidate,
+};
+use hygger_presence_lib::screenshot::{
+    cached_thumb_in, sanitise, thumb_cache_key, trim_bars, RgbaFrame, ScreenRect, ScreenshotStore,
+    FOLDER_FALLBACK,
+};
+use hygger_presence_lib::updater::{
+    is_newer, pick_exe, update_script_with_pid, validate_downloaded_exe, version_tuple,
+};
+use hygger_presence_lib::vndb::{
+    cover_bytes_from_disk_in, cover_bytes_to_disk_in, extract_vn_info, fmt_rating, fmt_user_vote,
+    is_assignable_label, parse_cover_urls, parse_vndb_id, parse_vndb_ranks_html,
+};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::{tempdir_in, TempDir};
+
+fn test_tempdir() -> TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test_tmp");
+    fs::create_dir_all(&base).unwrap();
+    tempdir_in(&base).unwrap()
+}
+
+struct SimpleTestEnv {
+    pid: u32,
+    exe_name: String,
+    exe_path: PathBuf,
+}
+
+impl SystemEnv for SimpleTestEnv {
+    fn snapshot_processes(&self) -> Arc<Vec<ProcEntry>> {
+        Arc::new(vec![ProcEntry {
+            pid: self.pid,
+            ppid: 1,
+            name_lower: self.exe_name.clone(),
+        }])
+    }
+    fn process_exe(&self, pid: u32) -> Option<PathBuf> {
+        if pid == self.pid {
+            Some(self.exe_path.clone())
+        } else {
+            None
+        }
+    }
+    fn cached_proc_name(&self, pid: u32) -> String {
+        if pid == self.pid {
+            self.exe_name.clone()
+        } else {
+            String::new()
+        }
+    }
+    fn get_foreground_pid(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+    fn foreground_window_title(&self) -> String {
+        "Test VN".to_string()
+    }
+    fn visible_window_titles_for_pid(&self, _pid: u32) -> Vec<String> {
+        Vec::new()
+    }
+    fn get_ancestor_pids(&self, _pid: u32) -> Vec<u32> {
+        Vec::new()
+    }
+    fn folder_exe_names(&self, _folder: &Path) -> Arc<HashSet<String>> {
+        Arc::new(HashSet::new())
+    }
+    fn inspect_ryujinx(&self, _pid: u32, _exe_hint: &str) -> Option<EmulatorMatchInfo> {
+        None
+    }
+    fn inspect_eden(&self, _pid: u32, _exe_hint: &str) -> Option<EmulatorMatchInfo> {
+        None
+    }
+    fn effective_idle_seconds(&self) -> f64 {
+        0.0
+    }
+    fn pid_exists(&self, pid: u32) -> bool {
+        pid == self.pid
+    }
+    fn resolve_path(&self, raw: &str) -> Option<PathBuf> {
+        let t = raw.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(t))
+        }
+    }
+}
+
+struct NoopRpcConn;
+impl RpcConnection for NoopRpcConn {
+    fn is_alive(&self) -> bool {
+        true
+    }
+    fn update(&mut self, _payload: &ActivityPayload) -> Result<(), String> {
+        Ok(())
+    }
+    fn clear(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(self: Box<Self>) {}
+}
+
+struct NoopRpcConnector;
+impl RpcConnector for NoopRpcConnector {
+    fn connect(&self, _client_id: &str) -> Result<Box<dyn RpcConnection>, String> {
+        Ok(Box::new(NoopRpcConn))
+    }
+}
+
+#[test]
+fn test_vndb_parsing_extract_ranks_covers_and_labels() {
+    // parse_vndb_id
+    assert_eq!(parse_vndb_id("v17").as_deref(), Some("v17"));
+    assert_eq!(parse_vndb_id("  V2002 ").as_deref(), Some("v2002"));
+    assert_eq!(
+        parse_vndb_id("https://vndb.org/v7771/cv").as_deref(),
+        Some("v7771")
+    );
+    assert_eq!(parse_vndb_id("not-a-vn"), None);
+    assert_eq!(parse_vndb_id(""), None);
+
+    // parse_cover_urls (deduplicates, preserves order)
+    let html = r#"
+        <img src="https://t.vndb.org/cv/12/3456.jpg" />
+        <img src="https://t.vndb.org/cv/99/8888.jpg" />
+        <img src="https://t.vndb.org/cv/12/3456.jpg" />
+        <img src="https://example.com/other.jpg" />
+    "#;
+    assert_eq!(
+        parse_cover_urls(html),
+        vec![
+            "https://t.vndb.org/cv/12/3456.jpg".to_string(),
+            "https://t.vndb.org/cv/99/8888.jpg".to_string(),
+        ]
+    );
+
+    // fmt_rating
+    assert_eq!(fmt_rating(Some(&json!(85.4))), "8.54");
+    assert_eq!(fmt_rating(Some(&json!(8.75))), "8.75");
+    assert_eq!(fmt_rating(Some(&json!("91.2"))), "9.12");
+    assert_eq!(fmt_rating(Some(&json!("N/A"))), "N/A");
+    assert_eq!(fmt_rating(None), "N/A");
+
+    // extract_vn_info
+    let vn = json!({
+        "id": "v2002",
+        "title": "Steins;Gate",
+        "alttitle": "シュタインズ・ゲート",
+        "titles": [
+            {"lang": "en", "title": "Steins;Gate"},
+            {"lang": "ja", "title": "STEINS;GATE"}
+        ],
+        "image": {"url": "https://t.vndb.org/cv/01/2002.jpg"},
+        "released": "2009-10-15",
+        "developers": [{"name": "5pb."}, {"name": "Nitroplus"}],
+        "average": 89.2,
+        "rating": 88.7,
+        "votecount": 18234,
+        "length_minutes": 1800,
+        "length_votes": 500
+    });
+    let info = extract_vn_info(&vn, None);
+    assert_eq!(info["id"], "v2002");
+    assert_eq!(info["title"], "STEINS;GATE");
+    assert_eq!(info["original"], "STEINS;GATE");
+    assert_eq!(info["romanized"], "Steins;Gate");
+    assert_eq!(info["developer"], "5pb. & Nitroplus");
+    assert_eq!(info["year"], "2009");
+    assert_eq!(info["rating_average"], "8.92");
+    assert_eq!(info["rating_weighted"], "8.87");
+    assert_eq!(info["vndb_votes"], "18234");
+    assert_eq!(info["length_minutes"], 1800);
+    assert_eq!(info["length_votes"], 500);
+
+    // parse_vndb_ranks_html
+    let rank_html = r#"
+        <table class="votegraph">
+          <tbody><tr><td>bars</td></tr></tbody>
+          <tfoot>
+            <tr><td>18234 votes (rank 3)</td></tr>
+            <tr><td>8.92 average (rank 5)</td></tr>
+          </tfoot>
+        </table>
+    "#;
+    let ranks = parse_vndb_ranks_html(rank_html);
+    assert_eq!(ranks["vndb_popularity"], "#3");
+    assert_eq!(ranks["vndb_votes"], "18234");
+    assert_eq!(ranks["vndb_rank"], "#5");
+
+    let empty_ranks = parse_vndb_ranks_html("<html>no votegraph</html>");
+    assert_eq!(empty_ranks["vndb_rank"], "N/A");
+    assert_eq!(empty_ranks["vndb_popularity"], "N/A");
+
+    // is_assignable_label & fmt_user_vote
+    assert!(is_assignable_label(&json!({"id": 1, "label": "Playing"})));
+    assert!(!is_assignable_label(&json!({"id": 7, "label": "Voted"})));
+    assert!(!is_assignable_label(&json!({"id": 0, "label": "No label"})));
+    assert!(!is_assignable_label(
+        &json!({"id": 9, "label": "Blacklisted"})
+    ));
+    assert_eq!(fmt_user_vote(Some(&json!(85))), "8.5");
+    assert_eq!(fmt_user_vote(None), "");
+
+    // Cover disk cache LRU pruning by mtime
+    let dir = test_tempdir();
+    for i in 0..5 {
+        let url = format!("https://t.vndb.org/cv/00/{i}.jpg");
+        cover_bytes_to_disk_in(dir.path(), &url, format!("img-{i}").as_bytes(), 3).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let remaining: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("img"))
+        .collect();
+    assert_eq!(remaining.len(), 3);
+    assert!(cover_bytes_from_disk_in(dir.path(), "https://t.vndb.org/cv/00/0.jpg").is_none());
+    assert_eq!(
+        cover_bytes_from_disk_in(dir.path(), "https://t.vndb.org/cv/00/4.jpg"),
+        Some(b"img-4".to_vec())
+    );
+}
+
+#[test]
+fn test_ratings_parsing_scoring_merge_and_summary() {
+    // ID parsers
+    assert_eq!(parse_bangumi_id("12345"), "12345");
+    assert_eq!(parse_bangumi_id("https://bgm.tv/subject/3154"), "3154");
+    assert_eq!(parse_bangumi_id("https://bangumi.tv/subject/9876"), "9876");
+    assert_eq!(parse_bangumi_id("v12345"), "");
+
+    assert_eq!(parse_egs_id("4200"), "4200");
+    assert_eq!(
+        parse_egs_id("https://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/game.php?game=15832"),
+        "15832"
+    );
+    assert_eq!(parse_egs_id("subject/123"), "");
+
+    // NFKC normalization & punctuation-trimmed queries
+    assert_eq!(norm_title("Ｆａｔｅ／ｓｔａｙ　ｎｉｇｈｔ！"), "fate/staynight");
+    assert_eq!(norm_title("「White Album 2」 -Closing Chapter-"), "whitealbum2closingchapter");
+
+    let qs = bgm_search_queries(&[
+        "Clannad - After Story!".to_string(),
+        "クラナド？完全版".to_string(),
+    ]);
+    assert!(qs.contains(&"Clannad - After Story!".to_string()));
+    assert!(qs.contains(&"Clannad".to_string()));
+    assert!(qs.contains(&"クラナド".to_string()));
+
+    // Bangumi subject formatting (v0 vs legacy top-level rank)
+    let v0_sub = json!({
+        "id": 3154,
+        "rating": {"score": 8.83, "rank": 12, "total": 9500}
+    });
+    let fmt_v0 = fmt_bgm_subject(&v0_sub);
+    assert_eq!(fmt_v0["bangumi_id"], "3154");
+    assert_eq!(fmt_v0["bangumi_rating"], "8.8");
+    assert_eq!(fmt_v0["bangumi_rank"], "#12");
+    assert_eq!(fmt_v0["bangumi_votes"], "9500");
+
+    let legacy_sub = json!({
+        "id": 3154,
+        "rank": 15,
+        "rating": {"score": 8.7, "total": 4000}
+    });
+    let fmt_leg = fmt_bgm_subject(&legacy_sub);
+    assert_eq!(fmt_leg["bangumi_rank"], "#15");
+
+    // Candidate scoring
+    let exact_item = json!({
+        "name": "White Album 2",
+        "name_cn": "白色相簿2",
+        "date": "2010-03-26",
+        "rating": {"total": 2000}
+    });
+    let partial_item = json!({
+        "name": "White Album 2 Mini After Story",
+        "date": "2014-12-25",
+        "rating": {"total": 500}
+    });
+    let unrelated_item = json!({
+        "name": "Completely Different Game",
+        "date": "2010-03-26",
+        "rating": {"total": 9999}
+    });
+    let queries = vec!["White Album 2".to_string()];
+    assert_eq!(score_bgm_candidate(&exact_item, &queries, "2010"), 145);
+    assert_eq!(score_bgm_candidate(&partial_item, &queries, "2010"), 45);
+    assert_eq!(score_bgm_candidate(&unrelated_item, &queries, "2010"), 0);
+
+    // ErogameScape HTML table parsing + candidate picker
+    let egs_html = r#"
+        <table>
+          <tr><th>id</th><th>gamename</th><th>sellday</th><th>median</th><th>average2</th><th>count2</th><th>rank</th></tr>
+          <tr><td>100</td><td><b>White Album 2 &amp; Extra</b></td><td>2011-12-22</td><td>85</td><td>84</td><td>300</td><td>50</td></tr>
+          <tr><td>200</td><td>WHITE ALBUM2 -closing chapter-</td><td>2011-12-22</td><td>92</td><td>91</td><td>2500</td><td>3</td></tr>
+        </table>
+    "#;
+    let table = parse_egs_table(egs_html);
+    assert_eq!(table.len(), 3);
+    assert_eq!(table[1][1], "White Album 2 & Extra");
+    let data_rows: Vec<Vec<String>> = table[1..].to_vec();
+    let chosen = pick_egs_candidate(
+        &data_rows,
+        &["WHITE ALBUM2 -closing chapter-".to_string()],
+        "2011",
+    );
+    let formatted = format_egs_row(chosen);
+    assert_eq!(formatted["egs_id"], "200");
+    assert_eq!(formatted["egs_median"], "92");
+    assert_eq!(formatted["egs_average"], "91");
+    assert_eq!(formatted["egs_votes"], "2500");
+    assert_eq!(formatted["egs_rank"], "#3");
+
+    // merge_vndb preserves existing cover & non-N/A values
+    let mut game = json!({
+        "title": "Old Title",
+        "image": "https://custom.cover/keep.jpg",
+        "rating_weighted": "8.90",
+        "vndb_rank": "#10"
+    });
+    let patch = json!({
+        "title": "New Title",
+        "image": "https://other.cover/ignore.jpg",
+        "rating_weighted": "N/A",
+        "vndb_rank": "N/A",
+        "bangumi_rating": "8.8",
+        "bangumi_rank": "#12",
+        "egs_median": "92",
+        "egs_rank": "#3",
+        "vndb_labels": ["Playing"]
+    });
+    assert!(merge_vndb(&mut game, &patch));
+    assert_eq!(game["title"], "New Title");
+    assert_eq!(game["image"], "https://custom.cover/keep.jpg");
+    assert_eq!(game["rating_weighted"], "8.90");
+    assert_eq!(game["vndb_rank"], "#10");
+    assert_eq!(game["bangumi_rating"], "8.8");
+    assert_eq!(game["egs_median"], "92");
+    assert_eq!(game["vndb_labels"], json!(["Playing"]));
+    assert!(!merge_vndb(&mut game, &patch));
+
+    // format_ratings_summary verbatim format
+    assert_eq!(
+        format_ratings_summary(&game),
+        "VNDB 8.90 (#10)  \u{00B7}  Bangumi 8.8 (#12)  \u{00B7}  EGS 92 (#3)"
+    );
+    let no_egs = json!({
+        "rating_average": "8.10",
+        "bangumi_rating": "8.2"
+    });
+    assert_eq!(
+        format_ratings_summary(&no_egs),
+        "VNDB 8.10  \u{00B7}  Bangumi 8.2  \u{00B7}  EGS N/A"
+    );
+    assert_eq!(format_ratings_summary(&json!({})), "");
+}
+
+#[test]
+fn test_screenshot_trim_bars_sanitise_store_and_thumb_cache() {
+    // sanitise
+    assert_eq!(sanitise("  Fate/stay: night*? ", FOLDER_FALLBACK), "Fate_stay_ night__");
+    assert_eq!(sanitise("...   ...", FOLDER_FALLBACK), FOLDER_FALLBACK);
+    assert_eq!(sanitise("A   B\t\tC", FOLDER_FALLBACK), "A B C");
+    let long_name = "x".repeat(120);
+    assert_eq!(sanitise(&long_name, FOLDER_FALLBACK).len(), 80);
+
+    // ScreenRect Qt-compatible geometry
+    let r = ScreenRect::new(10, 20, 100, 50);
+    assert_eq!(r.right(), 109);
+    assert_eq!(r.bottom(), 69);
+    assert!(r.contains(10, 20));
+    assert!(r.contains(109, 69));
+    assert!(!r.contains(110, 20));
+
+    // trim_bars: pillarboxed 120x80 with 20px black bars on left and right
+    let w = 120u32;
+    let h = 80u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            if x >= 20 && x < 100 {
+                rgba[idx] = 200;
+                rgba[idx + 1] = 150;
+                rgba[idx + 2] = 100;
+                rgba[idx + 3] = 255;
+            } else {
+                rgba[idx] = 5;
+                rgba[idx + 1] = 5;
+                rgba[idx + 2] = 5;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    let frame = RgbaFrame::new(w, h, rgba).unwrap();
+    let trimmed = trim_bars(&frame, 12, 4).expect("should trim pillarbox bars");
+    assert_eq!(trimmed.width, 80);
+    assert_eq!(trimmed.height, 80);
+    assert_eq!(trimmed.pixel_rgb(0, 0), (200, 150, 100));
+
+    // trim_bars: letterboxed 100x100 with 2px bright window border inset + 14px dark top/bottom bars
+    let mut lb_rgba = vec![255u8; 100 * 100 * 4];
+    for y in 0..100usize {
+        for x in 0..100usize {
+            let idx = (y * 100 + x) * 4;
+            let in_top_bar = (2..16).contains(&y);
+            let in_bot_bar = (84..98).contains(&y);
+            if in_top_bar || in_bot_bar {
+                lb_rgba[idx] = 10;
+                lb_rgba[idx + 1] = 10;
+                lb_rgba[idx + 2] = 10;
+            }
+        }
+    }
+    let lb_frame = RgbaFrame::new(100, 100, lb_rgba).unwrap();
+    let lb_trimmed = trim_bars(&lb_frame, 12, 4).expect("should trim letterbox bars with inset");
+    assert_eq!(lb_trimmed.width, 100);
+    assert_eq!(lb_trimmed.height, 100 - 14 - 14);
+
+    // trim_bars: clean bright image returns None
+    let bright = RgbaFrame::new(80, 60, vec![220u8; 80 * 60 * 4]).unwrap();
+    assert!(trim_bars(&bright, 12, 4).is_none());
+
+    // trim_bars: too small (< 48px) returns None
+    let tiny = RgbaFrame::new(32, 32, vec![0u8; 32 * 32 * 4]).unwrap();
+    assert!(trim_bars(&tiny, 12, 4).is_none());
+
+    // ScreenshotStore + fast PNG + same-second suffix + games_with_shots + shots_for + delete
+    let dir = test_tempdir();
+    let store = ScreenshotStore::new(Some(dir.path().to_path_buf()));
+    let fixed_dt = Local.with_ymd_and_hms(2026, 10, 19, 14, 7, 33).unwrap();
+    let p1 = store.save(&trimmed, "Steins:Gate", Some(fixed_dt)).unwrap();
+    assert!(p1.to_string_lossy().ends_with("2026-10-19-14-07-33.png"));
+    std::thread::sleep(Duration::from_millis(20));
+    let p2 = store.save(&trimmed, "Steins:Gate", Some(fixed_dt)).unwrap();
+    assert!(p2.to_string_lossy().ends_with("2026-10-19-14-07-33_2.png"));
+    let p3 = store.next_path("Steins:Gate", Some(fixed_dt)).unwrap();
+    assert!(p3.to_string_lossy().ends_with("2026-10-19-14-07-33_3.png"));
+
+    let folders = store.games_with_shots();
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].folder, "Steins_Gate");
+    assert_eq!(folders[0].count, 2);
+
+    let shots = store.shots_for("Steins_Gate");
+    assert_eq!(shots.len(), 2);
+    assert_eq!(shots[0], p2); // newest first
+    assert_eq!(shots[1], p1);
+
+    // Thumbnail cache key & generation
+    let thumb_dir = test_tempdir();
+    let t1 = cached_thumb_in(thumb_dir.path(), &p1, 40, 40).unwrap();
+    assert!(t1.exists());
+    let t2 = cached_thumb_in(thumb_dir.path(), &p1, 40, 40).unwrap();
+    assert_eq!(t1, t2);
+    assert_eq!(
+        thumb_cache_key(Path::new("C:\\shots\\a.png"), 123456, 789, 200, 120),
+        format!("{:x}", md5::compute(b"C:\\shots\\a.png|123456|789|200x120"))
+    );
+
+    assert!(ScreenshotStore::delete(&p1));
+    assert!(!p1.exists());
+}
+
+#[test]
+fn test_hotkey_parse_and_describe() {
+    assert_eq!(hotkey::parse("F12"), Some((0, 0x7B)));
+    assert_eq!(hotkey::describe(0, 0x7B), "F12");
+
+    assert_eq!(
+        hotkey::parse("Ctrl+Alt+Shift+Win+PrintScreen"),
+        Some((MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN, 0x2C))
+    );
+    assert_eq!(
+        hotkey::describe(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN, 0x2C),
+        "Ctrl+Alt+Shift+Win+PrintScreen"
+    );
+
+    assert_eq!(
+        hotkey::parse("control + meta + f1"),
+        Some((MOD_CONTROL | MOD_WIN, 0x70))
+    );
+    assert_eq!(hotkey::describe(MOD_CONTROL | MOD_WIN, 0x70), "Ctrl+Win+F1");
+
+    assert_eq!(hotkey::parse("Shift+A"), Some((MOD_SHIFT, 0x41)));
+    assert_eq!(hotkey::parse("Alt+9"), Some((MOD_ALT, 0x39)));
+    assert_eq!(hotkey::parse("Insert"), Some((0, 0x2D)));
+    assert_eq!(hotkey::parse("Delete"), Some((0, 0x2E)));
+    assert_eq!(hotkey::parse("Home"), Some((0, 0x24)));
+    assert_eq!(hotkey::parse("End"), Some((0, 0x23)));
+    assert_eq!(hotkey::parse("PageUp"), Some((0, 0x21)));
+    assert_eq!(hotkey::parse("PageDown"), Some((0, 0x22)));
+
+    assert_eq!(hotkey::parse(""), None);
+    assert_eq!(hotkey::parse("Ctrl+"), None);
+    assert_eq!(hotkey::parse("F13"), None);
+    assert_eq!(hotkey::parse("Space"), None);
+}
+
+#[test]
+fn test_updater_version_pick_exe_validation_and_script() {
+    assert_eq!(version_tuple("v2.4.5"), vec![2, 4, 5]);
+    assert_eq!(version_tuple("2.4.4-rc1"), vec![2, 4, 4, 1]);
+    assert_eq!(version_tuple(""), vec![0]);
+
+    assert!(is_newer("v2.4.5", "2.4.4"));
+    assert!(is_newer("2.5", "2.4.9"));
+    assert!(!is_newer("2.4.4", "2.4.4"));
+    assert!(!is_newer("2.4.3", "2.4.4"));
+
+    // pick_exe prefers asset containing "hygger"
+    let release = json!({
+        "assets": [
+            {"name": "checksums.txt", "browser_download_url": "https://example/c.txt"},
+            {"name": "setup.exe", "browser_download_url": "https://example/setup.exe"},
+            {"name": "HyggerPresence-2.4.5.exe", "browser_download_url": "https://example/hp.exe"}
+        ]
+    });
+    let picked = pick_exe(&release).unwrap();
+    assert_eq!(picked["name"], "HyggerPresence-2.4.5.exe");
+
+    let no_exe = json!({"assets": [{"name": "notes.zip"}]});
+    assert!(pick_exe(&no_exe).is_none());
+
+    // validate_downloaded_exe: <100KB, Content-Length mismatch, non-MZ, valid MZ
+    let dir = test_tempdir();
+    let small = dir.path().join("small.exe");
+    fs::write(&small, b"MZtiny").unwrap();
+    assert!(validate_downloaded_exe(&small, None, 0).is_err());
+
+    let bad_hdr = dir.path().join("bad.exe");
+    fs::write(&bad_hdr, vec![b'P'; 120_000]).unwrap();
+    assert!(validate_downloaded_exe(&bad_hdr, Some(120_000), 120_000).is_err());
+
+    let good = dir.path().join("good.exe");
+    let mut payload = vec![0u8; 120_000];
+    payload[0] = b'M';
+    payload[1] = b'Z';
+    fs::write(&good, &payload).unwrap();
+    assert!(validate_downloaded_exe(&good, Some(120_000), 120_000).is_ok());
+    assert!(validate_downloaded_exe(&good, Some(120_000), 130_000).is_err());
+
+    // update_script_with_pid exact structure
+    let script = update_script_with_pid(
+        Path::new("C:\\Temp\\HyggerPresence-new.exe"),
+        Path::new("C:\\Apps\\HyggerPresence\\HyggerPresence.exe"),
+        4242,
+    );
+    assert!(script.contains("\r\n"));
+    assert!(script.contains("tasklist /FI \"PID eq 4242\" 2>NUL | find \" 4242 \" >NUL"));
+    assert!(script.contains("move /Y \"C:\\Temp\\HyggerPresence-new.exe\" \"C:\\Apps\\HyggerPresence\\HyggerPresence.exe\""));
+    assert!(script.contains("if %tries% geq 20 goto failed"));
+    assert!(script.contains("hygger_update_error.txt"));
+    assert!(script.contains("start \"\" /D \"C:\\Apps\\HyggerPresence\" \"C:\\Apps\\HyggerPresence\\HyggerPresence.exe\""));
+    assert!(script.contains("del \"%~f0\""));
+}
+
+#[test]
+fn test_engine_phase3_wiring_and_api() {
+    // 1. Production Engine::new wires live meta_fetcher and auto_mark_playing_hook (zero stubs)
+    let mut prod_engine = Engine::new(
+        String::new(),
+        json!({}),
+        json!({}),
+        json!({}),
+        None,
+        Some(300.0),
+        true,
+    );
+    assert!(prod_engine.meta_fetcher.is_some());
+    assert!(prod_engine.auto_mark_playing_hook.is_some());
+    // Required UI-facing methods exist and operate cleanly
+    assert!(prod_engine.running_games().is_empty());
+    prod_engine.set_pin(Some("C:\\Games\\vn.exe".to_string()));
+    assert_eq!(prod_engine.pinned_exe.as_deref(), Some("C:\\Games\\vn.exe"));
+    prod_engine.clear_now();
+    assert!(!prod_engine.ensure_presence());
+
+    core::set_debug_enabled(false);
+    assert_eq!(prod_engine.debug_state(), "");
+    core::set_debug_enabled(true);
+    let dbg = prod_engine.debug_state();
+    assert!(dbg.contains("st="));
+    assert!(dbg.contains("pin=C:\\Games\\vn.exe"));
+    core::set_debug_enabled(false);
+    prod_engine.close();
+
+    // 2. Verify auto_mark_playing hook integrates via merge_vndb (preserving cover + non-N/A ratings)
+    let env = Arc::new(SimpleTestEnv {
+        pid: 100,
+        exe_name: "game.exe".to_string(),
+        exe_path: PathBuf::from("C:\\Games\\VN\\game.exe"),
+    });
+
+    let rpc_mock = Arc::new(NoopRpcConnector);
+    let mut eng = Engine::with_backends(
+        "12345".to_string(),
+        json!({}),
+        json!({}),
+        json!({
+            "auto_fetch_vndb": true,
+            "vndb": {"auto_mark_playing": false, "api_token": ""},
+            "ratings": {"fetch_vndb_rank": true, "fetch_bangumi": true, "fetch_erogamescape": true}
+        }),
+        None,
+        Some(300.0),
+        true,
+        env,
+        rpc_mock,
+    );
+    eng.games = vec![json!({
+        "exe": "C:\\Games\\VN\\game.exe",
+        "title": "Test VN",
+        "original": "Test VN",
+        "vndb_id": "v17",
+        "image": "https://custom.cover/keep.jpg",
+        "rating_weighted": "8.50",
+        "total_seconds": 0.0
+    })];
+    eng.games.push(json!({
+        "exe": eng.games[0]["exe"], "title": "Other title", "vndb_id": "v18"
+    }));
+    eng.auto_mark_playing_hook = Some(Arc::new(|_game: &Value, _cfg: &Value| {
+        Some(json!({
+            "image": "https://should.not.overwrite.jpg",
+            "rating_weighted": "N/A",
+            "bangumi_rating": "8.4",
+            "bangumi_rank": "#88",
+            "vndb_labels": ["Playing"]
+        }))
+    }));
+
+    eng.tick_at(1000.0);
+    // Allow background auto-mark thread to send its patch back to engine
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(15));
+        eng.tick_at(1001.5);
+        if eng.games[0].get("bangumi_rating").and_then(Value::as_str) == Some("8.4") {
+            break;
+        }
+    }
+    assert_eq!(eng.games[0]["bangumi_rating"], "8.4");
+    assert_eq!(eng.games[0]["bangumi_rank"], "#88");
+    assert!(eng.games[1].get("bangumi_rating").is_none());
+    assert!(eng.games[1].get("vndb_labels").is_none());
+    assert_eq!(eng.games[0]["rating_weighted"], "8.50");
+    assert_eq!(eng.games[0]["image"], "https://custom.cover/keep.jpg");
+    assert_eq!(eng.games[0]["vndb_labels"], json!(["Playing"]));
+    eng.close();
+}

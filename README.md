@@ -28,7 +28,7 @@ Automatic Discord Rich Presence, playtime tracking, multi-platform VN ratings, r
   - **Idle:** No keyboard, mouse, or controller (XInput / DirectInput) input for a configurable duration (*Settings → General → Idle after*, 5 minutes by default). Idle time is excluded from session time, total playtime, and statistics.
 - **Record Time toggle:** On the **Detection** page, you can pause all timers at any time without losing recorded progress.
 - **Process Tree Aware:** Automatically handles Locale Emulator, GalFC, launcher handovers, and executables inside the game's folder.
-- **Console Emulators (Vita3K & Ryujinx / Ryubing):** Match console visual novels by exact **Title ID** (`PCSG00181` for PS Vita, `0100CA7025EB0000` for Nintendo Switch) with zero false positives on emulator menus or loading screens. Select the emulator in **Add game** / **Game Details** and click **Detect running…** while a game is running to auto-fill everything.
+- **Console Emulators (Vita3K, Ryujinx / Ryubing & Eden):** Match console visual novels by exact **Title ID** (`PCSG00181` for PS Vita, `0100CA7025EB0000` for Nintendo Switch) with zero false positives on emulator menus or loading screens. Select the emulator in **Add game** / **Game Details** and click **Detect running…** while a game is running to auto-fill everything.
 
 ### Library & Optional VNDB Integration
 - **List & Cover Grid Views + Pagination:** Switch between a detailed table and a visual cover wall from the top-right toggle, with configurable page sizes (`25 / 50 / 100 / 200 / All`, default `50`) and persistent filter selection.
@@ -76,7 +76,7 @@ Customize **Reading**, **Paused**, and **Idle** templates independently under **
 
 ### Launchers, Themes & Languages
 - **Launchers:** Start games via Locale Emulator (auto-reads `LEConfig.xml`), GalFC, or custom commands.
-- **Themes & Languages:** Dark/Light themes and instant switching between English, Traditional Chinese (`繁體中文`), and Simplified Chinese (`简体中文`).
+- **Themes & Languages:** Classic Dark/Light and Material 3 Expressive (Dark/Light with dynamic accent color) themes, plus instant switching between English, Traditional Chinese (`繁體中文`), and Simplified Chinese (`简体中文`).
 
 ---
 
@@ -93,22 +93,20 @@ Nothing is bundled inside the executable, so upgrading `.exe` releases preserves
 
 ## Running from Source & Building
 
-Requirements: Windows 10/11 and Python 3.11+.
+Requirements: Windows 10/11, [Node.js](https://nodejs.org/) 20+, and [Rust](https://rustup.rs/) (stable).
 
 ```bash
 git clone https://github.com/hyther1111/HyggerPresence.git
-cd HyggerPresence/HyggerPresence_2.4.3
-pip install -r requirements.txt
-python main.py
+cd HyggerPresence
+npm install
+npm run tauri dev
 ```
 
-To build a standalone single-file executable (`dist\HyggerPresence.exe`):
+To build a standalone single-file executable (`src-tauri/target/release/hygger-presence.exe`):
 
-```bat
-build.bat
+```bash
+npm run tauri build
 ```
-
-`build.bat` creates an isolated `buildenv\` environment from `requirements.txt` and packages via `HyggerPresence.spec`.
 
 ---
 

@@ -1,0 +1,2245 @@
+pub mod backup;
+pub mod core;
+pub mod desktop;
+pub mod detector;
+pub mod discord_rpc;
+pub mod egs_webview;
+pub mod emulators;
+pub mod engine;
+pub mod hotkey;
+pub mod i18n;
+pub mod img_protocol;
+pub mod ratings;
+pub mod screenshot;
+pub mod single_instance;
+pub mod stats;
+pub mod store;
+pub mod tray;
+pub mod updater;
+pub mod vndb;
+pub mod winapi;
+pub mod winframe;
+
+use crate::backup::{BackupStatus, RestoreBackupSummary};
+use crate::desktop::{FileFilterSpec, LeProfile};
+use crate::emulators::DetectedEmulatorResult;
+use crate::engine::{
+    Engine, EngineService, EngineStateSnapshot, RouteInput, RouteRow, RunningGameEntry,
+};
+use crate::hotkey::HotkeyService;
+use crate::i18n::{I18n, LanguageInfo};
+use crate::ratings::BulkRatingsResult;
+use crate::screenshot::{
+    GameShotFolder, ScreenshotStore, ScreenshotWatcher, ShotFileInfo,
+};
+use crate::single_instance::{InstanceGuard, LaunchOptions, SingleInstanceStatus};
+use crate::stats::{
+    DayGameStat, DayStat, GameStat, HeatmapStats, MonthStat, SessionRow, StatsStore, TotalStat,
+};
+use crate::store::DataSummary;
+use crate::tray::TrayController;
+use crate::updater::{DownloadUpdateResult, PendingUpdateStore};
+use crate::vndb::{CoverDownloader, UserEntryResult, UserListResult};
+use crate::winframe::{LogicalRect, WindowStateTracker};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+pub struct AppState {
+    pub stats: Arc<StatsStore>,
+    pub i18n: I18n,
+    pub engine_service: Arc<EngineService>,
+    pub hotkey_service: Arc<HotkeyService>,
+    pub shot_watcher: Mutex<Option<Arc<ScreenshotWatcher>>>,
+    pub pending_update: Arc<PendingUpdateStore>,
+    pub tray: Arc<TrayController>,
+    pub window_tracker: Arc<WindowStateTracker>,
+    pub bulk_ratings_cancel: Arc<AtomicBool>,
+    pub user_list_cancel: Arc<AtomicBool>,
+    pub _instance_guard: Option<InstanceGuard>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppInfo {
+    pub version: String,
+    pub github_repo: String,
+    pub app_dir: String,
+    pub install_dir: String,
+    pub debug_enabled: bool,
+    pub debug_env_enabled: bool,
+}
+
+#[tauri::command]
+fn app_info() -> AppInfo {
+    AppInfo {
+        version: core::APP_VERSION.to_string(),
+        github_repo: core::GITHUB_REPO.to_string(),
+        app_dir: core::APP_DIR.to_string_lossy().into_owned(),
+        install_dir: core::INSTALL_DIR.to_string_lossy().into_owned(),
+        debug_enabled: core::is_debug_enabled(),
+        debug_env_enabled: *core::DEBUG_ENV_DEFAULT,
+    }
+}
+
+#[tauri::command]
+fn set_debug_enabled(enabled: bool) {
+    core::set_debug_enabled(enabled);
+}
+
+#[tauri::command]
+fn format_time_cmd(seconds: f64, fmt: Option<String>) -> String {
+    core::format_time(seconds, fmt.as_deref())
+}
+
+#[tauri::command]
+fn parse_time_input_cmd(text: String) -> i64 {
+    core::parse_time_input(&text)
+}
+
+#[tauri::command]
+fn load_config_cmd() -> Value {
+    store::load_config()
+}
+
+#[tauri::command]
+fn save_config_cmd(
+    config: Value,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    store::save_config(&config)?;
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cid = config
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    eng.client_id = cid.clone();
+    eng.rpc.set_client_id(cid);
+    if let Some(t) = config.get("templates") {
+        if t.is_object() {
+            eng.templates = t.clone();
+        }
+    }
+    if let Some(p) = config.get("presence") {
+        if p.is_object() {
+            eng.opts = p.clone();
+        }
+    }
+    if let Some(idle) = config.get("idle_seconds").and_then(Value::as_f64) {
+        eng.set_idle_seconds(idle);
+    }
+    if let Some(rt) = config.get("record_time").and_then(Value::as_bool) {
+        eng.set_record_time(rt);
+    }
+    if let Some(dbg) = config.get("debug_log").and_then(Value::as_bool) {
+        core::set_debug_enabled(dbg);
+    }
+    eng.config = config.clone();
+    eng.refresh_active_preview();
+    eng.wake_for_new_settings();
+    drop(eng);
+
+    // Sync hotkey & screenshot watcher root with updated config
+    let spec = config
+        .get("screenshot")
+        .and_then(|s| s.get("hotkey"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    state.hotkey_service.set_hotkey_spec(spec);
+    let shot_root = screenshot::CaptureOptions::from_config(&config)
+        .base_dir
+        .unwrap_or_else(screenshot::default_base_dir);
+    if let Some(ref watcher) = *state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()) {
+        watcher.set_root(shot_root);
+    }
+    state.tray.refresh(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_config_section_cmd(section: String, values: Value, state: State<'_, AppState>) -> Result<(), String> {
+    let mut eng = state.engine_service.engine.lock().unwrap_or_else(|e| e.into_inner());
+    store::update_config_section(&section, &values)?;
+    let current = &mut eng.config[&section];
+    if !current.is_object() { *current = json!({}); }
+    if let (Some(dest), Some(patch)) = (current.as_object_mut(), values.as_object()) {
+        dest.extend(patch.clone());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn load_games_cmd() -> Vec<Value> {
+    store::load_games()
+}
+
+// A switch can bank time for the previous game after React captured its list.
+// Only an explicit time edit may replace an existing engine total.
+fn preserve_banked_totals(
+    current: &[Value],
+    incoming: &mut [Value],
+    edited_total_index: Option<usize>,
+) -> Vec<(usize, f64)> {
+    let mut totals = HashMap::with_capacity(current.len());
+    for game in current {
+        // Avoid assigning one duplicate's playtime to another.
+        totals.entry(engine::game_key(game))
+            .and_modify(|v| *v = None)
+            .or_insert_with(|| game.get("total_seconds").and_then(Value::as_f64));
+    }
+    let mut corrections = Vec::new();
+    for (index, game) in incoming.iter_mut().enumerate() {
+        if Some(index) == edited_total_index { continue; }
+        if let Some(&Some(total)) = totals.get(&engine::game_key(game)) {
+            if game.get("total_seconds").and_then(Value::as_f64) != Some(total) {
+                engine::set_game_f64(game, "total_seconds", total);
+                corrections.push((index, total));
+            }
+        }
+    }
+    corrections
+}
+
+#[test]
+fn stale_library_save_preserves_switched_game_and_manual_edit() {
+    let current = [
+        json!({"title":"A","exe":"a.exe","total_seconds":11.75}),
+        json!({"title":"B","exe":"b.exe","total_seconds":40}),
+    ];
+    let mut incoming = [
+        json!({"title":"B","exe":"b.exe","total_seconds":15}),
+        json!({"title":"A","exe":"a.exe","total_seconds":10}),
+        json!({"title":"C","exe":"c.exe","total_seconds":3}),
+    ];
+    assert_eq!(preserve_banked_totals(&current, &mut incoming, Some(0)), vec![(1, 11.75)]);
+    assert_eq!(incoming[0]["total_seconds"], 15);
+    assert_eq!(incoming[1]["total_seconds"], 11.75);
+    assert_eq!(incoming[2]["total_seconds"], 3);
+}
+
+#[tauri::command]
+fn save_games_cmd(
+    mut games: Vec<Value>,
+    edited_total_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<(usize, f64)>, String> {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let corrections = preserve_banked_totals(&eng.games, &mut games, edited_total_index);
+    store::save_games(&games)?;
+    eng.games = games;
+    eng.sync_session_bounds();
+    eng.sample_clock(None);
+    eng.invalidate_scan_cache();
+    eng.refresh_active_preview();
+    Ok(corrections)
+}
+
+#[tauri::command]
+fn data_summary_cmd() -> DataSummary {
+    store::data_summary()
+}
+
+#[tauri::command]
+fn import_legacy_cmd(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state.stats.with_closed(store::import_legacy)
+}
+
+#[tauri::command]
+fn import_file_cmd(path: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    state.stats.with_closed(|| store::import_file(&PathBuf::from(path)))
+}
+
+#[tauri::command]
+fn startup_enabled_cmd() -> bool {
+    store::startup_enabled()
+}
+
+#[tauri::command]
+fn startup_target_cmd() -> Option<String> {
+    store::startup_target().map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn set_startup_cmd(enabled: bool) -> bool {
+    store::set_startup(enabled)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StartupStatusInfo {
+    pub enabled: bool,
+    pub target: Option<String>,
+    pub exists: bool,
+    pub current_exe: String,
+}
+
+#[tauri::command]
+fn startup_status_cmd() -> StartupStatusInfo {
+    let enabled = store::startup_enabled();
+    let target = if enabled { store::startup_target() } else { None };
+    let exists = target.as_ref().is_some_and(|p| p.exists());
+    let current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok().or(Some(p)))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    StartupStatusInfo {
+        enabled,
+        target: target.map(|p| p.to_string_lossy().into_owned()),
+        exists,
+        current_exe,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReloadDataResult {
+    pub config: Value,
+    pub games: Vec<Value>,
+    pub summary: DataSummary,
+    pub engine_state: EngineStateSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreBackupResult {
+    pub restored_files: Vec<String>,
+    pub safety_backup_path: Option<String>,
+    pub reload: ReloadDataResult,
+}
+
+fn reload_state_from_disk(
+    app: &AppHandle,
+    state: &AppState,
+    reopen_stats: bool,
+) -> Result<ReloadDataResult, String> {
+    if reopen_stats {
+        state.stats.with_closed(|| ())?;
+    }
+    let fresh_cfg = store::load_config();
+    let fresh_games = store::load_games();
+    let summary = store::data_summary();
+
+    let engine_state = {
+        let mut eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cid = fresh_cfg
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        eng.client_id = cid.clone();
+        eng.rpc.set_client_id(cid);
+        if let Some(t) = fresh_cfg.get("templates") {
+            if t.is_object() {
+                eng.templates = t.clone();
+            }
+        }
+        if let Some(p) = fresh_cfg.get("presence") {
+            if p.is_object() {
+                eng.opts = p.clone();
+            }
+        }
+        if let Some(idle) = fresh_cfg.get("idle_seconds").and_then(Value::as_f64) {
+            eng.set_idle_seconds(idle);
+        }
+        if let Some(rt) = fresh_cfg.get("record_time").and_then(Value::as_bool) {
+            eng.set_record_time(rt);
+        }
+        if let Some(dbg) = fresh_cfg.get("debug_log").and_then(Value::as_bool) {
+            core::set_debug_enabled(dbg);
+        }
+        eng.config = fresh_cfg.clone();
+        eng.games = fresh_games.clone();
+        eng.sync_session_bounds();
+        eng.sample_clock(None);
+        eng.stats_changed();
+        eng.invalidate_scan_cache();
+        eng.refresh_active_preview();
+        eng.wake_for_new_settings();
+        eng.state_snapshot()
+    };
+
+    let spec = fresh_cfg
+        .get("screenshot")
+        .and_then(|s| s.get("hotkey"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    state.hotkey_service.set_hotkey_spec(spec);
+    state.tray.refresh(app);
+
+    if let Some(watcher) = state
+        .shot_watcher
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        watcher.set_root(
+            screenshot::CaptureOptions::from_config(&fresh_cfg)
+                .base_dir
+                .unwrap_or_else(screenshot::default_base_dir),
+        );
+    }
+    Ok(ReloadDataResult {
+        config: fresh_cfg,
+        games: fresh_games,
+        summary,
+        engine_state,
+    })
+}
+
+#[tauri::command]
+fn reload_data_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<ReloadDataResult, String> {
+    reload_state_from_disk(&app, &state, true)
+}
+
+#[tauri::command]
+fn backup_status_cmd() -> BackupStatus {
+    backup::backup_status()
+}
+
+#[tauri::command]
+fn backup_open_folder_cmd() -> bool {
+    let dir = backup::backups_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    screenshot::open_folder(&dir)
+}
+
+#[tauri::command]
+async fn backup_export_zip_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    // Flush any active reading segment so the exported backup includes up-to-the-second playtime.
+    {
+        let mut eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = eng.flush_open_segment(None);
+    }
+    let stats = Arc::clone(&state.stats);
+    let owner = main_window_hwnd(&app);
+    let stamp = chrono::Local::now().format("%Y-%m-%d").to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = backup::build_backup_zip_bytes_in(&core::APP_DIR, &stats)?;
+        #[cfg(windows)]
+        return desktop::save_export(
+            owner,
+            format!("hygger-backup-{stamp}.zip"),
+            "zip",
+            &bytes,
+        );
+        #[cfg(not(windows))]
+        {
+            let _ = (owner, bytes);
+            Err("Windows save dialog unavailable".into())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn backup_restore_zip_cmd(
+    zip_path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RestoreBackupResult, String> {
+    let stats = Arc::clone(&state.stats);
+    let path = PathBuf::from(zip_path);
+    let summary: RestoreBackupSummary =
+        tauri::async_runtime::spawn_blocking(move || {
+            backup::restore_backup_zip_in(&core::APP_DIR, &stats, &path)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    // Reload engine, config, games, hotkeys, watcher, and tray cleanly from restored files.
+    let reload = reload_state_from_disk(&app, &state, false)?;
+    Ok(RestoreBackupResult {
+        restored_files: summary.restored_files,
+        safety_backup_path: summary.safety_backup_path,
+        reload,
+    })
+}
+
+#[tauri::command]
+fn launch_game_cmd(game: Value, launcher: Option<Value>) -> Result<(), String> {
+    desktop::launch_game(&game, launcher.as_ref())
+}
+
+#[tauri::command]
+fn open_url_cmd(url: String) -> Result<(), String> {
+    desktop::open_url(&url)
+}
+
+#[tauri::command]
+fn open_in_folder_cmd(path: String) -> Result<(), String> {
+    desktop::open_in_folder(&path)
+}
+
+#[tauri::command]
+fn open_data_folder_cmd() -> bool {
+    screenshot::open_folder(&core::APP_DIR)
+}
+
+#[tauri::command]
+fn read_le_profiles_cmd(le_path: String) -> Vec<LeProfile> {
+    desktop::read_le_profiles(&le_path)
+}
+
+fn main_window_hwnd(app: &AppHandle) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        app.get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+#[tauri::command]
+async fn pick_file_cmd(
+    title: Option<String>,
+    initial_dir: Option<String>,
+    filters: Option<Vec<FileFilterSpec>>,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    let hwnd = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        desktop::pick_file(
+            title.unwrap_or_default(),
+            initial_dir,
+            filters.unwrap_or_default(),
+            hwnd,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_files_cmd(
+    title: Option<String>,
+    initial_dir: Option<String>,
+    filters: Option<Vec<FileFilterSpec>>,
+    app: AppHandle,
+) -> Result<Vec<String>, String> {
+    let hwnd = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        desktop::pick_files(
+            title.unwrap_or_default(),
+            initial_dir,
+            filters.unwrap_or_default(),
+            hwnd,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_folder_cmd(
+    title: Option<String>,
+    initial_dir: Option<String>,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    let hwnd = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        desktop::pick_folder(title.unwrap_or_default(), initial_dir, hwnd)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn i18n_languages_cmd() -> Vec<LanguageInfo> {
+    i18n::available_languages()
+}
+
+#[tauri::command]
+fn i18n_get_language_cmd(state: State<'_, AppState>) -> String {
+    state.i18n.language()
+}
+
+#[tauri::command]
+fn i18n_set_language_cmd(code: String, app: AppHandle, state: State<'_, AppState>) -> String {
+    let lang = state.i18n.set_language(&code);
+    state.tray.refresh(&app);
+    lang
+}
+
+#[tauri::command]
+fn i18n_get_table_cmd(
+    code: Option<String>,
+    state: State<'_, AppState>,
+) -> HashMap<String, String> {
+    state.i18n.get_table(code.as_deref())
+}
+
+#[tauri::command]
+fn i18n_reload_cmd(app: AppHandle, state: State<'_, AppState>) -> usize {
+    let count = state.i18n.reload_locales();
+    state.tray.refresh(&app);
+    count
+}
+
+#[tauri::command]
+fn i18n_tr_cmd(text: String, state: State<'_, AppState>) -> String {
+    state.i18n.tr(&text)
+}
+
+// ====================== ENGINE & EMULATOR COMMANDS ======================
+
+#[tauri::command]
+fn engine_state_cmd(state: State<'_, AppState>) -> EngineStateSnapshot {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.sample_clock(None);
+    eng.state_snapshot()
+}
+
+#[tauri::command]
+fn engine_set_presence_enabled_cmd(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> EngineStateSnapshot {
+    let snap = {
+        let mut eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        eng.set_presence_enabled(enabled);
+        eng.state_snapshot()
+    };
+    state.tray.refresh(&app);
+    snap
+}
+
+#[tauri::command]
+fn engine_set_record_time_cmd(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> EngineStateSnapshot {
+    let snap = {
+        let mut eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        eng.set_record_time(enabled);
+        eng.state_snapshot()
+    };
+    state.tray.refresh(&app);
+    snap
+}
+
+#[tauri::command]
+fn engine_set_idle_seconds_cmd(seconds: f64, state: State<'_, AppState>) -> u64 {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.set_idle_seconds(seconds)
+}
+
+#[tauri::command]
+fn engine_set_pin_cmd(exe_path: Option<String>, state: State<'_, AppState>) -> EngineStateSnapshot {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.set_pin(exe_path);
+    eng.tick();
+    eng.state_snapshot()
+}
+
+#[tauri::command]
+fn engine_clear_now_cmd(state: State<'_, AppState>) -> EngineStateSnapshot {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.clear_now();
+    eng.state_snapshot()
+}
+
+#[tauri::command]
+fn engine_reset_presence_cmd(state: State<'_, AppState>) -> EngineStateSnapshot {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.reset_presence();
+    eng.state_snapshot()
+}
+
+#[tauri::command]
+fn engine_running_games_cmd(state: State<'_, AppState>) -> Vec<RunningGameEntry> {
+    let eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.running_games()
+}
+
+#[tauri::command]
+fn engine_ensure_presence_cmd(state: State<'_, AppState>) -> bool {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.ensure_presence()
+}
+
+#[tauri::command]
+fn engine_debug_state_cmd(state: State<'_, AppState>) -> String {
+    let eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.debug_state()
+}
+
+#[tauri::command(async)]
+fn engine_flush_open_segment_cmd(state: State<'_, AppState>) -> Option<f64> {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.flush_open_segment(None)
+}
+
+#[tauri::command(async)]
+fn engine_pending_seconds_cmd(state: State<'_, AppState>) -> (f64, Option<Value>) {
+    let eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.pending_seconds(None)
+}
+
+#[tauri::command]
+fn engine_routes_cmd(game_idx: usize, state: State<'_, AppState>) -> Vec<RouteRow> {
+    let eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.games
+        .get(game_idx)
+        .map(Engine::routes)
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn engine_add_route_cmd(
+    game_idx: usize,
+    name: String,
+    seconds: f64,
+    acc: Option<f64>,
+    order: Option<i64>,
+    count: Option<bool>,
+    category: Option<String>,
+    state: State<'_, AppState>,
+) -> bool {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.add_route(
+        game_idx,
+        &name,
+        seconds,
+        acc,
+        order,
+        count.unwrap_or(true),
+        category.as_deref().unwrap_or(""),
+    )
+}
+
+#[tauri::command]
+fn engine_rename_route_cmd(
+    game_idx: usize,
+    old_name: String,
+    new_name: String,
+    seconds: Option<f64>,
+    acc: Option<f64>,
+    state: State<'_, AppState>,
+) -> bool {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.rename_route(game_idx, &old_name, &new_name, seconds, acc)
+}
+
+#[tauri::command]
+fn engine_set_all_routes_cmd(
+    game_idx: usize,
+    rows: Vec<RouteInput>,
+    state: State<'_, AppState>,
+) -> bool {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.set_all_routes(game_idx, &rows)
+}
+
+#[tauri::command]
+fn engine_routes_for_game_cmd(game: Value, state: State<'_, AppState>) -> Vec<RouteRow> {
+    let eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matched = eng
+        .games
+        .iter()
+        .find(|g| engine::same_game(g, &game))
+        .unwrap_or(&game);
+    Engine::routes(matched)
+}
+
+#[tauri::command]
+fn engine_set_all_routes_for_game_cmd(
+    game: Value,
+    rows: Vec<RouteInput>,
+    state: State<'_, AppState>,
+) -> Option<Vec<RouteRow>> {
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let idx = eng
+        .games
+        .iter()
+        .position(|g| engine::same_game(g, &game))?;
+    if !eng.set_all_routes(idx, &rows) {
+        return None;
+    }
+    eng.games.get(idx).map(Engine::routes)
+}
+
+#[tauri::command]
+fn normalize_title_id_cmd(emu_key: String, raw: String) -> String {
+    emulators::normalize_title_id(&emu_key, &raw)
+}
+
+#[tauri::command]
+fn detect_running_emulator_cmd(emu_key: String) -> DetectedEmulatorResult {
+    emulators::detect_running_emulator(&emu_key)
+}
+
+// ====================== STATS COMMANDS ======================
+
+#[tauri::command]
+async fn share_export_cmd(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<String>, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("Expected binary data".into()) };
+    let action = request.headers().get("x-export").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let date = request.headers().get("x-date").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|e| e.to_string())?;
+    let bytes = bytes.clone();
+    let owner = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        if action == "copy" {
+            let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?.into_rgba8();
+            let frame = screenshot::RgbaFrame::new(img.width(), img.height(), img.into_raw())
+                .ok_or("Invalid image dimensions")?;
+            screenshot::copy_rgba_to_clipboard(&frame)?;
+            return Ok(None);
+        }
+        if !matches!(action.as_str(), "png" | "csv") { return Err("Unknown export".into()); }
+        #[cfg(windows)]
+        return desktop::save_export(owner, format!("hygger-stats-{date}.{action}"), &action, &bytes);
+        #[cfg(not(windows))]
+        Err("Windows save dialog unavailable".into())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+fn stats_total_cmd(
+    day_from: String,
+    day_to: String,
+    state: State<'_, AppState>,
+) -> TotalStat {
+    let (seconds, sessions) = state.stats.total(&day_from, &day_to);
+    TotalStat { seconds, sessions }
+}
+
+#[tauri::command(async)]
+fn stats_by_day_cmd(
+    day_from: String,
+    day_to: String,
+    state: State<'_, AppState>,
+) -> Vec<DayStat> {
+    state.stats.by_day(&day_from, &day_to)
+}
+
+#[tauri::command(async)]
+fn stats_by_day_game_cmd(
+    day_from: String,
+    day_to: String,
+    state: State<'_, AppState>,
+) -> Vec<DayGameStat> {
+    state.stats.by_day_game(&day_from, &day_to)
+}
+
+#[tauri::command(async)]
+fn stats_by_month_cmd(
+    day_from: String,
+    day_to: String,
+    state: State<'_, AppState>,
+) -> Vec<MonthStat> {
+    state.stats.by_month(&day_from, &day_to)
+}
+
+#[tauri::command(async)]
+fn stats_by_game_cmd(
+    day_from: String,
+    day_to: String,
+    limit: Option<i64>,
+    state: State<'_, AppState>,
+) -> Vec<GameStat> {
+    state.stats.by_game(&day_from, &day_to, limit.unwrap_or(60))
+}
+
+#[tauri::command(async)]
+fn stats_sessions_cmd(
+    day_from: String,
+    day_to: String,
+    limit: Option<i64>,
+    title: Option<String>,
+    vndb_id: Option<String>,
+    offset: Option<i64>,
+    state: State<'_, AppState>,
+) -> Vec<SessionRow> {
+    state.stats.sessions(
+        &day_from,
+        &day_to,
+        limit,
+        title.as_deref(),
+        vndb_id.as_deref(),
+        offset.unwrap_or(0),
+    )
+}
+
+#[tauri::command(async)]
+fn stats_count_sessions_cmd(
+    day_from: String,
+    day_to: String,
+    title: Option<String>,
+    vndb_id: Option<String>,
+    state: State<'_, AppState>,
+) -> i64 {
+    state
+        .stats
+        .count_sessions(&day_from, &day_to, title.as_deref(), vndb_id.as_deref())
+}
+
+#[tauri::command(async)]
+fn stats_first_day_cmd(state: State<'_, AppState>) -> Option<String> {
+    state.stats.first_day()
+}
+
+#[tauri::command(async)]
+fn stats_heatmap_cmd(
+    day_from: String,
+    day_to: String,
+    today: String,
+    state: State<'_, AppState>,
+) -> HeatmapStats {
+    state.stats.heatmap(&day_from, &day_to, &today)
+}
+
+#[tauri::command]
+fn stats_last_read_cmd(state: State<'_, AppState>) -> HashMap<String, String> {
+    state.stats.last_read()
+}
+
+#[tauri::command]
+fn stats_seconds_by_game_cmd(state: State<'_, AppState>) -> HashMap<String, f64> {
+    state.stats.seconds_by_game()
+}
+
+#[tauri::command]
+fn stats_sum_seconds_cmd(
+    title: String,
+    vndb_id: String,
+    state: State<'_, AppState>,
+) -> Option<f64> {
+    state.stats.sum_seconds(&title, &vndb_id)
+}
+
+// Hold the engine lock across both snapshots so live playtime cannot be
+// subtracted from a different game or from a manually entered baseline.
+fn delete_history(state: &AppState, remove: impl FnOnce(&StatsStore) -> usize) -> Result<usize, String> {
+    let mut engine = state.engine_service.engine.lock().unwrap_or_else(|e| e.into_inner());
+    let before = state.stats.try_seconds_by_game()?;
+    let count = remove(&state.stats);
+    if count == 0 { return Ok(0); }
+    engine.stats_changed();
+    let after = state.stats.try_seconds_by_game()?;
+    for game in &mut engine.games {
+        let key = ["vndb_id","original","title"].iter().find_map(|k|
+            game.get(k).and_then(Value::as_str).filter(|v| !v.is_empty())).unwrap_or("");
+        let delta = before.get(key).copied().unwrap_or_default() - after.get(key).copied().unwrap_or_default();
+        if delta > 0.0 {
+            let old = game["total_seconds"].as_f64().unwrap_or_default();
+            game["total_seconds"] = json!((old - delta).max(0.0));
+        }
+    }
+    engine.sync_session_bounds();
+    engine.sample_clock(None);
+    engine.refresh_active_preview();
+    store::save_games(&engine.games)?;
+    Ok(count)
+}
+
+#[tauri::command(async)]
+fn stats_delete_sessions_cmd(ids: Vec<i64>, state: State<'_, AppState>) -> Result<usize,String> {
+    delete_history(&state, |stats| stats.delete_sessions(&ids))
+}
+
+#[tauri::command(async)]
+fn stats_delete_range_cmd(
+    day_from: String,
+    day_to: String,
+    state: State<'_, AppState>,
+) -> Result<usize,String> {
+    delete_history(&state, |stats| stats.delete_range(&day_from, &day_to))
+}
+
+#[tauri::command(async)]
+fn stats_delete_range_for_cmd(
+    day_from: String,
+    day_to: String,
+    title: Option<String>,
+    vndb_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<usize,String> {
+    if title.as_deref().unwrap_or("").is_empty() && vndb_id.as_deref().unwrap_or("").is_empty() { return Err("Missing game filter".into()); }
+    delete_history(&state, |stats| stats.delete_range_for(&day_from, &day_to, title.as_deref(), vndb_id.as_deref()))
+}
+
+// ====================== VNDB & RATINGS COMMANDS ======================
+
+#[tauri::command]
+fn vndb_parse_id_cmd(input: String) -> Option<String> {
+    vndb::parse_vndb_id(&input)
+}
+
+#[tauri::command]
+async fn vndb_fetch_cmd(
+    vndb_id: String,
+    token: Option<String>,
+    include_ranks: Option<bool>,
+) -> Result<Option<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::fetch_vndb(
+            &vndb_id,
+            token.as_deref(),
+            include_ranks.unwrap_or(true),
+            None,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vndb_search_cmd(
+    query: String,
+    token: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::search_vndb(&query, token.as_deref(), limit.unwrap_or(15), 12)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vndb_cover_urls_cmd(vndb_id: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || vndb::cover_urls(&vndb_id, 12))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vndb_cover_cache_path_cmd(url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        CoverDownloader::default_instance()
+            .get_or_fetch_path(&url)
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_custom_cover_cmd(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected binary image data".into());
+    };
+    let data = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::save_custom_cover(&data).map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_custom_cover_file_cmd(source_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(source_path.trim());
+        let bytes = std::fs::read(&src)
+            .map_err(|e| format!("Failed to read selected image: {e}"))?;
+        vndb::save_custom_cover(&bytes).map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// Snapshot the two options and release the engine lock before doing any I/O.
+fn cover_upload_options(state: &AppState) -> (Option<String>, Option<String>) {
+    let engine = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let option = |key: &str| engine.config.get(key).and_then(Value::as_str).map(str::to_owned);
+    (option("cover_upload_token"), option("cover_upload_url"))
+}
+
+#[tauri::command]
+async fn upload_custom_cover_bytes_cmd(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected binary image data".into());
+    };
+    let data = bytes.clone();
+    let filename = request
+        .headers()
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cover.png")
+        .to_string();
+    let (token_override, endpoint_override) = cover_upload_options(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::upload_custom_cover(
+            &data,
+            &filename,
+            token_override.as_deref(),
+            endpoint_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn upload_custom_cover_cmd(
+    state: State<'_, AppState>,
+    local_path: String,
+    filename: Option<String>,
+) -> Result<String, String> {
+    let (token_override, endpoint_override) = cover_upload_options(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let base_dir = vndb::custom_cover_dir();
+        let canonical_base = std::fs::canonicalize(&base_dir)
+            .map_err(|e| format!("Custom cover directory unavailable: {e}"))?;
+        let target = std::fs::canonicalize(PathBuf::from(local_path.trim()))
+            .map_err(|e| format!("Custom cover file not found: {e}"))?;
+        if !target.starts_with(&canonical_base) {
+            return Err("Refusing to upload file outside custom cover directory".to_string());
+        }
+        let bytes = std::fs::read(&target)
+            .map_err(|e| format!("Failed to read custom cover file: {e}"))?;
+        let fname = filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| target.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "cover.png".to_string());
+        vndb::upload_custom_cover(
+            &bytes,
+            &fname,
+            token_override.as_deref(),
+            endpoint_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vndb_verify_token_cmd(token: String, use_cache: Option<bool>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::verify_token(&token, 10, use_cache.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vndb_fetch_ulist_labels_cmd(
+    user_id: String,
+    token: String,
+    use_cache: Option<bool>,
+) -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::fetch_ulist_labels(&user_id, &token, 10, use_cache.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vndb_fetch_user_list_cmd(
+    token: String,
+    label_ids: Option<Vec<i64>>,
+    state: State<'_, AppState>,
+) -> Result<UserListResult, String> {
+    let cancel = Arc::clone(&state.user_list_cancel);
+    cancel.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::fetch_user_list(&token, label_ids.as_deref(), 15, Some(&cancel))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn vndb_cancel_user_list_cmd(state: State<'_, AppState>) {
+    state.user_list_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn vndb_fetch_user_entry_cmd(
+    vndb_id: String,
+    token: String,
+) -> Result<UserEntryResult, String> {
+    tauri::async_runtime::spawn_blocking(move || vndb::fetch_user_entry(&vndb_id, &token, 12))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn vndb_update_user_entry_cmd(
+    vndb_id: String,
+    token: String,
+    label_ids: Option<Vec<i64>>,
+    vote: Option<u8>,
+    clear_vote: Option<bool>,
+    started: Option<String>,
+    finished: Option<String>,
+    notes: Option<String>,
+) -> Result<(bool, String), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::update_user_entry(
+            &vndb_id,
+            &token,
+            label_ids.as_deref(),
+            vote,
+            clear_vote.unwrap_or(false),
+            started.as_deref(),
+            finished.as_deref(),
+            notes.as_deref(),
+            12,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vndb_delete_user_entry_cmd(
+    vndb_id: String,
+    token: String,
+) -> Result<(bool, String), String> {
+    tauri::async_runtime::spawn_blocking(move || vndb::delete_user_entry(&vndb_id, &token, 12))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vndb_update_release_status_cmd(
+    release_id: String,
+    token: String,
+    status: Option<i64>,
+) -> Result<(bool, String), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        vndb::update_release_status(&release_id, &token, status, 12)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vndb_mark_playing_cmd(vndb_id: String, token: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || vndb::mark_playing(&vndb_id, &token, 10))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn ratings_fetch_all_cmd(
+    game: Value,
+    token: Option<String>,
+    site: Option<String>,
+    fetch_vndb_rank: Option<bool>,
+    fetch_bangumi_flag: Option<bool>,
+    fetch_egs_flag: Option<bool>,
+    skip_egs_if_blocked: Option<bool>,
+    force_refresh: Option<bool>,
+) -> Result<Value, String> {
+    let site_filter = ratings::RatingSiteFilter::from_opt(site.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        ratings::fetch_all_ratings_for_site(
+            &game,
+            token.as_deref().unwrap_or(""),
+            site_filter,
+            fetch_vndb_rank.unwrap_or(true),
+            fetch_bangumi_flag.unwrap_or(true),
+            fetch_egs_flag.unwrap_or(true),
+            skip_egs_if_blocked.unwrap_or(true),
+            force_refresh.unwrap_or(false),
+            None,
+            None,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn ratings_fetch_bulk_cmd(
+    games: Vec<Value>,
+    token: Option<String>,
+    site: Option<String>,
+    fetch_vndb_rank: Option<bool>,
+    fetch_bangumi_flag: Option<bool>,
+    fetch_egs_flag: Option<bool>,
+    force_refresh: Option<bool>,
+    max_workers: Option<usize>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BulkRatingsResult, String> {
+    let cancel = Arc::clone(&state.bulk_ratings_cancel);
+    cancel.store(false, Ordering::SeqCst);
+    let site_filter = ratings::RatingSiteFilter::from_opt(site.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let progress = |done: usize, total: usize| {
+            let _ = app.emit(
+                "ratings://bulk-progress",
+                json!({ "done": done, "total": total }),
+            );
+        };
+        ratings::fetch_bulk_ratings_for_site(
+            &games,
+            token.as_deref().unwrap_or(""),
+            site_filter,
+            fetch_vndb_rank.unwrap_or(true),
+            fetch_bangumi_flag.unwrap_or(true),
+            fetch_egs_flag.unwrap_or(true),
+            force_refresh.unwrap_or(false),
+            Some(&cancel),
+            Some(&progress),
+            max_workers.unwrap_or(6),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ratings_cancel_bulk_cmd(state: State<'_, AppState>) {
+    state.bulk_ratings_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn ratings_format_summary_cmd(game: Value) -> String {
+    ratings::format_ratings_summary(&game)
+}
+
+// ====================== SCREENSHOT & HOTKEY COMMANDS ======================
+
+fn current_shot_store(state: &State<'_, AppState>) -> ScreenshotStore {
+    let base_dir = {
+        let eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        screenshot::CaptureOptions::from_config(&eng.config).base_dir
+    };
+    ScreenshotStore::new(base_dir)
+}
+
+#[tauri::command]
+fn screenshot_default_dir_cmd() -> String {
+    screenshot::default_base_dir()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[tauri::command(async)]
+fn screenshot_games_cmd(state: State<'_, AppState>) -> Vec<GameShotFolder> {
+    if let Some(watcher) = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        watcher.sync_paths();
+    }
+    current_shot_store(&state).games_with_shots()
+}
+
+#[tauri::command(async)]
+fn screenshot_list_cmd(folder: Option<String>, state: State<'_, AppState>) -> Vec<ShotFileInfo> {
+    current_shot_store(&state).shots_info_for(folder.as_deref().unwrap_or(""))
+}
+
+#[tauri::command(async)]
+fn screenshot_delete_cmd(paths: Vec<String>) -> usize {
+    paths
+        .iter()
+        .filter(|p| ScreenshotStore::delete(&PathBuf::from(p)))
+        .count()
+}
+
+#[tauri::command(async)]
+fn screenshot_copy_files_cmd(paths: Vec<String>) -> Result<(), String> {
+    let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    screenshot::copy_files_to_clipboard(&pbufs)
+}
+
+#[tauri::command]
+fn screenshot_reveal_cmd(path: String) -> bool {
+    screenshot::reveal_in_explorer(&PathBuf::from(path))
+}
+
+#[tauri::command]
+fn screenshot_open_folder_cmd(folder: Option<String>, state: State<'_, AppState>) -> bool {
+    let store = current_shot_store(&state);
+    let target = match folder.as_deref().filter(|s| !s.is_empty()) {
+        Some(f) => store.root().join(f),
+        None => store.root().to_path_buf(),
+    };
+    screenshot::open_folder(&target)
+}
+
+#[tauri::command]
+fn screenshot_open_file_cmd(path: String) -> bool {
+    screenshot::open_shot(&PathBuf::from(path))
+}
+
+#[tauri::command]
+fn screenshot_play_sound_cmd(sound_path: Option<String>) -> bool {
+    screenshot::beep(sound_path.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+async fn screenshot_thumb_path_cmd(
+    path: String,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        screenshot::cached_thumb(&PathBuf::from(path), width, height)
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn screenshot_take_cmd(app: AppHandle, state: State<'_, AppState>) -> bool {
+    state.hotkey_service.trigger_capture(move |res| {
+        if let Ok(outcome) = res {
+            let _ = app.emit("screenshots://captured", &outcome);
+        }
+    })
+}
+
+#[tauri::command]
+fn hotkey_parse_describe_cmd(spec: String) -> Option<String> {
+    hotkey::parse(&spec).map(|(mods, vk)| hotkey::describe(mods, vk))
+}
+
+#[tauri::command]
+fn hotkey_set_cmd(spec: String, state: State<'_, AppState>) -> Result<(), String> {
+    store::update_config_section("screenshot", &json!({ "hotkey": spec }))?;
+    {
+        let mut eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !eng.config.is_object() {
+            eng.config = json!({});
+        }
+        if eng.config.get("screenshot").and_then(Value::as_object).is_none() {
+            eng.config["screenshot"] = json!({});
+        }
+        eng.config["screenshot"]["hotkey"] = json!(spec);
+    }
+    state.hotkey_service.set_hotkey_spec(&spec);
+    Ok(())
+}
+
+// ====================== UPDATER COMMANDS ======================
+
+#[tauri::command]
+async fn updater_check_cmd() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut info = updater::latest_release(12)?;
+        if info.get("status").and_then(Value::as_str) == Some("ok") {
+            let ver = info
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let newer = updater::is_newer(ver, core::APP_VERSION);
+            let exe_asset = updater::pick_exe(&info);
+            if let Some(map) = info.as_object_mut() {
+                map.insert("is_newer".to_string(), json!(newer));
+                map.insert("current_version".to_string(), json!(core::APP_VERSION));
+                map.insert(
+                    "can_self_update".to_string(),
+                    json!(updater::can_self_update()),
+                );
+                if let Some(a) = exe_asset {
+                    map.insert("exe_asset".to_string(), a);
+                }
+            }
+        }
+        Ok(info)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn updater_download_cmd(
+    asset: Value,
+    version: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DownloadUpdateResult, String> {
+    let pending = Arc::clone(&state.pending_update);
+    let tray_ctl = Arc::clone(&state.tray);
+    let app_done = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let progress = |received: u64, total: u64| {
+            let _ = app.emit(
+                "updater://download-progress",
+                json!({ "received": received, "total": total }),
+            );
+        };
+        let res = updater::download_update(&asset, Some(&progress));
+        if res.ok {
+            if let Some(ref p) = res.path {
+                pending.set(Some(PathBuf::from(p)));
+                tray_ctl.set_badge(&app_done, true, "", version.as_deref());
+            }
+        }
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn updater_schedule_install_cmd(
+    path: Option<String>,
+    version: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> bool {
+    if let Some(p) = path {
+        state.pending_update.set(Some(PathBuf::from(p)));
+    }
+    let has_pending = state.pending_update.get().is_some();
+    if has_pending {
+        state.tray.set_badge(&app, true, "", version.as_deref());
+    }
+    has_pending
+}
+
+// ====================== WINDOW FRAME & TRAY COMMANDS ======================
+
+#[tauri::command]
+fn winframe_native_snap_enabled_cmd() -> bool {
+    winframe::native_snap_enabled()
+}
+
+#[tauri::command]
+fn winframe_set_title_height_cmd(height: i32) {
+    winframe::set_title_height(height);
+}
+
+#[tauri::command]
+fn winframe_set_skip_rects_cmd(rects: Vec<LogicalRect>) {
+    winframe::set_skip_rects(rects);
+}
+
+#[tauri::command]
+fn winframe_set_dark_mode_cmd(dark: bool, app: AppHandle) {
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window("main") {
+        if let Ok(hwnd) = window.hwnd() {
+            winframe::apply_dark_title(hwnd.0 as isize, dark);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (dark, app);
+    }
+}
+
+#[tauri::command]
+fn tray_set_badge_cmd(
+    enabled: bool,
+    tooltip: Option<String>,
+    update_version: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) {
+    state.tray.set_badge(
+        &app,
+        enabled,
+        tooltip.as_deref().unwrap_or(""),
+        update_version.as_deref(),
+    );
+}
+
+#[tauri::command]
+fn tray_refresh_cmd(app: AppHandle, state: State<'_, AppState>) {
+    state.tray.refresh(&app);
+}
+
+#[tauri::command]
+fn tray_menu_state_cmd(app: AppHandle, state: State<'_, AppState>) -> tray::TrayMenuState {
+    state.tray.menu_state(&app)
+}
+
+#[tauri::command]
+fn tray_menu_action_cmd(action: String, app: AppHandle) {
+    tray::execute_tray_action(&app, &action);
+}
+
+#[tauri::command]
+fn tray_menu_hide_cmd(app: AppHandle) {
+    tray::hide_tray_menu(&app);
+}
+
+#[tauri::command]
+fn tray_menu_resize_cmd(height: f64, app: AppHandle) {
+    tray::resize_tray_menu(&app, height);
+}
+
+#[tauri::command]
+fn app_quit_cmd(app: AppHandle) {
+    tray::quit_application(&app);
+}
+
+pub fn run() {
+    // 1. Enable crash.log panic hook first (matching main.py:_enable_crash_log).
+    core::install_crash_log();
+    core::debug_log(&format!(
+        "startup: enter run() pid={} app_dir={}",
+        std::process::id(),
+        core::APP_DIR.display()
+    ));
+
+    // 2. Enforce single instance via Local\HyggerPresence_SingleInstance.
+    core::debug_log("startup: claiming single-instance mutex");
+    let instance_guard = match single_instance::claim_single_instance() {
+        SingleInstanceStatus::AlreadyExists => {
+            core::debug_log("startup: another instance already exists; waking running copy");
+            single_instance::wake_running_copy();
+            return;
+        }
+        SingleInstanceStatus::Acquired(guard) => {
+            core::debug_log("startup: single-instance mutex acquired");
+            Some(guard)
+        }
+        SingleInstanceStatus::Unavailable => {
+            core::debug_log("startup: single-instance mutex unavailable; continuing");
+            None
+        }
+    };
+
+    // 3. Parse CLI flags (--tray / --minimized).
+    let launch_opts = LaunchOptions::from_env();
+    core::debug_log(&format!(
+        "startup: launch_opts start_in_tray={}",
+        launch_opts.start_in_tray
+    ));
+
+    // 4. Load config, apply runtime debug flag, repair Startup shortcut if needed.
+    core::debug_log("startup: loading config");
+    let mut cfg = store::load_config();
+    if let Some(dbg) = cfg.get("debug_log").and_then(Value::as_bool) {
+        if dbg || !*core::DEBUG_ENV_DEFAULT {
+            core::set_debug_enabled(dbg);
+        }
+    }
+    core::debug_log("startup: config loaded, checking startup entry");
+    if std::env::var_os("HYGGER_DATA_DIR").is_none() && store::ensure_startup_entry(&mut cfg) {
+        let _ = store::save_config(&cfg);
+    }
+    core::debug_log("startup: startup entry check complete");
+
+    let initial_theme = cfg
+        .get("theme")
+        .and_then(Value::as_str)
+        .unwrap_or("dark")
+        .trim()
+        .to_ascii_lowercase();
+    let initial_dark = !matches!(initial_theme.as_str(), "light" | "m3e_light");
+    let initial_title_height = if matches!(initial_theme.as_str(), "m3e_dark" | "m3e_light") {
+        42
+    } else {
+        winframe::DEFAULT_TITLE_HEIGHT
+    };
+    let initial_cfg_for_window = cfg.clone();
+
+    core::debug_log("startup: opening StatsStore");
+    let stats_store = Arc::new(StatsStore::open(core::stats_file()));
+    core::debug_log("startup: initializing i18n");
+    let i18n_store = I18n::with_default_dir();
+    let lang = cfg
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en");
+    i18n_store.set_language(lang);
+    core::debug_log(&format!("startup: i18n ready lang={lang}"));
+
+    // 5. Initialize Engine, load games, heal totals, and wrap in EngineService.
+    let client_id = cfg
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let templates = cfg
+        .get("templates")
+        .cloned()
+        .unwrap_or_else(engine::default_engine_templates);
+    let presence_opts = cfg.get("presence").cloned().unwrap_or_else(|| json!({}));
+    let idle_seconds = cfg.get("idle_seconds").and_then(Value::as_f64);
+    let record_time = cfg
+        .get("record_time")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    core::debug_log("startup: loading games");
+    let games = store::load_games();
+    // hp2.ui.Application only repairs small clock leaks here. A larger
+    // discrepancy may be an intentional manual edit; Sync totals handles it.
+    core::debug_log(&format!("startup: loaded {} games", games.len()));
+
+    core::debug_log("startup: creating Engine");
+    let mut eng = Engine::new(
+        client_id,
+        templates,
+        presence_opts,
+        cfg,
+        Some(Arc::clone(&stats_store)),
+        idle_seconds,
+        record_time,
+    );
+    eng.games = games;
+    eng.on_save = Some(Arc::new(|games_slice: &[Value]| {
+        if let Err(err) = store::save_games(games_slice) {
+            core::debug_log(&format!("games save failed: {err}"));
+        }
+    }));
+    if eng.repair_leaked_totals(5.0) {
+        eng.save_games_now();
+    }
+    core::debug_log("startup: Engine ready");
+
+    let shot_root_init = screenshot::CaptureOptions::from_config(&eng.config)
+        .base_dir
+        .unwrap_or_else(screenshot::default_base_dir);
+
+    let engine_service = EngineService::new(eng);
+    let engine_service_setup = Arc::clone(&engine_service);
+    let engine_service_exit = Arc::clone(&engine_service);
+
+    let hotkey_service = HotkeyService::new(Arc::clone(&engine_service.engine));
+    let hotkey_service_setup = Arc::clone(&hotkey_service);
+    let hotkey_service_engine = Arc::clone(&hotkey_service);
+    let hotkey_service_exit = Arc::clone(&hotkey_service);
+
+    let pending_update = Arc::new(PendingUpdateStore::new());
+    let pending_update_exit = Arc::clone(&pending_update);
+
+    let tray_controller = Arc::new(TrayController::new());
+    let window_tracker = Arc::new(WindowStateTracker::new());
+
+    let stats_for_backup = Arc::clone(&stats_store);
+    let state = AppState {
+        stats: stats_store,
+        i18n: i18n_store,
+        engine_service,
+        hotkey_service,
+        shot_watcher: Mutex::new(None),
+        pending_update,
+        tray: tray_controller,
+        window_tracker,
+        bulk_ratings_cancel: Arc::new(AtomicBool::new(false)),
+        user_list_cancel: Arc::new(AtomicBool::new(false)),
+        _instance_guard: instance_guard,
+    };
+
+    core::debug_log("startup: building Tauri app");
+    let app = tauri::Builder::default()
+        .manage(state)
+        .register_asynchronous_uri_scheme_protocol(
+            img_protocol::PROTOCOL_SCHEME,
+            |_ctx, request, responder| {
+                img_protocol::handle_protocol_async(request, responder);
+            },
+        )
+        .setup(move |app| {
+            core::debug_log("startup: enter setup()");
+            // Point i18n to bundled resources/locales when running packaged.
+            if let Ok(res_dir) = app.path().resource_dir() {
+                let bundled = res_dir.join("resources").join("locales");
+                if bundled.join("en.json").exists() {
+                    let st = app.state::<AppState>();
+                    let cur_lang = st.i18n.language();
+                    st.i18n.set_locale_dir(bundled);
+                    st.i18n.set_language(&cur_lang);
+                    core::debug_log("startup: setup bundled locales loaded");
+                }
+            }
+
+            // Initialize system tray icon + menu before showing/hiding window.
+            core::debug_log("startup: setup_tray begin");
+            if let Err(err) = tray::setup_tray(app.handle()) {
+                core::debug_log(&format!("tray setup failed: {err}"));
+            } else {
+                core::debug_log(if app.state::<AppState>().tray.is_available() {
+                    "startup: setup_tray ok"
+                } else {
+                    "startup: tray not registered with Explorer, keeping main window accessible"
+                });
+            }
+
+            // Register AppHandle for invisible WebView2 ErogameScape lookups
+            egs_webview::init(app.handle().clone());
+
+            // Build the main window from tauri.conf.json; isolate WebView2 data directory under
+            // HYGGER_DATA_DIR when testing side-by-side (`MIGRATION_CONTRACT.md` Rule 4).
+            core::debug_log("startup: creating main window");
+            let window = match app.get_webview_window("main") {
+                Some(w) => {
+                    core::debug_log("startup: main window already existed");
+                    w
+                }
+                None => {
+                    let win_cfg = app
+                        .config()
+                        .app
+                        .windows
+                        .first()
+                        .ok_or_else(|| {
+                            let msg = "window build failed: no window configured in tauri.conf.json";
+                            core::debug_log(msg);
+                            eprintln!("[hygger-presence] {msg}");
+                            std::io::Error::new(std::io::ErrorKind::NotFound, msg)
+                        })?;
+                    let mut builder =
+                        tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg).map_err(
+                            |err| {
+                                let msg = format!("window builder init failed: {err}");
+                                core::debug_log(&msg);
+                                eprintln!("[hygger-presence] {msg}");
+                                err
+                            },
+                        )?;
+                    if std::env::var("HYGGER_DATA_DIR")
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty())
+                    {
+                        let wv_dir = core::APP_DIR.join("webview");
+                        if let Err(err) = std::fs::create_dir_all(&wv_dir) {
+                            let msg = format!(
+                                "failed to create WebView2 data_directory {}: {err}",
+                                wv_dir.display()
+                            );
+                            core::debug_log(&msg);
+                            eprintln!("[hygger-presence] {msg}");
+                            return Err(Box::new(err));
+                        }
+                        core::debug_log(&format!(
+                            "startup: isolated WebView2 data_directory={}",
+                            wv_dir.display()
+                        ));
+                        builder = builder.data_directory(wv_dir);
+                    }
+                    core::debug_log("startup: calling WebviewWindowBuilder::build()");
+                    let built = builder.build().map_err(|err| {
+                        let msg = format!("window build failed: {err}");
+                        core::debug_log(&msg);
+                        eprintln!("[hygger-presence] {msg}");
+                        err
+                    })?;
+                    core::debug_log("startup: main window built");
+                    built
+                }
+            };
+
+            {
+                let st = app.state::<AppState>();
+                // Install chained Win32 subclasses via SetWindowSubclass / DefSubclassProc:
+                // 1) single_instance broadcast wake listener (subclass ID 0x4850_1001)
+                // 2) winframe Aero Snap + DWM shadow + maximized inset fix (subclass ID 0x4850_1002)
+                #[cfg(windows)]
+                {
+                    if let Ok(hwnd) = window.hwnd() {
+                        let hwnd_raw = hwnd.0 as isize;
+                        screenshot::set_clipboard_owner(hwnd_raw);
+                        let wake_app = app.handle().clone();
+                        core::debug_log("startup: installing wake listener & winframe subclasses");
+                        single_instance::install_wake_listener(hwnd_raw, move || {
+                            tray::restore_main_window(&wake_app);
+                        });
+                        winframe::install_winframe(hwnd_raw, initial_title_height);
+                        winframe::apply_dark_title(hwnd_raw, initial_dark);
+                        core::debug_log("startup: win32 subclasses & dark title applied");
+                    }
+                }
+
+                core::debug_log("startup: restoring window geometry");
+                let start_maximised = winframe::restore_window_geometry(
+                    &window,
+                    &initial_cfg_for_window,
+                    &st.window_tracker,
+                );
+                core::debug_log(&format!(
+                    "startup: window geometry restored start_maximised={start_maximised}"
+                ));
+
+                // Track normal window geometry, maximized state changes, and close_to_tray.
+                let win_events = window.clone();
+                let app_events = app.handle().clone();
+                let last_max = Arc::new(AtomicBool::new(start_maximised));
+                window.on_window_event(move |event| match event {
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        let app_st = app_events.state::<AppState>();
+                        app_st.window_tracker.update_from_window(&win_events);
+                        let is_max = win_events.is_maximized().unwrap_or(false);
+                        if last_max.swap(is_max, Ordering::Relaxed) != is_max {
+                            let _ = app_events.emit("window://maximized", json!({ "maximized": is_max }));
+                        }
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let app_st = app_events.state::<AppState>();
+                        let close_to_tray = {
+                            let eng = app_st
+                                .engine_service
+                                .engine
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            eng.config
+                                .get("close_to_tray")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true)
+                        };
+                        api.prevent_close();
+                        if close_to_tray {
+                            tray::hide_main_window(&app_events);
+                        } else {
+                            tray::quit_application(&app_events);
+                        }
+                    }
+                    _ => {}
+                });
+
+                if !launch_opts.start_in_tray || !app.state::<AppState>().tray.is_available() {
+                    core::debug_log("startup: showing main window");
+                    let _ = window.show();
+                    if start_maximised {
+                        let _ = window.maximize();
+                    }
+                    // tao rewrites GWL_STYLE when showing the window. Refresh chrome only,
+                    // with SWP_NOSIZE | SWP_NOMOVE, after it has applied the visibility flags.
+                    #[cfg(windows)]
+                    if let Ok(hwnd) = window.hwnd() {
+                        winframe::apply_native_frame(hwnd.0 as isize);
+                    }
+                    app.state::<AppState>().tray.refresh(app.handle());
+                    core::debug_log("startup: main window shown");
+                } else {
+                    // tao records MAXIMIZED while hidden and applies it on first show.
+                    if start_maximised {
+                        let _ = window.maximize();
+                    }
+                    core::debug_log("startup: start_in_tray=true, keeping window hidden");
+                }
+            }
+
+            // Start the screenshot filesystem watcher for live gallery updates.
+            core::debug_log("startup: starting ScreenshotWatcher");
+            let watcher_handle = app.handle().clone();
+            let watcher = ScreenshotWatcher::start(shot_root_init, move || {
+                let _ = watcher_handle.emit("screenshots://changed", json!({}));
+            });
+            *app.state::<AppState>()
+                .shot_watcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(watcher);
+
+            // Start the foreground-only hotkey poller (active only while a tracked game runs).
+            core::debug_log("startup: starting HotkeyService");
+            let shot_handle = app.handle().clone();
+            hotkey_service_setup.start(move |res| {
+                if let Ok(outcome) = res {
+                    let _ = shot_handle.emit("screenshots://captured", &outcome);
+                }
+            });
+
+            // Start the background engine loop + WinEvent focus hook and emit diff-checked
+            // Tauri state events (`engine://state`) to the frontend, plus refresh tray on
+            // meaningful status/game/toggle changes.
+            core::debug_log("startup: starting EngineService");
+            let handle = app.handle().clone();
+            let last_tray_key: Arc<Mutex<(String, String, bool, bool)>> =
+                Arc::new(Mutex::new((String::new(), String::new(), true, true)));
+            engine_service_setup.start(move |snapshot| {
+                hotkey_service_engine.set_game_running(snapshot.game.is_some());
+                let title = snapshot
+                    .preview
+                    .as_ref()
+                    .map(|p| p.title.clone())
+                    .unwrap_or_default();
+                let status_key = (
+                    snapshot.status.clone().unwrap_or_default(),
+                    title,
+                    snapshot.presence_enabled,
+                    snapshot.record_time,
+                );
+                let changed = {
+                    let mut prev = last_tray_key.lock().unwrap_or_else(|e| e.into_inner());
+                    if *prev != status_key {
+                        *prev = status_key;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    let app = handle.clone();
+                    // Never make the engine wait on the UI thread during shutdown.
+                    let _ = handle.run_on_main_thread(move || {
+                        app.state::<AppState>().tray.refresh(&app);
+                    });
+                }
+                let _ = handle.emit("engine://state", &snapshot);
+            });
+
+            // Launch non-blocking daily local backup check off the main UI startup path.
+            backup::spawn_daily_auto_backup(Arc::clone(&stats_for_backup));
+
+            core::debug_log("startup: setup() complete");
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            set_debug_enabled,
+            format_time_cmd,
+            parse_time_input_cmd,
+            load_config_cmd,
+            save_config_cmd,
+            update_config_section_cmd,
+            load_games_cmd,
+            save_games_cmd,
+            data_summary_cmd,
+            import_legacy_cmd,
+            import_file_cmd,
+            startup_enabled_cmd,
+            startup_target_cmd,
+            set_startup_cmd,
+            startup_status_cmd,
+            reload_data_cmd,
+            backup_status_cmd,
+            backup_open_folder_cmd,
+            backup_export_zip_cmd,
+            backup_restore_zip_cmd,
+            launch_game_cmd,
+            open_url_cmd,
+            open_in_folder_cmd,
+            open_data_folder_cmd,
+            read_le_profiles_cmd,
+            pick_file_cmd,
+            pick_files_cmd,
+            pick_folder_cmd,
+            i18n_languages_cmd,
+            i18n_get_language_cmd,
+            i18n_set_language_cmd,
+            i18n_get_table_cmd,
+            i18n_reload_cmd,
+            i18n_tr_cmd,
+            engine_state_cmd,
+            engine_set_presence_enabled_cmd,
+            engine_set_record_time_cmd,
+            engine_set_idle_seconds_cmd,
+            engine_set_pin_cmd,
+            engine_clear_now_cmd,
+            engine_reset_presence_cmd,
+            engine_running_games_cmd,
+            engine_ensure_presence_cmd,
+            engine_debug_state_cmd,
+            engine_flush_open_segment_cmd,
+            engine_pending_seconds_cmd,
+            engine_routes_cmd,
+            engine_add_route_cmd,
+            engine_rename_route_cmd,
+            engine_set_all_routes_cmd,
+            engine_routes_for_game_cmd,
+            engine_set_all_routes_for_game_cmd,
+            normalize_title_id_cmd,
+            detect_running_emulator_cmd,
+            share_export_cmd,
+            stats_total_cmd,
+            stats_by_day_cmd,
+            stats_by_day_game_cmd,
+            stats_by_month_cmd,
+            stats_by_game_cmd,
+            stats_sessions_cmd,
+            stats_count_sessions_cmd,
+            stats_first_day_cmd,
+            stats_heatmap_cmd,
+            stats_last_read_cmd,
+            stats_seconds_by_game_cmd,
+            stats_sum_seconds_cmd,
+            stats_delete_sessions_cmd,
+            stats_delete_range_cmd,
+            stats_delete_range_for_cmd,
+            vndb_parse_id_cmd,
+            vndb_fetch_cmd,
+            vndb_search_cmd,
+            vndb_cover_urls_cmd,
+            vndb_cover_cache_path_cmd,
+            save_custom_cover_cmd,
+            save_custom_cover_file_cmd,
+            upload_custom_cover_cmd,
+            upload_custom_cover_bytes_cmd,
+            vndb_verify_token_cmd,
+            vndb_fetch_ulist_labels_cmd,
+            vndb_fetch_user_list_cmd,
+            vndb_cancel_user_list_cmd,
+            vndb_fetch_user_entry_cmd,
+            vndb_update_user_entry_cmd,
+            vndb_delete_user_entry_cmd,
+            vndb_update_release_status_cmd,
+            vndb_mark_playing_cmd,
+            ratings_fetch_all_cmd,
+            ratings_fetch_bulk_cmd,
+            ratings_cancel_bulk_cmd,
+            ratings_format_summary_cmd,
+            screenshot_default_dir_cmd,
+            screenshot_games_cmd,
+            screenshot_list_cmd,
+            screenshot_delete_cmd,
+            screenshot_copy_files_cmd,
+            screenshot_reveal_cmd,
+            screenshot_open_folder_cmd,
+            screenshot_open_file_cmd,
+            screenshot_play_sound_cmd,
+            screenshot_thumb_path_cmd,
+            screenshot_take_cmd,
+            hotkey_parse_describe_cmd,
+            hotkey_set_cmd,
+            updater_check_cmd,
+            updater_download_cmd,
+            updater_schedule_install_cmd,
+            winframe_native_snap_enabled_cmd,
+            winframe_set_title_height_cmd,
+            winframe_set_skip_rects_cmd,
+            winframe_set_dark_mode_cmd,
+            tray_set_badge_cmd,
+            tray_refresh_cmd,
+            tray_menu_state_cmd,
+            tray_menu_action_cmd,
+            tray_menu_hide_cmd,
+            tray_menu_resize_cmd,
+            app_quit_cmd,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Hygger Presence");
+
+    core::debug_log("startup: Tauri app built, entering event loop");
+    app.run(move |app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(window) = app_handle.get_webview_window("main") {
+                app_handle
+                    .state::<AppState>()
+                    .window_tracker
+                    .save_once_to_config(&window);
+            }
+            hotkey_service_exit.stop();
+            engine_service_exit.stop();
+            // The notify callback holds an AppHandle. Break the ownership cycle on exit.
+            let watcher = app_handle.state::<AppState>().shot_watcher
+                .lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(watcher);
+            if let Some(new_exe) = pending_update_exit.take() {
+                let _ = updater::install_on_exit(&new_exe, None);
+            }
+        }
+    });
+}

@@ -1,0 +1,661 @@
+// Run after npm run build with Playwright available on NODE_PATH.
+// The mock transports stay inside Chromium. No account or clipboard writes.
+// Set HYGGER_BENCHMARK to a JSON output path for the 160-game timing fixture.
+// Set HYGGER_RAPID=1 as well for consecutive frame pairs without a settling delay.
+const { chromium } = require("playwright");
+const fs = require("node:fs"),
+  path = require("node:path"),
+  assert = require("node:assert/strict");
+const benchmark = process.env.HYGGER_BENCHMARK;
+const locales = Object.fromEntries(
+  ["en", "zh_TW", "zh_CN"].map((k) => [
+    k,
+    JSON.parse(
+      fs.readFileSync("src-tauri/resources/locales/" + k + ".json", "utf8").replace(/^\uFEFF/, ""),
+    ),
+  ]),
+);
+async function run() {
+  const browser = await chromium.launch({
+    headless: true,
+    channel: process.env.HYGGER_BROWSER || "msedge",
+  });
+  const p = await browser.newPage({ viewport: { width: 940, height: 640 } });
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(String(e)));
+  p.setDefaultTimeout(3500);
+  const save = async (name) => {
+    if (process.env.HYGGER_TEST_OUTPUT)
+      await p.screenshot({ path: path.join(process.env.HYGGER_TEST_OUTPUT, name + ".png") });
+  };
+  try {
+    await p.route("**/*", (route) => {
+      const u = new URL(route.request().url());
+      if (u.hostname === "hygger-img.localhost")
+        return route.fulfill({
+          headers: { "Access-Control-Allow-Origin": "*" },
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="320"><rect width="220" height="320" fill="#888"/></svg>',
+        });
+      if (u.hostname === "localhost" && (u.pathname === "/" || u.pathname.startsWith("/assets/")))
+        return route.fulfill({ path: "dist" + (u.pathname === "/" ? "/index.html" : u.pathname) });
+      return route.abort();
+    });
+    await p.addInitScript(({ tables, profile, ratings }) => {
+      let config = {
+        theme: "m3e_dark",
+        language: "en",
+        auto_check: false,
+        ui: {},
+        vndb: { api_token: "fixture", enable_search: true },
+      };
+      const titles = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota"];
+      if (profile) while (titles.length < 160) titles.push("Fixture " + titles.length);
+      const games = titles.map((title, i) => ({
+        title,
+        original: title,
+        manual: true,
+        exe: "C:\\Fixture\\" + title + ".exe",
+        vndb_id: "v" + (i + 1),
+        total_seconds: 4500 + i,
+        image: "https://example.invalid/" + i,
+      }));
+      if (ratings) {
+        games.length = 1;
+        Object.assign(games[0], {
+          original: "偽りのアリス -Retold Tale-", title: "偽りのアリス -Retold Tale-",
+          romanized: "Itsuwari no Alice -Retold Tale-", vndb_id: "v59728", year: "2026",
+          bangumi_id: "294837", bangumi_url: "https://bgm.tv/subject/294837",
+          bangumi_rating: "6.8", bangumi_rank: "N/A", bangumi_votes: "4",
+        });
+      }
+      const bangumi = {
+        bangumi_id: "593796", bangumi_checked_id: "593796", bangumi_url: "https://bgm.tv/subject/593796",
+        bangumi_rating: "6.3", bangumi_rank: "#5799", bangumi_votes: "22",
+      };
+      const today = new Date().toLocaleDateString("sv-SE");
+      const history = Array.from({ length: 121 }, (_, i) => ({
+        title: titles[i % 9],
+        id: i + 1,
+        seconds: 60,
+        day: today,
+        start_ts: 1700000000 + i,
+      }));
+      const shots = Array.from({ length: 64 }, (_, i) => ({
+        path: "C:\\Fixture\\" + i + ".png",
+        name: i + ".png",
+        mtime: 1700000000 + i,
+        thumb: String(i).padStart(32, "0"),
+      }));
+      const logs = (window.calls = []);
+      let lang = "en",
+        callbacks = {},
+        listeners = {};
+      window.emit = (k, payload = {}) => callbacks[listeners[k]]?.({ payload });
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        convertFileSrc: () => "http://hygger-img.localhost",
+        transformCallback: (f) => {
+          const i = Object.keys(callbacks).length + 1;
+          callbacks[i] = f;
+          return i;
+        },
+        unregisterCallback: () => {},
+        invoke: async (cmd, args = {}, opts = {}) => {
+          if (cmd === "pick_file_cmd") return "C:\\Fixture\\picked.png";
+          if (cmd === "upload_custom_cover_bytes_cmd") {
+            logs.push([cmd, Array.from(args.slice(0, 24))]);
+            if (logs.filter(([name]) => name === cmd).length === 1) throw "All hosts failed";
+            return "https://example.invalid/verified.png";
+          }
+          logs.push([
+            cmd,
+            cmd === "share_export_cmd"
+              ? [opts.headers["x-export"], args.length, ...args.slice(0, 4)]
+              : args,
+          ]);
+          if (cmd === "plugin:event|listen") {
+            listeners[args.event] = args.handler;
+            return args.handler;
+          }
+          if (cmd === "i18n_set_language_cmd") lang = args.code;
+          if (cmd === "save_config_cmd") config = args.config;
+          if (ratings && cmd === "save_games_cmd") games.splice(0, games.length, ...args.games);
+          if (cmd === "ratings_fetch_bulk_cmd") {
+            return { results: ratings ? [{ index: 0, info: bangumi }] : [], failed: 0 };
+          }
+          if (ratings && cmd === "ratings_fetch_all_cmd") {
+            await new Promise((resolve) => { window.finishFetch = resolve; });
+            return {
+              all: { ...bangumi, rating_weighted: "6.42", rating_average: "6.50", egs_median: "80" },
+              vndb: { rating_weighted: "7.12", rating_average: "7.20" },
+              bangumi, egs: { egs_median: "79", egs_average: "78" },
+            }[args.site];
+          }
+          if (cmd === "update_config_section_cmd") Object.assign(config.ui, args.values);
+          if (cmd === "stats_sessions_cmd")
+            return history
+              .filter((r) => !args.title || args.title === r.title)
+              .slice(args.offset || 0, (args.offset || 0) + (args.limit || 121));
+          return (
+            {
+              save_custom_cover_file_cmd: "C:\\Fixture\\full.png",
+              load_config_cmd: config,
+              reload_data_cmd:{config,games,summary:{games:9,sessions:121},engine_state:{record_time:true,presence_enabled:true}},
+              import_legacy_cmd:["games.json"],
+              updater_check_cmd:{status:"ok",version:"3.0.0",is_newer:true,notes:"fixture"},
+              vndb_verify_token_cmd:{ok:true,permissions:["listread"],username:"Sample"},
+              engine_set_record_time_cmd:{record_time:args.enabled,presence_enabled:true},
+              engine_set_presence_enabled_cmd:{record_time:true,presence_enabled:args.enabled},
+              load_games_cmd: games,
+              app_info: { app_dir: "Fixture", version: "2.4.4" },
+              data_summary_cmd: { games: 9, sessions: 121 },
+              i18n_get_language_cmd: lang,
+              i18n_set_language_cmd: lang,
+              i18n_get_table_cmd: tables[lang],
+              i18n_languages_cmd: Object.keys(tables).map((code) => ({ code, label: code })),
+              engine_state_cmd: {
+                record_time: true,
+                presence_enabled: true,
+                rpc_error: "rpc: offline",
+                last_error: "",
+              },
+              engine_pending_seconds_cmd: [0, null],
+              stats_first_day_cmd: "2025-01-01",
+              stats_heatmap_cmd: {
+                days: [{ day: today, seconds: 7260 }], current_streak: 1, longest_streak: 1,
+                active_days: 1, total_seconds: 7260, years: [Number(today.slice(0, 4))],
+              },
+              stats_total_cmd: { seconds: 7260, sessions: 121 },
+              stats_count_sessions_cmd: 121,
+              stats_by_game_cmd: games.map((g) => ({ ...g, seconds: 806, count: 13 })),
+              stats_by_day_cmd: [{ day: today, seconds: 7260 }],
+              stats_by_month_cmd: [{ month: today.slice(0, 7), seconds: 7260 }],
+              stats_by_day_game_cmd: titles.map((vn) => ({ vn, seconds: 806, day: today })),
+              stats_delete_sessions_cmd: 2,
+              stats_delete_range_cmd: 121,
+              stats_delete_range_for_cmd: 13,
+              screenshot_reveal_cmd: true,
+              screenshot_games_cmd: titles.slice(0, 6).map((folder) => ({ folder, count: 64 })),
+              screenshot_list_cmd: shots,
+              screenshot_copy_files_cmd: true,
+              screenshot_delete_cmd: 1,
+              engine_routes_for_game_cmd: [],
+              engine_running_games_cmd: [],
+              stats_last_read_cmd: {},
+              vndb_fetch_user_entry_cmd: {
+                entry: { labels: [], releases: [], notes: "test", vote: 25 },
+                labels: [],
+                releases: [{ id: "r1", title: "First edition" }],
+              },
+              vndb_update_user_entry_cmd: [true, ""],
+              vndb_update_release_status_cmd: [true, ""],
+              vndb_delete_user_entry_cmd: [true, ""],
+              vndb_search_cmd: games,
+              share_export_cmd: "test.png",
+            }[cmd] ?? null
+          );
+        },
+      };
+    }, { tables: locales, profile: !!benchmark, ratings: !!process.env.HYGGER_RATINGS_TEST });
+    await p.goto("http://localhost/");
+    const el = (s) => p.locator(s),
+      nav = (i) => el(".btn-nav").nth(i).click(),
+      tab = (i) => el(".settings-tabs-host > .tab-bar button").nth(i).click();
+    const click = (name) =>
+      p.getByRole("button", { name, exact: true }).filter({ visible: true }).last().click();
+    const calls = (cmd) =>
+      p.evaluate((k) => window.calls.filter(([name]) => name === k).map((x) => x[1]), cmd);
+    const esc = () => p.keyboard.press("Escape");
+    const check = async (name) => {
+      const overflow = await el('.page-panel[data-active="true"]').evaluate(
+        (e) => e.scrollWidth - e.clientWidth,
+      );
+      assert.ok(overflow <= 1, name + " overflow " + overflow);
+      assert.equal(errors.length, 0, errors.join("\n"));
+    };
+    await el(".library-table tbody tr").first().waitFor();
+    if (process.env.HYGGER_RATINGS_TEST) {
+      const item = (name) => p.getByRole("menuitem", { name, exact: true }).click();
+      const saved = async () => (await calls("save_games_cmd")).at(-1).games[0];
+      await p.getByRole("button", { name: /Fetch info & ratings/ }).click();
+      await item("Bangumi only");
+      const bulk = (await calls("ratings_fetch_bulk_cmd"))[0];
+      assert.equal(bulk.site, "bangumi");
+      assert.equal(bulk.forceRefresh, true);
+      assert.equal(bulk.games[0].bangumi_id, "294837");
+      assert.equal((await saved()).bangumi_id, "593796");
+      await p.reload();
+      await el(".library-table tbody tr").first().dblclick();
+      const dialog = el(".modal-dialog");
+      const fetchButton = dialog.getByRole("button", { name: /Fetch info/ });
+      await fetchButton.click();
+      await el("body > .context-menu").waitFor();
+      await esc();
+      await dialog.waitFor();
+      await fetchButton.click();
+      await el(".modal-header").click();
+      assert.equal(await el(".context-menu").count(), 0);
+      for (const [label, site, index, expected] of [
+        ["Bangumi only", "bangumi", 1, "#5799 · 22 votes"],
+        ["VNDB only", "vndb", 0, "7.12 / 7.20"],
+        ["ErogameScape only", "egs", 2, "79 / 78"],
+        ["All sites", "all", 0, "6.42 / 6.50"],
+      ]) {
+        await fetchButton.click();
+        await item(label);
+        await dialog.getByRole("button", { name: "Fetching…" }).waitFor();
+        const request = (await calls("ratings_fetch_all_cmd")).at(-1);
+        assert.equal(request.site, site);
+        assert.equal(request.forceRefresh, true);
+        await p.evaluate(() => window.finishFetch());
+        await el(".rating-tile").nth(index).getByText(expected, { exact: true }).waitFor();
+        assert.equal((await saved()).bangumi_url, "https://bgm.tv/subject/593796");
+      }
+      assert.equal((await calls("ratings_fetch_all_cmd")).length, 4);
+      await dialog.getByRole("button", { name: /View on/ }).click();
+      await item("Bangumi");
+      assert.equal((await calls("open_url_cmd")).at(-1).url, "https://bgm.tv/subject/593796");
+      const date = el(".date-picker-trigger").first();
+      await date.click();
+      await el("body > .date-picker-popover").waitFor();
+      await esc();
+      await date.click();
+      await el(".date-picker-popover").getByText("Today", { exact: true }).click();
+      assert.equal(await el(".date-picker-popover").count(), 0);
+      const input = el(".vndb-vote input");
+      const saveVote = async () => {
+        await click("Save to VNDB");
+        return (await calls("vndb_update_user_entry_cmd")).at(-1);
+      };
+      assert.equal(await input.inputValue(), "2.5");
+      await el(".vndb-list textarea").fill("changed notes");
+      await el(".vndb-list input[type=checkbox]").first().check();
+      assert.equal("vote" in await saveVote(), false);
+      assert.equal((await saved()).vndb_vote, "2.5");
+      for (const bad of ["0.9", "10.1", "7.55", "invalid"]) {
+        await input.fill(bad);
+        assert.ok(await dialog.getByRole("button", { name: "Save to VNDB" }).isDisabled());
+      }
+      await el(".vndb-vote select").selectOption("7");
+      assert.equal((await saveVote()).vote, 70);
+      await input.fill("8.4");
+      assert.equal((await saveVote()).vote, 84);
+      await el(".vndb-vote button").click();
+      const cleared = await saveVote();
+      assert.equal(cleared.vote, null);
+      assert.equal(cleared.clearVote, true);
+      assert.equal((await saved()).vndb_vote, "");
+      await esc();
+      for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
+        await nav(4);
+        await el("select:has(option[value=dark])").first().selectOption(theme);
+        await nav(0);
+        await el(".library-table tbody tr").first().dblclick();
+        await input.waitFor();
+        await input.scrollIntoViewIfNeeded();
+        assert.ok(await el(".vndb-vote").evaluate((e) => e.scrollWidth <= e.clientWidth));
+        await save("vote-" + theme);
+        await esc();
+      }
+      await check("ratings");
+      console.log("PASS bulk and four modal fetches, loading, tiles, View on, calendar and decimal edits in all themes");
+      return;
+    }
+    if (process.env.HYGGER_CLOCK_TEST) {
+      // One sample, then no Rust events. A component setInterval restarted by
+      // each snapshot would drift or freeze under the burst below.
+      const send = (status, seconds, sequence, enabled = true, revision = 0) =>
+        p.evaluate(({status, seconds, sequence, enabled, revision}) => {
+          const now = Date.now() / 1000;
+          const game = {title:"Alpha", original:"Alpha", exe:"C:\\Fixture\\Alpha.exe", vndb_id:"v1"};
+          window.emit("engine://state", {
+            sequence, status, game, sampled_at:now, status_since:now,
+            session_seconds:seconds, total_seconds:10 + seconds, pending_seconds:seconds,
+            stats_revision:revision, record_time:enabled, presence_enabled:true,
+            clock_running:enabled && status === "Reading",
+            preview:{title:"Alpha",status,start:status === "Reading" ? Math.floor(now-seconds) : null},
+          });
+        }, {status, seconds, sequence, enabled, revision});
+      const expectText = async (selector, text) => p.waitForFunction(
+        ([sel, part]) => document.querySelector(sel)?.textContent.includes(part), [selector, text]);
+      await nav(1);
+      await send("Reading", 2.5, 10);
+      await expectText(".pv-timer-row", "0:03");
+      await expectText(".detection-info-col", "13s");
+      await expectText(".status-bar", "Session 3s");
+      await send("Paused", 3.4, 11);
+      await send("Reading", 20, 9);
+      await expectText(".pv-timer-row", "0:01");
+      assert.match(await el(".status-bar").innerText(), /Paused.*Session 3s.*Total 13s/);
+      await send("Idle", 3.4, 12);
+      await expectText(".pv-timer-row", "0:00");
+      const statsReads = () => p.evaluate(() => window.calls.filter(([cmd]) => cmd.startsWith("stats_")).length);
+      const beforeIdle = await statsReads();
+      await p.waitForTimeout(2100);
+      assert.equal(await statsReads(), beforeIdle, "no idle statistics reads");
+      await send("Reading", 3.4, 13, false);
+      await p.waitForTimeout(1050);
+      assert.equal(await el(".pv-timer-row").count(), 0);
+      assert.match(await el(".status-bar").innerText(), /Session 3s.*Total 13s/);
+      await nav(0);
+      await send("Reading", 3.5, 14);
+      await expectText(".library-table tbody tr", "14s");
+      await nav(2);
+      await send("Reading", 4.2, 15);
+      await expectText(".kpi0", "1m 04s");
+      const reads = (await calls("stats_total_cmd")).length;
+      await expectText(".kpi0", "1m 06s");
+      assert.equal((await calls("stats_total_cmd")).length, reads);
+      await send("Paused", 6.2, 16, true, 1);
+      await p.waitForFunction(n => window.calls.filter(([cmd]) => cmd === "stats_total_cmd").length > n, reads);
+      await nav(1);
+      const ticks = await p.evaluate(async () => {
+        const result = [];
+        const start = performance.now();
+        const bar = document.querySelector(".status-bar");
+        const observer = new MutationObserver(() => {
+          const second = Number(bar.textContent.match(/Session\s+(\d+)s/)?.[1]);
+          if (!Number.isFinite(second) || result.at(-1)?.second === second) return;
+          result.push({second, ms: Math.round(performance.now() - start)});
+        });
+        observer.observe(bar, {characterData:true, subtree:true, childList:true});
+        let sequence = 20;
+        const publish = () => {
+          const age = (performance.now() - start) / 1000;
+          const now = Date.now() / 1000;
+          window.emit("engine://state", {
+            sequence: sequence++, status:"Reading", sampled_at:now, status_since:now-age,
+            session_seconds:age, total_seconds:10+age, pending_seconds:age, stats_revision:1,
+            record_time:true, presence_enabled:true, clock_running:true,
+            game:{title:"Alpha", original:"Alpha", exe:"C:\\Fixture\\Alpha.exe", vndb_id:"v1"},
+            preview:{title:"Alpha",status:"Reading",start:Math.floor(now-age)},
+          });
+        };
+        publish();
+        const timer = setInterval(publish, 125);
+        await new Promise(resolve => setTimeout(resolve, 2500));
+        clearInterval(timer);
+        // Stop events halfway through. The local clock must continue on its own.
+        await new Promise(resolve => setTimeout(resolve, 2750));
+        observer.disconnect();
+        return result;
+      });
+      console.log("Status clock changes", JSON.stringify(ticks));
+      assert.deepEqual(ticks.map(t => t.second), [0, 1, 2, 3, 4, 5]);
+      await expectText(".pv-timer-row", "0:05");
+      await expectText(".detection-info-col", "15s");
+      assert.equal(errors.length, 0, errors.join("\n"));
+      console.log("PASS live timers, out-of-order reply, pause, idle, recording off, library, stats and commit invalidation");
+      return;
+    }
+    if (benchmark) {
+      // Time synthetic click through React's DOM commit, then the next frame callback.
+      // This excludes pixel presentation and native database/IPC latency.
+      for (let i = 1; i <= 5; i++) await nav(i % 5);
+      await p.waitForTimeout(350);
+      const samples = await p.evaluate(async (rapid) => {
+        const buttons = [...document.querySelectorAll(".btn-nav")];
+        const panels = [...document.querySelectorAll(".page-panel")];
+        const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(performance.now())));
+        const records = [];
+        // Four step sizes cover all 20 directed pairs, starting and ending at Library.
+        let from = 0;
+        for (let i = 0; i < (rapid ? 155 : 160); i++) {
+          const tab = (from + 1 + (rapid ? 0 : Math.floor(i / 5) % 4)) % 5;
+          if (!rapid) await new Promise(resolve => setTimeout(resolve, 80));
+          await frame();
+          const start = performance.now();
+          buttons[tab].click();
+          await Promise.resolve();
+          if (panels[tab].dataset.active !== "true") throw Error("Tab did not commit");
+          const commit = performance.now() - start;
+          const next = (await frame()) - start;
+          if (!rapid || i >= 5) records.push({from, tab, commit, next});
+          from = tab;
+        }
+        return records;
+      }, process.env.HYGGER_RAPID === "1");
+      assert.equal(errors.length, 0, errors.join("\n"));
+      fs.writeFileSync(benchmark, JSON.stringify({version:browser.version(), samples}));
+      console.log("PASS", samples.length, "warm tab switches on 160 games");
+      return;
+    }
+    await save("library");
+    await el(".library-table tbody tr").first().click({button: "right"});
+    await el(".context-menu").getByText("Change cover…", {exact: true}).click();
+    await click("Choose local image…");
+    await click("Apply cover");
+    await el('.cover-upload-status[data-phase="fallback"]').waitFor();
+    assert.match(await el(".cover-upload-status").innerText(), /VNDB cover/);
+    const savedCover = async () => (await calls("save_games_cmd")).at(-1).games
+      .find((g) => g.image === "C:\\Fixture\\full.png");
+    assert.equal((await savedCover()).custom_cover_url, "");
+    assert.match((await savedCover()).vndb_image, /^https:\/\/example\.invalid\/\d+$/);
+    await click("Retry upload");
+    await el(".cover-crop-layout").waitFor({state: "detached"});
+    assert.equal((await savedCover()).custom_cover_url, "https://example.invalid/verified.png");
+    assert.equal((await calls("save_custom_cover_file_cmd")).length, 1);
+    const crops = await calls("upload_custom_cover_bytes_cmd");
+    assert.equal(crops.length, 2);
+    for (const header of crops) {
+      const png = Buffer.from(header);
+      assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [600, 600]);
+    }
+    console.log("PASS cover fallback, full local image, 600x600 PNG and retry");
+    await nav(1);
+    await check("Detection");
+    await save("detection");
+    assert.ok(!(await el(".status-bar").innerText()).includes("Detection error"));
+    await nav(2);
+    await el(".stats-game").first().waitFor();
+    await save("stats");
+    await nav(3);
+    await el(".shot-folder").first().waitFor();
+    await save("shots");
+    await nav(4);
+    for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
+      await el("select:has(option[value=dark])").first().selectOption(theme);
+      for (const lang of Object.keys(locales)) {
+        await el("select:has(option[value=en])").first().selectOption(lang);
+        await p.waitForFunction(
+          (t) => document.querySelector(".btn-nav")?.textContent.includes(t),
+          locales[lang].Library || "Library",
+        );
+        for (let i = 0; i < 5; i++) {
+          await nav(i);
+          await check(theme + lang + " page " + i);
+        }
+        for (let i = 0; i < 6; i++) {
+          await tab(i);
+          await check("Settings " + i);
+          if (theme === "m3e_dark" && lang === "en") await save("settings" + i);
+          if (i === 1)
+            for (let j = 0; j < 5; j++) {
+              await el(".settings-subtabs-host .tab").nth(j).click();
+              await check("Presence " + j);
+              if (theme === "m3e_dark" && lang === "en") await save("presence" + j);
+            }
+        }
+        await tab(0);
+      }
+      console.log(
+        "PASS all five pages, six Settings tabs and five Presence subtabs",
+        theme,
+        "en zh_TW zh_CN",
+      );
+    }
+    await el("select:has(option[value=en])").first().selectOption("en");
+    await nav(2);
+    await el(".btn-range").selectOption("7d");
+    await el(".bar-slot").nth(6).waitFor();
+    assert.equal(await el(".bar-slot").count(), 7);
+    await el(".bar-slot").last().hover();
+    await el(".chart-tip").waitFor();
+    await el(".stats-chart select").selectOption("accent");
+    await el(".stats-legend button").first().click();
+    await el(".color-preview-chip").waitFor();
+    await esc();
+    await click("All Sessions…");
+    await el(".history-table tbody tr").first().waitFor();
+    await click("Next ›");
+    await el(".history-table tbody tr").first().waitFor();
+    await el(".history .input").fill("Beta");
+    await p.waitForTimeout(250);
+    const rows = el(".history-table tbody tr");
+    assert.equal(await rows.count(), 14);
+    await rows.first().click();
+    await rows.nth(1).click({ modifiers: ["Control"] });
+    await click("Delete selected");
+    await click("Delete");
+    await p.waitForTimeout(150);
+    assert.equal((await calls("stats_delete_sessions_cmd")).at(-1).ids.length, 2);
+    await esc();
+    await click("All Sessions…");
+    await el(".history-table tbody tr").first().waitFor();
+    await click("Delete whole range");
+    await click("Delete");
+    await p.waitForTimeout(80);
+    assert.equal((await calls("stats_delete_range_cmd")).length, 1);
+    await esc();
+    await el(".stats-game").first().dblclick();
+    await el(".history-table tbody tr").first().waitFor();
+    await click("Delete whole range");
+    await click("Delete");
+    await p.waitForTimeout(80);
+    assert.equal((await calls("stats_delete_range_for_cmd")).at(-1).vndbId, "v1");
+    await esc();
+    await el(".btn-range").selectOption("90d");
+    await p.waitForFunction(() =>
+      document.querySelector(".stats-chart .caps").textContent.includes("MONTH"),
+    );
+    await el(".btn-range").selectOption("30d");
+    await p.waitForFunction(() => document.querySelectorAll(".bar-slot").length === 30);
+    await click("Share…");
+    await el(".share-board canvas").waitFor();
+    await save("share");
+    for (const [label, width] of [
+      ["2-Column", 1040],
+      ["Wide Banner", 1120],
+      ["Stacked", 880],
+    ]) {
+      await click(label);
+      assert.equal(await el("canvas").getAttribute("width"), String(width));
+    }
+    await el(".share-work").focus();
+    await p.keyboard.press("ArrowRight");
+    await p.keyboard.press("Control+z");
+    await click("Copy image");
+    await click("Save PNG…");
+    await click("Export CSV…");
+    await p.waitForTimeout(200);
+    const sent = await calls("share_export_cmd");
+    assert.deepEqual(
+      sent.map((x) => x[0]),
+      ["copy", "png", "csv"],
+    );
+    assert.deepEqual(sent[0].slice(2), [137, 80, 78, 71]);
+    await esc();
+    console.log("PASS range, chart, sessions and share binary payloads");
+    await nav(3);
+    await el(".shots-head input").fill("Alpha");
+    assert.equal(await el(".shot-folder").count(), 1);
+    await el(".shot-folder").dblclick();
+    await el(".shot-thumb").first().waitFor();
+    assert.equal(await el(".shot-thumb").count(), 60);
+    await el(".shots-scroll > .btn").click();
+    const cards = el(".shot-thumb");
+    assert.equal(await cards.count(), 64);
+    await cards.first().click();
+    await cards.nth(2).click({ modifiers: ["Shift"] });
+    await p.keyboard.press("Control+c");
+    assert.equal((await calls("screenshot_copy_files_cmd")).at(-1).paths.length, 3);
+    await cards.nth(4).click({ button: "right" });
+    await el(".context-menu").getByText("Reveal in Explorer", { exact: true }).click();
+    assert.equal((await calls("screenshot_reveal_cmd")).length, 1);
+    await cards.first().dblclick();
+    await click("Next ›");
+    await el(".lightbox select").selectOption("2");
+    await p.keyboard.press("Delete");
+    await esc();
+    await el(".lightbox").waitFor();
+    await p.keyboard.press("Delete");
+    await click("Delete");
+    await p.waitForTimeout(100);
+    assert.equal((await calls("screenshot_delete_cmd")).length, 1);
+    if (await el(".lightbox").count()) await esc();
+    await esc();
+    await el(".shot-folder").first().waitFor();
+    const n = (await calls("screenshot_games_cmd")).length;
+    await p.evaluate(() => window.emit("screenshots://changed"));
+    await p.waitForTimeout(500);
+    assert.ok((await calls("screenshot_games_cmd")).length > n);
+    console.log("PASS gallery, selection, clipboard arguments, lightbox, watcher");
+    await nav(0);
+    await el(".library-search-input").fill("Gamma");
+    await p.waitForTimeout(300);
+    assert.equal(await el(".library-table tbody tr").count(), 1);
+    await el(".library-search-input").fill("");
+    await p.waitForTimeout(300);
+    await el(".library-table thead tr").click({ button: "right" });
+    await el(".context-menu").getByText("Show all columns").waitFor();
+    await esc();
+    await el(".library-table tbody tr").first().click({ button: "right" });
+    await el(".context-menu").getByText("Edit…").waitFor();
+    await esc();
+    await click("Add game");
+    await el(".modal-dialog").last().waitFor();
+    await esc();
+    await el(".library-table tbody tr").first().dblclick();
+    await el(".vndb-list").waitFor();
+    await el(".vndb-list select:has(option[value=r1])").selectOption("r1");
+    await click("Add");
+    await el(".vndb-list textarea").fill("test edited");
+    await el(".vndb-list input[type=checkbox]").first().check();
+    await click("Save to VNDB");
+    await p.waitForTimeout(100);
+    assert.equal((await calls("vndb_update_release_status_cmd")).at(-1).status, 2);
+    const edit = (await calls("vndb_update_user_entry_cmd")).at(-1);
+    assert.deepEqual(edit.labelIds, [1]);
+    assert.equal(edit.notes, "test edited");
+    await click("Remove from VNDB List");
+    await click("Yes");
+    assert.equal((await calls("vndb_delete_user_entry_cmd")).length, 1);
+    await esc();
+    await check("editor");
+    console.log("PASS VNDB list and release request");
+    await nav(1);
+    await el(".detection-toggle-btn").first().click();
+    assert.equal((await calls("engine_set_record_time_cmd")).at(-1).enabled,false);
+    await el(".detection-toggle-btn").last().click();
+    assert.equal((await calls("engine_set_presence_enabled_cmd")).at(-1).enabled,false);
+    await nav(4);await tab(0);
+    await click("Import 1.x data…");
+    await el(".modal-dialog").getByText(/Imported.*games.json/).waitFor();await click("OK");
+    await tab(2);await click("Verify");assert.equal((await calls("vndb_verify_token_cmd")).length,1);
+    await tab(3);await el(".settings-launchers-body").getByText("Add…",{exact:true}).click();await el(".context-menu").getByText("Custom command…").click();
+    await el(".modal-dialog").last().waitFor();await click("Cancel");
+    await tab(4);await click("Check now");await click("Later");await click("Yes");
+    assert.equal((await calls("save_config_cmd")).at(-1).config.skip_version,"3.0.0");
+    await tab(5);await click("Set…");await p.keyboard.press("Control+F9");await p.waitForTimeout(100);
+    await el(".modal-dialog").getByRole("button",{name:"Save",exact:true}).click();
+    assert.match((await calls("hotkey_set_cmd")).at(-1).spec,/F9/i);
+    await click("Test");assert.ok((await calls("screenshot_play_sound_cmd")).length);
+    await check("settings actions");console.log("PASS detection toggles, import summary, token, launcher, update skip, hotkey and sound requests");
+  } catch (e) {
+    console.error(errors, await elText(p));
+    await save("failure");
+    throw e;
+  } finally {
+    await browser.close();
+  }
+}
+async function elText(p) {
+  return (await p.locator("body").innerText()).slice(-430);
+}
+run().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});
