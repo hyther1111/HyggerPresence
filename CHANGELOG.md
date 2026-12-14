@@ -2,7 +2,7 @@
 
 ## 2.4.4 - 2026-12-15
 
-**In short:** Full native **Rust + Tauri v2 + React** rewrite of Hygger Presence with 100% feature and data-format parity with `v2.4.3`, dramatically smaller standalone `.exe` footprint and lower memory usage, a 1:1 Discord cover cropper, and improved Bangumi / ErogameScape / VNDB rating sync.
+**In short:** Full native **Rust + Tauri v2 + React** rewrite of Hygger Presence with 100% feature and data-format parity with `v2.4.3`, dramatically smaller standalone `.exe` footprint and lower memory usage, a 1:1 Discord cover cropper, and improved Bangumi / ErogameScape / VNDB rating sync. **Note:** Because this is a complete rewrite, this version might have tons of bugs — consider backing up `%APPDATA%\HyggerPresence` before upgrading.
 
 ### Added
 - **Rust / Tauri v2 Standalone Architecture:**
