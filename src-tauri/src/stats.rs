@@ -3,6 +3,7 @@
 //! 1:1 port of `hp2/stats.py` with identical schema, index, PRAGMAs, and SQL queries.
 
 use crate::core::debug_log;
+use crate::texthook::stats::{clamp_cn_ratio, HookGameStatsRow, ProgressMode};
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params, types::Value as SqlValue, Connection};
 use serde::Serialize;
@@ -157,8 +158,35 @@ impl StatsStore {
                  end_ts INTEGER,
                  seconds REAL
              );
-             CREATE INDEX IF NOT EXISTS idx_sessions_day ON sessions(day);",
+             CREATE INDEX IF NOT EXISTS idx_sessions_day ON sessions(day);
+             CREATE TABLE IF NOT EXISTS hook_game_stats(
+                 game_key TEXT PRIMARY KEY,
+                 total_chars_read INTEGER NOT NULL DEFAULT 0,
+                 unique_chars_read INTEGER NOT NULL DEFAULT 0,
+                 skipped_lines INTEGER NOT NULL DEFAULT 0,
+                 hook_reading_seconds REAL NOT NULL DEFAULT 0.0,
+                 progress_mode TEXT NOT NULL DEFAULT 'japanese_jiten',
+                 cn_ratio REAL NOT NULL DEFAULT 0.50,
+                 custom_target_chars INTEGER NOT NULL DEFAULT 0,
+                 jiten_chars INTEGER NOT NULL DEFAULT 0,
+                 jiten_url TEXT NOT NULL DEFAULT '',
+                 jiten_title TEXT NOT NULL DEFAULT '',
+                 jiten_fetched_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS hook_seen_hashes(
+                 game_key TEXT NOT NULL,
+                 hash INTEGER NOT NULL,
+                 PRIMARY KEY (game_key, hash)
+             );
+             CREATE INDEX IF NOT EXISTS idx_hook_seen_hashes_game ON hook_seen_hashes(game_key);",
         )?;
+        // NULL identifies pre-selector rows. Resolve them once the game's codepage is known.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hook_game_stats') WHERE name='progress_mode_explicit')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("ALTER TABLE hook_game_stats ADD COLUMN progress_mode_explicit INTEGER")?;
+        }
         Ok(conn)
     }
 
@@ -735,6 +763,292 @@ impl StatsStore {
             total_seconds,
             years,
         }
+    }
+
+    // ---------- Text Hook reading analytics ----------
+
+    /// Fetch the persisted `hook_game_stats` row for `game_key`, or `None` if no record exists yet.
+    pub fn get_hook_game_stats(&self, game_key: &str) -> Option<HookGameStatsRow> {
+        let key = game_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = guard.as_ref()?;
+        conn.query_row(
+            "SELECT game_key, total_chars_read, unique_chars_read, skipped_lines, \
+             hook_reading_seconds, progress_mode, cn_ratio, custom_target_chars, \
+             jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit \
+             FROM hook_game_stats WHERE game_key = ?1",
+            params![key],
+            |row| {
+                let mode_str: String = row.get(5)?;
+                Ok(HookGameStatsRow {
+                    game_key: row.get(0)?,
+                    total_chars_read: row.get::<_, i64>(1)?.max(0) as u64,
+                    unique_chars_read: row.get::<_, i64>(2)?.max(0) as u64,
+                    skipped_lines: row.get::<_, i64>(3)?.max(0) as u64,
+                    hook_reading_seconds: row.get::<_, f64>(4)?.max(0.0),
+                    progress_mode: ProgressMode::from_str_lossy(&mode_str),
+                    progress_mode_explicit: row.get(12)?,
+                    cn_ratio: clamp_cn_ratio(row.get::<_, f64>(6)?),
+                    custom_target_chars: row.get::<_, i64>(7)?.max(0) as u64,
+                    jiten_chars: row.get::<_, i64>(8)?.max(0) as u64,
+                    jiten_url: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    jiten_title: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    jiten_fetched_at: row.get::<_, i64>(11)?.max(0),
+                })
+            },
+        )
+        .ok()
+    }
+
+    /// Load a game's hook stats row (falling back to codepage-aware defaults) and its persisted
+    /// set of seen line hashes (`> 6` chars) in a single lock acquisition.
+    pub fn load_hook_game_state(
+        &self,
+        game_key: &str,
+        default_codepage: u32,
+    ) -> (HookGameStatsRow, HashSet<i64>) {
+        let key = game_key.trim();
+        if key.is_empty() {
+            return (
+                HookGameStatsRow::new_for_game("", default_codepage),
+                HashSet::new(),
+            );
+        }
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref conn) = *guard else {
+            return (
+                HookGameStatsRow::new_for_game(key, default_codepage),
+                HashSet::new(),
+            );
+        };
+
+        let mut row = conn
+            .query_row(
+                "SELECT game_key, total_chars_read, unique_chars_read, skipped_lines, \
+                 hook_reading_seconds, progress_mode, cn_ratio, custom_target_chars, \
+                 jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit \
+                 FROM hook_game_stats WHERE game_key = ?1",
+                params![key],
+                |r| {
+                    let mode_str: String = r.get(5)?;
+                    Ok(HookGameStatsRow {
+                        game_key: r.get(0)?,
+                        total_chars_read: r.get::<_, i64>(1)?.max(0) as u64,
+                        unique_chars_read: r.get::<_, i64>(2)?.max(0) as u64,
+                        skipped_lines: r.get::<_, i64>(3)?.max(0) as u64,
+                        hook_reading_seconds: r.get::<_, f64>(4)?.max(0.0),
+                        progress_mode: ProgressMode::from_str_lossy(&mode_str),
+                        progress_mode_explicit: r.get(12)?,
+                        cn_ratio: clamp_cn_ratio(r.get::<_, f64>(6)?),
+                        custom_target_chars: r.get::<_, i64>(7)?.max(0) as u64,
+                        jiten_chars: r.get::<_, i64>(8)?.max(0) as u64,
+                        jiten_url: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                        jiten_title: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                        jiten_fetched_at: r.get::<_, i64>(11)?.max(0),
+                    })
+                },
+            )
+            .unwrap_or_else(|_| HookGameStatsRow::new_for_game(key, default_codepage));
+
+        row.resolve_legacy_mode(default_codepage);
+        let mut seen = HashSet::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT hash FROM hook_seen_hashes WHERE game_key = ?1")
+        {
+            if let Ok(rows) = stmt.query_map(params![key], |r| r.get::<_, i64>(0)) {
+                for h in rows.flatten() {
+                    seen.insert(h);
+                }
+            }
+        }
+        (row, seen)
+    }
+
+    /// Persist a dirty `HookGameStatsRow` and any newly observed unique-line hashes in one
+    /// atomic SQLite transaction (never called on idle ticks).
+    pub fn save_hook_game_batch(&self, row: &HookGameStatsRow, new_hashes: &[i64]) -> bool {
+        self.save_hook_game_changes(row, new_hashes, &[])
+    }
+
+    pub fn save_hook_game_changes(
+        &self,
+        row: &HookGameStatsRow,
+        new_hashes: &[i64],
+        removed_hashes: &[i64],
+    ) -> bool {
+        let key = row.game_key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            match Self::init_connection(&self.path) {
+                Ok(conn) => *guard = Some(conn),
+                Err(e) => {
+                    debug_log(&format!("stats reopen failed during hook flush: {e}"));
+                    return false;
+                }
+            }
+        }
+        let Some(ref mut conn) = *guard else {
+            return false;
+        };
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(err) => {
+                debug_log(&format!("hook stats tx begin failed: {err}"));
+                return false;
+            }
+        };
+        if let Err(err) = tx.execute(
+            "INSERT INTO hook_game_stats(
+                 game_key, total_chars_read, unique_chars_read, skipped_lines,
+                 hook_reading_seconds, progress_mode, cn_ratio, custom_target_chars,
+                 jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(game_key) DO UPDATE SET
+                 total_chars_read = excluded.total_chars_read,
+                 unique_chars_read = excluded.unique_chars_read,
+                 skipped_lines = excluded.skipped_lines,
+                 hook_reading_seconds = excluded.hook_reading_seconds,
+                 progress_mode = excluded.progress_mode,
+                 progress_mode_explicit = excluded.progress_mode_explicit,
+                 cn_ratio = excluded.cn_ratio,
+                 custom_target_chars = excluded.custom_target_chars,
+                 jiten_chars = excluded.jiten_chars,
+                 jiten_url = excluded.jiten_url,
+                 jiten_title = excluded.jiten_title,
+                 jiten_fetched_at = excluded.jiten_fetched_at",
+            params![
+                key,
+                row.total_chars_read as i64,
+                row.unique_chars_read as i64,
+                row.skipped_lines as i64,
+                row.hook_reading_seconds.max(0.0),
+                row.progress_mode.as_str(),
+                clamp_cn_ratio(row.cn_ratio),
+                row.custom_target_chars as i64,
+                row.jiten_chars as i64,
+                row.jiten_url,
+                row.jiten_title,
+                row.jiten_fetched_at,
+                row.progress_mode_explicit,
+            ],
+        ) {
+            debug_log(&format!("hook stats upsert failed: {err}"));
+            return false;
+        }
+        // A superseded prefix may have reached disk in an earlier batch.
+        // Delete first in case that text was read again as a standalone line.
+        for &hash in removed_hashes {
+            if let Err(err) = tx.execute(
+                "DELETE FROM hook_seen_hashes WHERE game_key = ?1 AND hash = ?2",
+                params![key, hash],
+            ) {
+                debug_log(&format!("hook prefix hash removal failed: {err}"));
+                return false;
+            }
+        }
+        if !new_hashes.is_empty() {
+            let mut stmt = match tx.prepare(
+                "INSERT OR IGNORE INTO hook_seen_hashes(game_key, hash) VALUES (?1, ?2)",
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    debug_log(&format!("hook seen hashes prepare failed: {err}"));
+                    return false;
+                }
+            };
+            for &h in new_hashes {
+                if let Err(err) = stmt.execute(params![key, h]) {
+                    debug_log(&format!("hook seen hashes insert failed: {err}"));
+                    return false;
+                }
+            }
+        }
+        if let Err(err) = tx.commit() {
+            debug_log(&format!("hook stats tx commit failed: {err}"));
+            return false;
+        }
+        true
+    }
+
+    /// Reset a single game's reading counters and delete its `hook_seen_hashes` in one atomic
+    /// transaction while preserving Jiten metadata, progress mode, and all `sessions` playtime.
+    pub fn reset_hook_game_stats(&self, row: &HookGameStatsRow) -> bool {
+        let key = row.game_key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            match Self::init_connection(&self.path) {
+                Ok(conn) => *guard = Some(conn),
+                Err(e) => {
+                    debug_log(&format!("stats reopen failed during hook reset: {e}"));
+                    return false;
+                }
+            }
+        }
+        let Some(ref mut conn) = *guard else {
+            return false;
+        };
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(err) => {
+                debug_log(&format!("hook reset tx begin failed: {err}"));
+                return false;
+            }
+        };
+        if let Err(err) = tx.execute(
+            "DELETE FROM hook_seen_hashes WHERE game_key = ?1",
+            params![key],
+        ) {
+            debug_log(&format!("hook reset seen_hashes delete failed: {err}"));
+            return false;
+        }
+        if let Err(err) = tx.execute(
+            "INSERT INTO hook_game_stats(
+                 game_key, total_chars_read, unique_chars_read, skipped_lines,
+                 hook_reading_seconds, progress_mode, cn_ratio, custom_target_chars,
+                 jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit
+             ) VALUES (?1, 0, 0, 0, 0.0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(game_key) DO UPDATE SET
+                 total_chars_read = 0,
+                 unique_chars_read = 0,
+                 skipped_lines = 0,
+                 hook_reading_seconds = 0.0,
+                 progress_mode = excluded.progress_mode,
+                 progress_mode_explicit = excluded.progress_mode_explicit,
+                 cn_ratio = excluded.cn_ratio,
+                 custom_target_chars = excluded.custom_target_chars,
+                 jiten_chars = excluded.jiten_chars,
+                 jiten_url = excluded.jiten_url,
+                 jiten_title = excluded.jiten_title,
+                 jiten_fetched_at = excluded.jiten_fetched_at",
+            params![
+                key,
+                row.progress_mode.as_str(),
+                clamp_cn_ratio(row.cn_ratio),
+                row.custom_target_chars as i64,
+                row.jiten_chars as i64,
+                row.jiten_url,
+                row.jiten_title,
+                row.jiten_fetched_at,
+                row.progress_mode_explicit,
+            ],
+        ) {
+            debug_log(&format!("hook reset row upsert failed: {err}"));
+            return false;
+        }
+        if let Err(err) = tx.commit() {
+            debug_log(&format!("hook reset tx commit failed: {err}"));
+            return false;
+        }
+        true
     }
 
     /// Create a consistent, standalone SQLite snapshot using `VACUUM INTO` (safe while WAL is active).

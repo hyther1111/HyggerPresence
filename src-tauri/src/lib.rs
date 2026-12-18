@@ -14,11 +14,14 @@ pub mod screenshot;
 pub mod single_instance;
 pub mod stats;
 pub mod store;
+pub mod texthook;
+mod tool_updates;
 pub mod tray;
 pub mod updater;
 pub mod vndb;
 pub mod winapi;
 pub mod winframe;
+mod wordcount;
 
 use crate::backup::{BackupStatus, RestoreBackupSummary};
 use crate::desktop::{FileFilterSpec, LeProfile};
@@ -37,6 +40,12 @@ use crate::stats::{
     DayGameStat, DayStat, GameStat, HeatmapStats, MonthStat, SessionRow, StatsStore, TotalStat,
 };
 use crate::store::DataSummary;
+use crate::texthook::config::{upsert_game_profile_in_list, GameHookProfile, TextHookSettings};
+use crate::texthook::history::{default_history_dir, HistoryPage};
+use crate::texthook::installer::{default_hook_dir, RuntimeInstallStatus};
+use crate::texthook::jiten;
+use crate::texthook::stats::{HookAnalyticsSnapshot, HookLogEntry, ProgressMode};
+use crate::texthook::{TextHookService, TextHookSnapshot};
 use crate::tray::TrayController;
 use crate::updater::{DownloadUpdateResult, PendingUpdateStore};
 use crate::vndb::{CoverDownloader, UserEntryResult, UserListResult};
@@ -54,6 +63,7 @@ pub struct AppState {
     pub i18n: I18n,
     pub engine_service: Arc<EngineService>,
     pub hotkey_service: Arc<HotkeyService>,
+    pub texthook: Arc<TextHookService>,
     pub shot_watcher: Mutex<Option<Arc<ScreenshotWatcher>>>,
     pub pending_update: Arc<PendingUpdateStore>,
     pub tray: Arc<TrayController>,
@@ -146,7 +156,12 @@ fn save_config_cmd(
     eng.config = config.clone();
     eng.refresh_active_preview();
     eng.wake_for_new_settings();
+    let th_sync = (eng.status.clone(), eng.record_time, eng.idle_seconds);
     drop(eng);
+
+    state
+        .texthook
+        .on_engine_status_change(th_sync.0.as_deref(), th_sync.1, th_sync.2, 0.0);
 
     // Sync hotkey & screenshot watcher root with updated config
     let spec = config
@@ -160,6 +175,10 @@ fn save_config_cmd(
         .unwrap_or_else(screenshot::default_base_dir);
     if let Some(ref watcher) = *state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()) {
         watcher.set_root(shot_root);
+    }
+    if config.get("texthook").is_some() {
+        let th_settings = TextHookSettings::from_config(&config);
+        let _ = state.texthook.update_settings(th_settings);
     }
     state.tray.refresh(&app);
     Ok(())
@@ -189,17 +208,22 @@ fn preserve_banked_totals(
     incoming: &mut [Value],
     edited_total_index: Option<usize>,
 ) -> Vec<(usize, f64)> {
-    let mut totals = HashMap::with_capacity(current.len());
+    // The hook service also updates profiles independently of the library draft.
+    let mut originals = HashMap::with_capacity(current.len());
     for game in current {
         // Avoid assigning one duplicate's playtime to another.
-        totals.entry(engine::game_key(game))
+        originals.entry(engine::game_key(game))
             .and_modify(|v| *v = None)
-            .or_insert_with(|| game.get("total_seconds").and_then(Value::as_f64));
+            .or_insert(Some(game));
     }
     let mut corrections = Vec::new();
     for (index, game) in incoming.iter_mut().enumerate() {
+        let Some(&Some(original)) = originals.get(&engine::game_key(game)) else { continue };
+        if let Some(profile) = original.get("texthook") {
+            game["texthook"] = profile.clone();
+        }
         if Some(index) == edited_total_index { continue; }
-        if let Some(&Some(total)) = totals.get(&engine::game_key(game)) {
+        if let Some(total) = original.get("total_seconds").and_then(Value::as_f64) {
             if game.get("total_seconds").and_then(Value::as_f64) != Some(total) {
                 engine::set_game_f64(game, "total_seconds", total);
                 corrections.push((index, total));
@@ -213,7 +237,7 @@ fn preserve_banked_totals(
 fn stale_library_save_preserves_switched_game_and_manual_edit() {
     let current = [
         json!({"title":"A","exe":"a.exe","total_seconds":11.75}),
-        json!({"title":"B","exe":"b.exe","total_seconds":40}),
+        json!({"title":"B","exe":"b.exe","total_seconds":40,"texthook":{"codepage":950}}),
     ];
     let mut incoming = [
         json!({"title":"B","exe":"b.exe","total_seconds":15}),
@@ -221,6 +245,7 @@ fn stale_library_save_preserves_switched_game_and_manual_edit() {
         json!({"title":"C","exe":"c.exe","total_seconds":3}),
     ];
     assert_eq!(preserve_banked_totals(&current, &mut incoming, Some(0)), vec![(1, 11.75)]);
+    assert_eq!(incoming[0]["texthook"]["codepage"], 950);
     assert_eq!(incoming[0]["total_seconds"], 15);
     assert_eq!(incoming[1]["total_seconds"], 11.75);
     assert_eq!(incoming[2]["total_seconds"], 3);
@@ -393,6 +418,13 @@ fn reload_state_from_disk(
                 .unwrap_or_else(screenshot::default_base_dir),
         );
     }
+    state.texthook.on_engine_status_change(
+        engine_state.status.as_deref(),
+        engine_state.record_time,
+        engine_state.idle_seconds,
+        engine_state.idle_rollback_seconds,
+    );
+    state.texthook.reload_analytics_from_db();
     Ok(ReloadDataResult {
         config: fresh_cfg,
         games: fresh_games,
@@ -423,7 +455,7 @@ async fn backup_export_zip_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    // Flush any active reading segment so the exported backup includes up-to-the-second playtime.
+    // Flush any active reading segment & Text Hook reading analytics so exported backup is up-to-the-second.
     {
         let mut eng = state
             .engine_service
@@ -432,6 +464,7 @@ async fn backup_export_zip_cmd(
             .unwrap_or_else(|e| e.into_inner());
         let _ = eng.flush_open_segment(None);
     }
+    state.texthook.flush_analytics_now();
     let stats = Arc::clone(&state.stats);
     let owner = main_window_hwnd(&app);
     let stamp = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -655,6 +688,12 @@ fn engine_set_record_time_cmd(
         eng.set_record_time(enabled);
         eng.state_snapshot()
     };
+    state.texthook.on_engine_status_change(
+        snap.status.as_deref(),
+        snap.record_time,
+        snap.idle_seconds,
+        snap.idle_rollback_seconds,
+    );
     state.tray.refresh(&app);
     snap
 }
@@ -1686,6 +1725,386 @@ fn tray_menu_resize_cmd(height: f64, app: AppHandle) {
     tray::resize_tray_menu(&app, height);
 }
 
+// ====================== TEXT HOOK COMMANDS ======================
+
+fn select_primary_game_pid(pids: &std::collections::HashSet<u32>) -> Option<u32> {
+    if pids.is_empty() {
+        return None;
+    }
+    if pids.len() == 1 {
+        return pids.iter().next().copied();
+    }
+    // Prefer a PID that owns a visible titled top-level window (e.g. main game window over launcher).
+    let windows = winapi::enum_windows(0.5);
+    for w in &windows {
+        if w.visible && pids.contains(&w.pid) {
+            return Some(w.pid);
+        }
+    }
+    pids.iter().copied().min()
+}
+
+fn active_game_hook_target(
+    engine: &Engine,
+) -> Option<(u32, String, String, String, String, GameHookProfile)> {
+    let idx = engine.active_game_index()?;
+    let game = engine.games.get(idx)?;
+    let pids = engine.pids_for_game(idx);
+    let pid = select_primary_game_pid(&pids)?;
+    let exe_lower = engine::game_str(game, "exe").to_lowercase();
+    let vndb_id = engine::game_str(game, "vndb_id").to_string();
+    let title = {
+        let orig = engine::game_str(game, "original");
+        if !orig.is_empty() {
+            orig.to_string()
+        } else {
+            engine::game_str(game, "title").to_string()
+        }
+    };
+    let key = if !vndb_id.is_empty() {
+        vndb_id.clone()
+    } else if !exe_lower.is_empty() {
+        exe_lower.clone()
+    } else {
+        title.clone()
+    };
+    let profile = GameHookProfile::from_game_value(game);
+    Some((pid, key, title, exe_lower, vndb_id, profile))
+}
+
+#[tauri::command]
+fn texthook_state_cmd(state: State<'_, AppState>) -> TextHookSnapshot {
+    state.texthook.snapshot()
+}
+
+#[tauri::command]
+fn texthook_history_page_cmd(
+    game_key: Option<String>,
+    before_byte_offset: Option<u64>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<HistoryPage, String> {
+    state
+        .texthook
+        .history_page(game_key.as_deref(), before_byte_offset, limit)
+}
+
+#[tauri::command]
+fn texthook_set_codepage_cmd(
+    codepage: u32,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    let (snap, updated_global) = state.texthook.set_codepage(codepage);
+    if updated_global {
+        let val = snap.settings.to_value();
+        store::update_config_section("texthook", &val)?;
+        if let Ok(mut eng) = state.engine_service.engine.lock() {
+            eng.config["texthook"] = val;
+        }
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+fn texthook_refresh_status_cmd(state: State<'_, AppState>) -> RuntimeInstallStatus {
+    state.texthook.refresh_install_status()
+}
+
+#[tauri::command]
+async fn texthook_install_runtime_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    let svc = Arc::clone(&state.texthook);
+    let emit_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.install_runtime(|progress| {
+            let _ = emit_app.emit("texthook://install-progress", &progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Install task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn texthook_uninstall_runtime_cmd(
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    let svc = Arc::clone(&state.texthook);
+    let res = tauri::async_runtime::spawn_blocking(move || svc.uninstall_runtime())
+        .await
+        .map_err(|e| format!("Uninstall task failed: {e}"))??;
+    let _ = store::update_config_section("texthook", &res.settings.to_value());
+    let mut eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.config["texthook"] = res.settings.to_value();
+    Ok(res)
+}
+
+#[tauri::command]
+fn texthook_update_settings_cmd(
+    settings: TextHookSettings,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    let val = settings.to_value();
+    store::update_config_section("texthook", &val)?;
+    {
+        let mut eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        eng.config["texthook"] = val;
+    }
+    let snap = state.texthook.update_settings(settings);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn texthook_attach_active_cmd(
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    let (target, status_sync) = {
+        let eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            active_game_hook_target(&eng),
+            (eng.status.clone(), eng.record_time, eng.idle_seconds),
+        )
+    };
+    let Some((pid, key, title, exe_lower, vndb_id, profile)) = target else {
+        return Err("No active tracked Visual Novel is currently running.".to_string());
+    };
+    let svc = Arc::clone(&state.texthook);
+    svc.on_engine_status_change(status_sync.0.as_deref(), status_sync.1, status_sync.2, 0.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.attach_pid(pid, key, title, exe_lower, vndb_id, Some(profile))
+    })
+    .await
+    .map_err(|e| format!("Attach task failed: {e}"))?
+}
+
+#[tauri::command]
+fn texthook_detach_cmd(state: State<'_, AppState>) -> TextHookSnapshot {
+    state.texthook.detach();
+    state.texthook.snapshot()
+}
+
+#[tauri::command]
+fn texthook_select_thread_cmd(
+    thread_id: String,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    state.texthook.select_thread(&thread_id)
+}
+
+#[tauri::command]
+fn texthook_insert_hook_code_cmd(
+    hook_code: String,
+    remember: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    state
+        .texthook
+        .insert_hook_code(&hook_code, remember.unwrap_or(true))
+}
+
+#[tauri::command]
+fn texthook_remove_hook_code_cmd(
+    hook_code: String,
+    state: State<'_, AppState>,
+) -> TextHookSnapshot {
+    state.texthook.remove_saved_hook_code(&hook_code)
+}
+
+#[tauri::command]
+fn texthook_toggle_pause_cmd(state: State<'_, AppState>) -> bool {
+    let paused = state.texthook.toggle_copy_paused();
+    let snap = state.texthook.snapshot();
+    let val = snap.settings.to_value();
+    let _ = store::update_config_section("texthook", &val);
+    if let Ok(mut eng) = state.engine_service.engine.lock() {
+        eng.config["texthook"] = val;
+    }
+    paused
+}
+
+#[tauri::command]
+fn texthook_copy_last_lines_cmd(
+    count: usize,
+    game_key: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    state.texthook.copy_last_lines(count, game_key.as_deref())
+}
+
+#[tauri::command]
+fn texthook_copy_text_cmd(text: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.texthook.copy_text(&text)
+}
+
+#[tauri::command]
+fn texthook_clear_history_cmd(
+    game_key: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.texthook.clear_history(game_key.as_deref())
+}
+
+#[tauri::command]
+async fn texthook_export_history_txt_cmd(
+    app: AppHandle,
+    game_key: Option<String>,
+    game_title: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let svc = Arc::clone(&state.texthook);
+    let owner = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (filename, content) =
+            svc.export_history_txt(game_key.as_deref(), game_title.as_deref())?;
+        #[cfg(windows)]
+        return desktop::save_export(owner, filename, "txt", content.as_bytes());
+        #[cfg(not(windows))]
+        {
+            let _ = (owner, filename, content);
+            Err("Windows save dialog unavailable".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Export task failed: {e}"))?
+}
+
+#[tauri::command]
+fn texthook_open_history_folder_cmd() -> Result<(), String> {
+    let dir = default_history_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if screenshot::open_folder(&dir) {
+        Ok(())
+    } else {
+        Err("Failed to open history folder".to_string())
+    }
+}
+
+#[tauri::command]
+fn texthook_open_hook_folder_cmd() -> Result<(), String> {
+    let dir = default_hook_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if screenshot::open_folder(&dir) {
+        Ok(())
+    } else {
+        Err("Failed to open hook folder".to_string())
+    }
+}
+
+#[tauri::command]
+async fn texthook_analytics_cmd(
+    game_key: Option<String>,
+    exe: Option<String>,
+    codepage_hint: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<HookAnalyticsSnapshot, String> {
+    let svc = state.texthook.clone();
+    let engine = state.engine_service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = game_key.as_deref().unwrap_or("").trim();
+        if key.is_empty() || !svc.enabled() {
+            return svc.snapshot().analytics;
+        }
+        let game = {
+            let eng = engine.engine.lock().unwrap_or_else(|e| e.into_inner());
+            eng.games.iter().find(|g| {
+                let path = engine::game_str(g, "exe");
+                let id = engine::game_str(g, "vndb_id").trim();
+                let matches_key = if id.is_empty() { path.trim().to_lowercase() == key } else { id == key };
+                matches_key && exe.as_deref().filter(|s| !s.is_empty()).is_none_or(|s| {
+                    detector::paths_equal(std::path::Path::new(s), std::path::Path::new(path))
+                })
+            }).cloned()
+        };
+        svc.reading_context(key, game.as_ref(), codepage_hint)
+    }).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn texthook_update_progress_cmd(
+    game_key: Option<String>,
+    codepage_hint: Option<u32>,
+    progress_mode: Option<ProgressMode>,
+    cn_ratio: Option<f64>,
+    custom_target_chars: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<HookAnalyticsSnapshot, String> {
+    state.texthook.update_progress_config(
+        game_key.as_deref(),
+        codepage_hint,
+        progress_mode,
+        cn_ratio,
+        custom_target_chars,
+    )
+}
+
+#[tauri::command]
+async fn texthook_fetch_jiten_cmd(
+    game_key: String,
+    vndb_id: Option<String>,
+    original_title: Option<String>,
+    fallback_title: Option<String>,
+    codepage_hint: Option<u32>,
+    force_refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<HookAnalyticsSnapshot, String> {
+    let key = game_key.trim().to_string();
+    if key.is_empty() {
+        return Err("No game selected for Jiten lookup.".to_string());
+    }
+    let svc = Arc::clone(&state.texthook);
+    let force = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        match jiten::fetch_jiten_for_game(
+            vndb_id.as_deref(),
+            original_title.as_deref(),
+            fallback_title.as_deref(),
+            force,
+        ) {
+            Ok(res) => Ok(svc.apply_jiten_result(&key, codepage_hint, &res)),
+            Err(err) => {
+                svc.push_log("warn", "rust", format!("Jiten lookup failed: {err}"));
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Jiten lookup task failed: {e}"))?
+}
+
+#[tauri::command]
+fn texthook_reset_analytics_cmd(
+    game_key: Option<String>,
+    codepage_hint: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<HookAnalyticsSnapshot, String> {
+    state
+        .texthook
+        .reset_analytics(game_key.as_deref(), codepage_hint)
+}
+
+#[tauri::command]
+fn texthook_logs_cmd(state: State<'_, AppState>) -> Vec<HookLogEntry> {
+    state.texthook.logs()
+}
+
+#[tauri::command]
+fn texthook_clear_logs_cmd(state: State<'_, AppState>) {
+    state.texthook.clear_logs();
+}
+
 #[tauri::command]
 fn app_quit_cmd(app: AppHandle) {
     tray::quit_application(&app);
@@ -1822,6 +2241,19 @@ pub fn run() {
     let hotkey_service_engine = Arc::clone(&hotkey_service);
     let hotkey_service_exit = Arc::clone(&hotkey_service);
 
+    let initial_texthook_settings = {
+        let eng = engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        TextHookSettings::from_config(&eng.config)
+    };
+    let texthook_service = TextHookService::new(initial_texthook_settings);
+    texthook_service.set_stats_store(Arc::clone(&stats_store));
+    let texthook_setup = Arc::clone(&texthook_service);
+    let texthook_engine = Arc::clone(&texthook_service);
+    let texthook_exit = Arc::clone(&texthook_service);
+
     let pending_update = Arc::new(PendingUpdateStore::new());
     let pending_update_exit = Arc::clone(&pending_update);
 
@@ -1834,6 +2266,7 @@ pub fn run() {
         i18n: i18n_store,
         engine_service,
         hotkey_service,
+        texthook: texthook_service,
         shot_watcher: Mutex::new(None),
         pending_update,
         tray: tray_controller,
@@ -2052,15 +2485,67 @@ pub fn run() {
                 }
             });
 
+            // Wire TextHookService event emitters & per-game `games.json` profile persistence.
+            // Note: Zero worker threads or child processes are started until the user attaches.
+            let th_state_handle = app.handle().clone();
+            let th_hist_handle = app.handle().clone();
+            let th_log_handle = app.handle().clone();
+            let th_engine_arc = Arc::clone(&engine_service_setup.engine);
+            texthook_setup.set_callbacks(
+                Arc::new(move |snap| {
+                    let _ = th_state_handle.emit("texthook://state", &snap);
+                }),
+                Arc::new(move |append_ev| {
+                    let _ = th_hist_handle.emit("texthook://history-append", &append_ev);
+                }),
+                Arc::new(move |log_ev| {
+                    let _ = th_log_handle.emit("texthook://log-append", &log_ev);
+                }),
+                Arc::new(move |_key, exe_lower, vndb_id, profile| {
+                    let mut eng = th_engine_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if upsert_game_profile_in_list(&mut eng.games, &exe_lower, &vndb_id, &profile) {
+                        eng.save_games_now();
+                    }
+                }),
+            );
+
             // Start the background engine loop + WinEvent focus hook and emit diff-checked
             // Tauri state events (`engine://state`) to the frontend, plus refresh tray on
             // meaningful status/game/toggle changes.
             core::debug_log("startup: starting EngineService");
             let handle = app.handle().clone();
+            let engine_for_texthook = Arc::clone(&engine_service_setup.engine);
             let last_tray_key: Arc<Mutex<(String, String, bool, bool)>> =
                 Arc::new(Mutex::new((String::new(), String::new(), true, true)));
+            let wordcount_launch = wordcount::LaunchObserver::default();
             engine_service_setup.start(move |snapshot| {
+                wordcount_launch.observe(&handle, snapshot.game.as_ref());
                 hotkey_service_engine.set_game_running(snapshot.game.is_some());
+                if texthook_engine.enabled() {
+                    // Sync active Reading/Paused/Idle + Record Time + Idle-after rollback for `hook_reading_seconds`.
+                    texthook_engine.on_engine_status_change(
+                        snapshot.status.as_deref(),
+                        snapshot.record_time,
+                        snapshot.idle_seconds,
+                        snapshot.idle_rollback_seconds,
+                    );
+                    // Notify TextHookService (instant no-op when Text Hook is disabled).
+                    if snapshot.game.is_some() {
+                        if let Ok(eng) = engine_for_texthook.try_lock() {
+                            if let Some((pid, key, title, exe_lower, vndb_id, profile)) =
+                                active_game_hook_target(&eng)
+                            {
+                                drop(eng);
+                                texthook_engine.on_engine_game_change(
+                                    Some((key, title, exe_lower, vndb_id, profile)),
+                                    Some(pid),
+                                );
+                            }
+                        }
+                    } else {
+                        texthook_engine.on_engine_game_change(None, None);
+                    }
+                }
                 let title = snapshot
                     .preview
                     .as_ref()
@@ -2217,6 +2702,40 @@ pub fn run() {
             tray_menu_action_cmd,
             tray_menu_hide_cmd,
             tray_menu_resize_cmd,
+            wordcount::wordcount_get_status,
+            wordcount::wordcount_check_update,
+            tool_updates::check_tool_update,
+            tool_updates::dismiss_tool_update,
+            wordcount::wordcount_install_or_update,
+            wordcount::wordcount_game_context,
+            wordcount::wordcount_set_language,
+            wordcount::wordcount_scan_game,
+            wordcount::wordcount_vfs_scan_game,
+            texthook_state_cmd,
+            texthook_history_page_cmd,
+            texthook_set_codepage_cmd,
+            texthook_refresh_status_cmd,
+            texthook_install_runtime_cmd,
+            texthook_uninstall_runtime_cmd,
+            texthook_update_settings_cmd,
+            texthook_attach_active_cmd,
+            texthook_detach_cmd,
+            texthook_select_thread_cmd,
+            texthook_insert_hook_code_cmd,
+            texthook_remove_hook_code_cmd,
+            texthook_toggle_pause_cmd,
+            texthook_copy_last_lines_cmd,
+            texthook_copy_text_cmd,
+            texthook_clear_history_cmd,
+            texthook_export_history_txt_cmd,
+            texthook_open_history_folder_cmd,
+            texthook_open_hook_folder_cmd,
+            texthook_analytics_cmd,
+            texthook_update_progress_cmd,
+            texthook_fetch_jiten_cmd,
+            texthook_reset_analytics_cmd,
+            texthook_logs_cmd,
+            texthook_clear_logs_cmd,
             app_quit_cmd,
         ])
         .build(tauri::generate_context!())
@@ -2232,6 +2751,7 @@ pub fn run() {
                     .save_once_to_config(&window);
             }
             hotkey_service_exit.stop();
+            texthook_exit.shutdown();
             engine_service_exit.stop();
             // The notify callback holds an AppHandle. Break the ownership cycle on exit.
             let watcher = app_handle.state::<AppState>().shot_watcher

@@ -621,6 +621,12 @@ pub fn execute_tray_action(app: &AppHandle, action: &str) {
                 let _ = crate::store::save_config(&eng.config);
                 (next, eng.state_snapshot())
             };
+            st.texthook.on_engine_status_change(
+                snap.status.as_deref(),
+                snap.record_time,
+                snap.idle_seconds,
+                snap.idle_rollback_seconds,
+            );
             let _ = app.emit("engine://state", &snap);
             let _ = app.emit("config://record-time", json!({ "record_time": next }));
             st.tray.refresh(app);

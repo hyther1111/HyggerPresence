@@ -20,6 +20,7 @@ import { VndbListBlock, VndbSearchDialog } from "./VndbListBlock";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import { ModalShell, CoverPickerDialog } from "./Dialogs";
 import { RoutesEditor } from "./RoutesEditor";
+import { GameWordcount } from "./Wordcount";
 
 interface DetectedEmuGame {
   pid?: number;
@@ -699,6 +700,10 @@ export function GameEditorDialog({
             </div>
           </div>
         </div>
+
+        {!emuKey && draft.exe?.trim() && (
+          <GameWordcount key={draft.exe} exe={draft.exe.trim()} />
+        )}
 
         {/* Game Details Form */}
         <div className="card col" style={{ gap: 10 }}>

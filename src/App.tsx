@@ -2,12 +2,14 @@ import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useSta
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ToolBanner, ToolUpdates, useToolChecks } from "./components/ToolUpdates";
 import { Sidebar as SidebarView } from "./components/Sidebar";
 import { StatusBar as StatusBarView } from "./components/StatusBar";
 import { TitleBar as TitleBarView } from "./components/TitleBar";
 import { useI18n } from "./i18n";
 import { StatsPage as StatsView } from "./pages/StatsPage";
 import { ScreenshotsPage as ScreenshotsView } from "./pages/ScreenshotsPage";
+import { TextHookPage as TextHookView } from "./pages/TextHookPage";
 import { fmtTr, gameIdentityKey, isSameGame } from "./lib/format";
 import { PlaybackClock } from "./lib/playback";
 import { DetectionPage as DetectionView } from "./pages/DetectionPage";
@@ -36,6 +38,7 @@ const TitleBar = memo(TitleBarView);
 const StatusBar = memo(StatusBarView);
 const StatsPage = memo(StatsView);
 const ScreenshotsPage = memo(ScreenshotsView);
+const TextHookPage = memo(TextHookView);
 const DetectionPage = memo(DetectionView);
 const LibraryPage = memo(LibraryView);
 const SettingsPage = memo(SettingsView);
@@ -60,6 +63,7 @@ export default function App() {
   const [maximized, setMaximized] = useState<boolean>(false);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const tools = useToolChecks(!!appInfo && config.auto_check !== false);
   const [summary, setSummary] = useState<DataSummary>({ games: 0, sessions: 0 });
   const [games, setGames] = useState<GameEntry[]>([]);
   const [engineState, applyEngineState] = useState<EngineStateSnapshot | null>(null);
@@ -131,6 +135,12 @@ export default function App() {
       },
       Math.round(seconds * 1000),
     );
+  }, []);
+
+  const syncTextHookSettings = useCallback((settings: NonNullable<AppConfig["texthook"]>) => {
+    if (JSON.stringify(configRef.current.texthook) === JSON.stringify(settings)) return;
+    configRef.current = { ...configRef.current, texthook: settings };
+    setConfig(prev => ({ ...prev, texthook: settings }));
   }, []);
 
   const persistConfig = useCallback(async (nextConfig: AppConfig) => {
@@ -404,7 +414,7 @@ export default function App() {
   }, [applyReloadResult, flashStatus]);
 
   const handleGotoLaunchers = useCallback(() => {
-    handleSelectTab(4);
+    handleSelectTab(5);
     settingsRef.current?.selectTab(3);
   }, [handleSelectTab]);
 
@@ -437,7 +447,7 @@ export default function App() {
     if (pendingUpdate) {
       void invoke("app_quit_cmd").catch(() => {});
     } else {
-      handleSelectTab(4);
+      handleSelectTab(5);
       settingsRef.current?.selectTab(4);
     }
   }, [handleSelectTab, pendingUpdate]);
@@ -471,6 +481,7 @@ export default function App() {
 
   return (
     <PlaybackClock engine={engineState}>
+    <ToolUpdates.Provider value={tools}>
     <div className="app-shell">
       <TitleBar
         expressive={palette.expressive}
@@ -483,8 +494,15 @@ export default function App() {
         onClickUpdateHint={handleClickUpdateHint}
       />
 
+      <ToolBanner open={() => {
+        handleSelectTab(5);
+        settingsRef.current?.selectTab(0);
+        requestAnimationFrame(() => document.getElementById("tool-settings")?.scrollIntoView({ block: "center" }));
+      }} onError={flashStatus} />
+
       <div className="app-body">
         <Sidebar
+          toolCount={tools.pending.length}
           activeTab={activeTab}
           collapsed={sidebarCollapsed}
           expressive={palette.expressive}
@@ -548,11 +566,23 @@ export default function App() {
             />
           </section>
 
-          {/* Page 4: Settings (Phase 5 complete) */}
-          <section className="page-panel" data-active={activeTab === 4 ? "true" : "false"}>
+          {/* Page 4: Text Hook (v2.4.5 On-Demand LunaHook) */}
+          <section className="page-panel page-panel-scroll" data-active={activeTab === 4 ? "true" : "false"}>
+            <TextHookPage
+              configuredEnabled={!!config.texthook?.enabled}
+              onSettings={syncTextHookSettings}
+              active={refreshTab === 4}
+              engineState={engineState}
+              flash={flashStatus}
+            />
+          </section>
+
+          {/* Page 5: Settings (Phase 5 complete) */}
+          <section className="page-panel" data-active={activeTab === 5 ? "true" : "false"}>
             <SettingsPage
               ref={settingsRef}
-              active={refreshTab === 4}
+              onOpenHook={() => handleSelectTab(4)}
+              active={refreshTab === 5}
               config={config}
               appInfo={appInfo}
               summary={summary}
@@ -578,6 +608,7 @@ export default function App() {
 
       <StatusBar engine={engineState} flashMessage={flashMessage} maximized={maximized} />
     </div>
+    </ToolUpdates.Provider>
     </PlaybackClock>
   );
 }

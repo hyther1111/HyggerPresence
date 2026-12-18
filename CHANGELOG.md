@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.5 - 2026-12-18
+
+- Added on-demand LunaHook text capture, per-game hook profiles, persistent history, multi-line clipboard copying and reading statistics.
+- Added independent **Merge Line Breaks** and **Remove Spaces** controls. Both are off by default. Live previews refresh without changing earlier history or statistics.
+- Added optional vn-wordcount scans, language selection and reading progress targets.
+- Added quiet update reminders for installed LunaHook and vn-wordcount versions, with separate dismissals and manual updates.
+- Changed the project license to GPL-3.0-or-later.
+
 ## 2.4.4 - 2026-12-15
 
 **In short:** Full native **Rust + Tauri v2 + React** rewrite of Hygger Presence with 100% feature and data-format parity with `v2.4.3`, dramatically smaller standalone `.exe` footprint and lower memory usage, a 1:1 Discord cover cropper, and improved Bangumi / ErogameScape / VNDB rating sync. **Note:** Because this is a complete rewrite, this version might have tons of bugs — consider backing up `%APPDATA%\HyggerPresence` before upgrading.
@@ -472,7 +480,7 @@ one capture hotkey again, and it works the same with or without Magpie.
 ### Fixed
 - A screenshot folder that cannot be created on this PC (for example a
   `config.json` copied from another computer, pointing at another user's
-  `C:\Users\…`) falls back to `Pictures\HyggerPresence`; before, every capture
+  `%USERPROFILE%\…`) falls back to `Pictures\HyggerPresence`; before, every capture
   was dropped without a word. Failed saves are now written to the debug log.
 
 ## 2.3.0 - 2026-10-24

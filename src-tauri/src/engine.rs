@@ -300,6 +300,8 @@ pub struct EngineStateSnapshot {
     pub presence_enabled: bool,
     pub record_time: bool,
     pub idle_seconds: u64,
+    #[serde(default)]
+    pub idle_rollback_seconds: f64,
     pub pinned_exe: Option<String>,
     pub last_error: String,
     pub rpc_error: String,
@@ -723,6 +725,7 @@ pub struct Engine {
 
     // Session clock & memory
     reading_start: Option<f64>,
+    last_idle_rollback: f64,
     session_accumulated: f64,
     session_memory: HashMap<GameKey, (f64, Option<f64>)>,
     session_games: HashMap<GameKey, Value>,
@@ -829,6 +832,7 @@ impl Engine {
             total_seconds: 0.0,
             last_error: String::new(),
             reading_start: None,
+            last_idle_rollback: 0.0,
             session_accumulated: 0.0,
             session_memory: HashMap::new(),
             session_games: HashMap::new(),
@@ -890,6 +894,11 @@ impl Engine {
             presence_enabled: self.presence_enabled,
             record_time: self.record_time,
             idle_seconds: self.idle_seconds,
+            idle_rollback_seconds: if self.status.as_deref() == Some("Idle") {
+                self.last_idle_rollback
+            } else {
+                0.0
+            },
             pinned_exe: self.pinned_exe.clone(),
             last_error: self.last_error.clone(),
             rpc_error: rpc_st.last_error,
@@ -1581,20 +1590,28 @@ impl Engine {
         }
 
         if !self.record_time {
+            self.last_idle_rollback = 0.0;
             return;
         }
         if status == "Reading" {
+            self.last_idle_rollback = 0.0;
             if self.reading_start.is_none() {
                 self.reading_start = Some(now);
             }
             return;
         }
         let Some(start) = self.reading_start.take() else {
+            if status != "Idle" {
+                self.last_idle_rollback = 0.0;
+            }
             return;
         };
         let stop = if status == "Idle" {
-            (now - self.detector.env.effective_idle_seconds()).max(start)
+            let s = (now - self.detector.env.effective_idle_seconds()).max(start);
+            self.last_idle_rollback = (now - s).max(0.0);
+            s
         } else {
+            self.last_idle_rollback = 0.0;
             now
         };
         let segment = (stop - start).max(0.0);

@@ -10,6 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ContextMenu, type ContextMenuEntry } from "../components/ContextMenu";
 import { NumberInput } from "../components/NumberInput";
+import { WordcountSettings } from "../components/Wordcount";
 import {
   ColorPickerDialog,
   HotkeyDialog,
@@ -75,6 +76,7 @@ interface SettingsPageProps {
   m3eSeed: string;
   shotDir: string;
   updateInfo: UpdateReleaseInfo | null;
+  onOpenHook: () => void;
   onThemeChange: (key: ThemeKey) => void;
   onSeedChange: (hex: string) => void;
   onLanguageChange: (code: string) => Promise<void>;
@@ -162,6 +164,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     m3eSeed,
     shotDir,
     updateInfo,
+    onOpenHook,
     onThemeChange,
     onSeedChange,
     onLanguageChange,
@@ -852,7 +855,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
         });
       } else {
         setUpdateNotes(
-          fmtTr(tr("You are up to date (%s)."), appInfo?.version || "2.4.4"),
+          fmtTr(tr("You are up to date (%s)."), appInfo?.version || "2.4.5"),
         );
       }
     } catch (err) {
@@ -1300,6 +1303,8 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                   )}
                 </div>
               </div>
+
+              <WordcountSettings active={active} onOpenHook={onOpenHook} />
 
               <div className="settings-field-group backup-section" style={{ marginTop: 20 }}>
                 <label className="settings-label">{tr("Backup & Restore")}</label>
@@ -1999,7 +2004,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
           {mainTab === 4 && (
             <div className="settings-scroll-body">
               <div>
-                {tr("Current version:")} {appInfo?.version || "2.4.4"}
+                {tr("Current version:")} {appInfo?.version || "2.4.5"}
               </div>
 
               <label className="checkbox-label">

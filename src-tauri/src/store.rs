@@ -98,6 +98,21 @@ pub fn default_config() -> Value {
             "fetch_bangumi": true,
             "fetch_erogamescape": true,
         },
+        "texthook": {
+            "enabled": false,
+            "auto_attach": true,
+            "auto_copy": false,
+            "auto_copy_lines": 1,
+            "copy_paused": false,
+            "pause_hotkey": "Ctrl+Shift+P",
+            "flush_delay_ms": 200,
+            "dedup_repeated_chars": true,
+            "merge_line_breaks": false,
+            "remove_spaces": false,
+            "drop_consecutive_duplicates": true,
+            "codepage": 932,
+            "count_skipped_in_progress": false,
+        },
     })
 }
 

@@ -14,7 +14,13 @@
 
 import { useId } from "react";
 
-export type NavIconKind = "library" | "detection" | "statistics" | "screenshots" | "settings";
+export type NavIconKind =
+  | "library"
+  | "detection"
+  | "statistics"
+  | "screenshots"
+  | "texthook"
+  | "settings";
 export type CaptionIconKind = "min" | "max" | "restore" | "close";
 
 export function BurgerIcon({ size = 18, color = "#8b95a5" }: { size?: number; color?: string }) {
@@ -194,6 +200,14 @@ export function NavIcon({
           <rect x={2.0} y={4.5} width={14.0} height={10.5} rx={2.5} ry={2.5} stroke={color} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
           <circle cx={9.0} cy={9.7} r={2.5} stroke={color} strokeWidth={1.7} />
           <polyline points="6.0,4.5 7.2,2.8 10.8,2.8 12.0,4.5" stroke={color} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
+        </>
+      )}
+      {kind === "texthook" && (
+        <>
+          <rect x={2.5} y={3.0} width={13.0} height={9.2} rx={2.2} ry={2.2} stroke={color} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
+          <line x1={5.3} y1={6.4} x2={12.7} y2={6.4} stroke={color} strokeWidth={1.6} strokeLinecap="round" />
+          <line x1={5.3} y1={9.2} x2={10.4} y2={9.2} stroke={color} strokeWidth={1.6} strokeLinecap="round" />
+          <polyline points="5.5,12.2 5.5,15.2 8.7,12.2" stroke={color} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
         </>
       )}
       {kind === "settings" && (

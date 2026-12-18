@@ -41,11 +41,11 @@ async function run() {
         return route.fulfill({ path: "dist" + (u.pathname === "/" ? "/index.html" : u.pathname) });
       return route.abort();
     });
-    await p.addInitScript(({ tables, profile, ratings }) => {
+    await p.addInitScript(({ tables, profile, ratings, reading, tools }) => {
       let config = {
-        theme: "m3e_dark",
+        theme: reading ? location.search.slice(1) || "dark" : "m3e_dark",
         language: "en",
-        auto_check: false,
+        auto_check: tools,
         ui: {},
         vndb: { api_token: "fixture", enable_search: true },
       };
@@ -91,7 +91,22 @@ async function run() {
       let lang = "en",
         callbacks = {},
         listeners = {};
-      window.emit = (k, payload = {}) => callbacks[listeners[k]]?.({ payload });
+      window.emit = (k, payload = {}) => listeners[k]?.forEach(id => callbacks[id]?.({ payload }));
+      let selected = null;
+      const analytics = {
+        game_key: "v1", progress_mode: "chinese_chars_only", progress_mode_explicit: false,
+        unique_chars_read: 12500, progress_percent: null, target_chars: null, cn_ratio: 0.5,
+      };
+      const hook = {
+        settings: { enabled: true, codepage: 936, pause_hotkey: "", flush_delay_ms: 200 },
+        active_codepage: 936, analytics, install_status: { status: "installed", version: "1" },
+        threads: [], saved_hook_codes: [], state: "idle",
+      };
+      window.hookState = (patch, enabled = true) => {
+        Object.assign(analytics, patch);
+        hook.settings.enabled = enabled;
+        window.emit("texthook://state", structuredClone(hook));
+      };
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
       window.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
@@ -116,8 +131,40 @@ async function run() {
               : args,
           ]);
           if (cmd === "plugin:event|listen") {
-            listeners[args.event] = args.handler;
+            (listeners[args.event] ??= new Set()).add(args.handler);
             return args.handler;
+          }
+          if (cmd === "plugin:event|unlisten") listeners[args.event]?.delete(args.eventId);
+          if (tools) {
+            if (cmd === "check_tool_update") return args.tool === "wordcount"
+              ? { current: "0.1.4", latest: "v0.1.5", dismissed: false }
+              : { current: "1", latest: "v2", dismissed: false };
+            if (cmd === "wordcount_get_status" || cmd === "wordcount_install_or_update")
+              return { installed: true, version: cmd === "wordcount_get_status" ? "0.1.4" : "0.1.5", supported_engines_count: 26 };
+            if (cmd === "texthook_update_settings_cmd") hook.settings = args.settings;
+            if (cmd === "texthook_install_runtime_cmd") hook.install_status.version = "v2";
+            if (["texthook_state_cmd", "texthook_update_settings_cmd", "texthook_install_runtime_cmd"].includes(cmd))
+              return structuredClone(hook);
+          }
+          if (reading) {
+            if (cmd === "texthook_analytics_cmd") return structuredClone(analytics);
+            if (cmd === "wordcount_game_context") return {
+              wordcount_lang: selected, auto_language: "zh_cn", game_dir: "C:\\Fixture",
+              result: { status: "Supported", engine: "Ren'Py", notes: [], language_counts: [
+                {code:"jp",chars_no_punct:100000}, {code:"zh_cn",chars_no_punct:50000}
+              ] },
+            };
+            if (cmd === "wordcount_set_language") {
+              selected = args.code;
+              Object.assign(analytics, { progress_mode:"local_scan", target_chars:100000,
+                progress_percent:12.5, progress_language:"jp", is_estimated:false });
+              window.emit("wordcount://updated");
+            }
+            if (cmd === "texthook_update_progress_cmd") {
+              window.hookState({progress_mode:args.progressMode, progress_mode_explicit:true,
+                progress_percent:null, target_chars:null});
+              return structuredClone(analytics);
+            }
           }
           if (cmd === "i18n_set_language_cmd") lang = args.code;
           if (cmd === "save_config_cmd") config = args.config;
@@ -149,7 +196,7 @@ async function run() {
               engine_set_record_time_cmd:{record_time:args.enabled,presence_enabled:true},
               engine_set_presence_enabled_cmd:{record_time:true,presence_enabled:args.enabled},
               load_games_cmd: games,
-              app_info: { app_dir: "Fixture", version: "2.4.4" },
+              app_info: { app_dir: "Fixture", version: "2.4.5" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -198,7 +245,7 @@ async function run() {
           );
         },
       };
-    }, { tables: locales, profile: !!benchmark, ratings: !!process.env.HYGGER_RATINGS_TEST });
+    }, { tables: locales, tools: !!process.env.HYGGER_TOOLS_TEST, profile: !!benchmark, reading: !!process.env.HYGGER_READING_TEST, ratings: !!process.env.HYGGER_RATINGS_TEST });
     await p.goto("http://localhost/");
     const el = (s) => p.locator(s),
       nav = (i) => el(".btn-nav").nth(i).click(),
@@ -216,6 +263,38 @@ async function run() {
       assert.equal(errors.length, 0, errors.join("\n"));
     };
     await el(".library-table tbody tr").first().waitFor();
+    if (process.env.HYGGER_TOOLS_TEST) {
+      await el(".tool-count").filter({ hasText: "2" }).waitFor({timeout: 8000});
+      assert.equal((await calls("check_tool_update")).filter(x => !x.manual).length, 2);
+      await click("Dismiss LunaHook v2");
+      await el(".tool-count").filter({ hasText: "1" }).waitFor();
+      assert.deepEqual(await calls("dismiss_tool_update"), [{tool: "lunahook", version: "v2"}]);
+      await click("Open Settings");
+      await el("#tool-settings .tool-badge").filter({hasText: "0.1.4 → v0.1.5"}).waitFor();
+      await save("tool-settings");
+      await click("Check & Update");
+      await el(".tool-banner").waitFor({state: "detached"});
+      assert.equal(await el(".tool-count").count(), 0);
+      await click("Text Hook →");
+      await el(".texthook-subbar").waitFor();
+      const toggle = (name) => p.getByRole("checkbox", {name, exact: true});
+      await toggle("Merge Line Breaks").first().check();
+      assert.ok(await toggle("Merge Line Breaks").last().isChecked());
+      await toggle("Remove Spaces").last().check();
+      assert.ok(await toggle("Remove Spaces").first().isChecked());
+      await toggle("Merge Line Breaks").first().uncheck();
+      const {settings} = (await calls("texthook_update_settings_cmd")).at(-1);
+      assert.equal(settings.merge_line_breaks, false);
+      assert.equal(settings.remove_spaces, true);
+      await save("tool-hook");
+      await click("Check & Update");
+      await el(".texthook-title-group .tool-badge").waitFor({state:"detached"});
+      assert.deepEqual((await calls("check_tool_update")).filter(x => x.manual).map(x => x.tool), ["wordcount", "lunahook"]);
+      assert.equal((await calls("texthook_install_runtime_cmd")).length, 1);
+      await check("tool updates and cleanup");
+      console.log("PASS tool reminders, per-version dismissal, manual updates and synchronized cleanup toggles");
+      return;
+    }
     if (process.env.HYGGER_RATINGS_TEST) {
       const item = (name) => p.getByRole("menuitem", { name, exact: true }).click();
       const saved = async () => (await calls("save_games_cmd")).at(-1).games[0];
@@ -289,7 +368,7 @@ async function run() {
       assert.equal((await saved()).vndb_vote, "");
       await esc();
       for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
-        await nav(4);
+        await nav(5);
         await el("select:has(option[value=dark])").first().selectOption(theme);
         await nav(0);
         await el(".library-table tbody tr").first().dblclick();
@@ -301,6 +380,58 @@ async function run() {
       }
       await check("ratings");
       console.log("PASS bulk and four modal fetches, loading, tiles, View on, calendar and decimal edits in all themes");
+      return;
+    }
+    if (process.env.HYGGER_READING_TEST) {
+      for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
+        await p.goto("http://localhost/?" + theme);
+        await el(".library-table tbody tr").first().waitFor();
+        await nav(1);
+        await p.evaluate(() => window.emit("engine://state", {
+          sequence: 10, status: "Reading", sampled_at: Date.now()/1000,
+          game:{title:"Alpha",exe:"C:\\Fixture\\Alpha.exe",vndb_id:"v1"},
+          preview:{title:"Alpha",status:"Reading"},record_time:true,presence_enabled:true,
+        }));
+        await el(".detection-info-col .h2").filter({hasText:"Alpha"}).waitFor();
+        assert.equal(await el(".detection-reading").count(), 0);
+        assert.deepEqual(await p.evaluate(() => calls.filter(([cmd]) => cmd.startsWith("texthook_"))), []);
+        await nav(4);
+        await p.waitForFunction(() => calls.some(([cmd]) => cmd === "texthook_state_cmd"));
+        await p.evaluate(() => window.hookState({}));
+        await nav(1);
+        const hero = el(".detection-reading");
+        await hero.filter({hasText:"Unique Chars"}).waitFor();
+        assert.equal(await hero.locator('[role="progressbar"]').count(), 0);
+        await p.evaluate(() => window.hookState({progress_mode:"local_scan", progress_language:"zh_cn",
+          is_estimated:true, target_chars:50000, progress_percent:25, session_speed_cph:16000}));
+        await hero.filter({hasText:"~Est."}).waitFor();
+        assert.match(await hero.textContent(), /25\.0%.*12,500 \/ 50,000.*ZH-CN.*Local Scan.*16,000 chars\/hr/);
+        await check(theme);
+        await save("reading-" + theme);
+        const heights = await el(".detection-info-card").evaluate(card =>
+          [...card.children].map(c => c.getBoundingClientRect().height));
+        assert.ok(Math.abs(heights[0] - heights[1]) < 1);
+        await nav(0);
+        await el(".library-table tbody tr").first().dblclick();
+        await el(".wordcount-row").filter({hasText:"50,000 characters (ZH-CN)"}).waitFor();
+        await el(".wordcount-language").selectOption("jp");
+        await el(".wordcount-row").filter({hasText:"100,000 characters (JP)"}).waitFor();
+        await esc();
+        await nav(1);
+        await hero.filter({hasText:"12.5%"}).waitFor();
+        assert.equal(await hero.locator(".th-est-badge").count(),0);
+        await nav(4);
+        assert.match(await el(".th-analytics-progress-left").innerText(), /100,000/);
+        await el(".th-mode-select").selectOption("chinese_chars_only");
+        await nav(1);
+        await hero.filter({hasText:"Unique Chars"}).waitFor();
+        await p.evaluate(() => window.hookState({unique_chars_read:14000}));
+        await hero.filter({hasText:"14,000"}).waitFor();
+        await p.evaluate(() => window.hookState({}, false));
+        await hero.waitFor({state:"detached"});
+        await check(theme);
+      }
+      console.log("PASS four themes, hook gating, alignment, languages, scan events, estimates and lines");
       return;
     }
     if (process.env.HYGGER_CLOCK_TEST) {
@@ -455,7 +586,7 @@ async function run() {
     await nav(3);
     await el(".shot-folder").first().waitFor();
     await save("shots");
-    await nav(4);
+    await nav(5);
     for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
       await el("select:has(option[value=dark])").first().selectOption(theme);
       for (const lang of Object.keys(locales)) {
@@ -464,7 +595,7 @@ async function run() {
           (t) => document.querySelector(".btn-nav")?.textContent.includes(t),
           locales[lang].Library || "Library",
         );
-        for (let i = 0; i < 5; i++) {
+        for (let i = 0; i < 6; i++) {
           await nav(i);
           await check(theme + lang + " page " + i);
         }
@@ -482,7 +613,7 @@ async function run() {
         await tab(0);
       }
       console.log(
-        "PASS all five pages, six Settings tabs and five Presence subtabs",
+        "PASS all six pages, six Settings tabs and five Presence subtabs",
         theme,
         "en zh_TW zh_CN",
       );
@@ -631,7 +762,7 @@ async function run() {
     assert.equal((await calls("engine_set_record_time_cmd")).at(-1).enabled,false);
     await el(".detection-toggle-btn").last().click();
     assert.equal((await calls("engine_set_presence_enabled_cmd")).at(-1).enabled,false);
-    await nav(4);await tab(0);
+    await nav(5);await tab(0);
     await click("Import 1.x data…");
     await el(".modal-dialog").getByText(/Imported.*games.json/).waitFor();await click("OK");
     await tab(2);await click("Verify");assert.equal((await calls("vndb_verify_token_cmd")).length,1);

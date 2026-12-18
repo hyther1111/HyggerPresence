@@ -7,6 +7,7 @@ const NavIcon = memo(Icon);
 
 interface SidebarProps {
   activeTab: NavIndex;
+  toolCount: number;
   collapsed: boolean;
   expressive: boolean;
   updateHint: string;
@@ -19,11 +20,13 @@ export const NAV_ITEMS: ReadonlyArray<{ index: NavIndex; kind: NavIconKind; labe
   { index: 1, kind: "detection", label: "Detection" },
   { index: 2, kind: "statistics", label: "Statistics" },
   { index: 3, kind: "screenshots", label: "Screenshots" },
-  { index: 4, kind: "settings", label: "Settings" },
+  { index: 4, kind: "texthook", label: "Text Hook" },
+  { index: 5, kind: "settings", label: "Settings" },
 ];
 
 export function Sidebar({
   activeTab,
+  toolCount,
   collapsed,
   expressive,
   updateHint,
@@ -57,6 +60,8 @@ export function Sidebar({
               />
             )}
             <span>{tr(item.label)}</span>
+            {item.kind === "settings" && toolCount > 0 &&
+              <span className="tool-count" title={tr("Tool updates")} aria-hidden="true">{toolCount}</span>}
           </button>
         );
       })}

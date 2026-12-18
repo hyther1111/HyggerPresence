@@ -1,0 +1,1770 @@
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { useI18n } from "../i18n";
+import { ToolBadge, useToolUpdates } from "../components/ToolUpdates";
+import { languageLabel, publishReading, readingKey, useWordcountRevision } from "../lib/reading";
+import { fmtTr } from "../lib/format";
+import { MessageDialog } from "../components/Dialogs";
+import type {
+  EngineStateSnapshot,
+  HookAnalyticsSnapshot,
+  HookLogEntry,
+  ProgressMode,
+  TextHookConfig,
+  TextHookHistoryAppendEvent,
+  TextHookHistoryEntry,
+  TextHookHistoryPage,
+  TextHookInstallProgress,
+  TextHookSnapshot,
+} from "../types";
+
+interface TextHookPageProps {
+  configuredEnabled: boolean;
+  onSettings: (settings: TextHookConfig) => void;
+  active: boolean;
+  engineState: EngineStateSnapshot | null;
+  flash: (message: string, seconds?: number) => void;
+}
+
+const CODEPAGE_PRESETS: ReadonlyArray<{ value: number; key: string }> = [
+  { value: 932, key: "Japanese (Shift-JIS, 932)" },
+  { value: 936, key: "Simplified Chinese (GBK, 936)" },
+  { value: 950, key: "Traditional Chinese (Big5, 950)" },
+  { value: 65001, key: "UTF-8 (65001)" },
+];
+
+const AUTO_COPY_LINE_CHOICES: ReadonlyArray<number> = [1, 3, 5, 10];
+const INITIAL_PAGE_LIMIT = 150;
+const OLDER_PAGE_LIMIT = 100;
+
+const DEFAULT_SETTINGS: Required<TextHookConfig> = {
+  enabled: false,
+  auto_attach: true,
+  auto_copy: false,
+  auto_copy_lines: 1,
+  copy_paused: false,
+  pause_hotkey: "Ctrl+Shift+P",
+  flush_delay_ms: 200,
+  dedup_repeated_chars: true,
+  merge_line_breaks: false,
+  remove_spaces: false,
+  drop_consecutive_duplicates: true,
+  codepage: 932,
+  count_skipped_in_progress: false,
+};
+
+const PROGRESS_MODES: ReadonlyArray<{ value: ProgressMode; key: string }> = [
+  { value: "local_scan", key: "Local Scan" },
+  { value: "japanese_jiten", key: "Japanese (Jiten)" },
+  { value: "chinese_chars_only", key: "Chinese (Chars Only)" },
+  { value: "chinese_estimated", key: "Chinese (~Est. from Jiten)" },
+  { value: "custom_target", key: "Custom Target" },
+];
+
+const MAX_LOG_ITEMS = 300;
+
+function formatRemainingDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0m";
+  const totalMins = Math.round(seconds / 60);
+  if (totalMins < 60) return `${Math.max(1, totalMins)}m`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+function formatLineTime(ms: number): string {
+  try {
+    const d = new Date(ms);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+function formatSessionDate(ms: number): string {
+  try {
+    const d = new Date(ms);
+    return d.toLocaleString([], {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function TextHookPage({ active, engineState, flash, configuredEnabled, onSettings }: TextHookPageProps) {
+  const { tr } = useI18n();
+
+  const { notices, check, clear } = useToolUpdates();
+  const [snap, setSnap] = useState<TextHookSnapshot | null>(null);
+  const [history, setHistory] = useState<TextHookHistoryEntry[]>([]);
+  const [historyHasMore, setHistoryHasMore] = useState<boolean>(false);
+  const [nextBeforeOffset, setNextBeforeOffset] = useState<number>(0);
+  const [historyTotalLines, setHistoryTotalLines] = useState<number>(0);
+  const [historyTotalExact, setHistoryTotalExact] = useState<boolean>(true);
+  const [historyFileBytes, setHistoryFileBytes] = useState<number>(0);
+  const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+
+  const [progress, setProgress] = useState<TextHookInstallProgress | null>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+  const [hookCodeInput, setHookCodeInput] = useState<string>("");
+  const [rememberCode, setRememberCode] = useState<boolean>(true);
+  const [hotkeyDraft, setHotkeyDraft] = useState<string>(DEFAULT_SETTINGS.pause_hotkey);
+  const [delayDraft, setDelayDraft] = useState<number>(DEFAULT_SETTINGS.flush_delay_ms);
+  const [confirmUninstall, setConfirmUninstall] = useState<boolean>(false);
+  const [confirmClear, setConfirmClear] = useState<boolean>(false);
+  const [confirmResetStats, setConfirmResetStats] = useState<boolean>(false);
+
+  const [rightTab, setRightTab] = useState<"history" | "log">("history");
+  const [logs, setLogs] = useState<HookLogEntry[]>([]);
+  const [analyticsOverride, setAnalyticsOverride] = useState<HookAnalyticsSnapshot | null>(null);
+  const [jitenBusy, setJitenBusy] = useState<boolean>(false);
+  const [cnRatioDraft, setCnRatioDraft] = useState<string>("0.50");
+  const [customTargetDraft, setCustomTargetDraft] = useState<string>("");
+
+  const historyListRef = useRef<HTMLDivElement | null>(null);
+  const historyEndRef = useRef<HTMLDivElement | null>(null);
+  const logListRef = useRef<HTMLDivElement | null>(null);
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef<boolean>(true);
+  const logStickToBottomRef = useRef<boolean>(true);
+  const effectiveGameKeyRef = useRef<string>("");
+
+  const activeGame = engineState?.game ?? null;
+  const activeGameTitle =
+    activeGame?.original || activeGame?.title || activeGame?.exe || "";
+  const engineKey = readingKey(activeGame);
+  const attached = !!snap?.attached_pid;
+  const effectiveGameKey = (attached && snap?.target_game_key) || engineKey || snap?.target_game_key || "";
+  const effectiveGameTitle = !attached && engineKey ? activeGameTitle : snap?.target_game_title || activeGameTitle;
+  const exe = engineKey === effectiveGameKey ? activeGame?.exe : snap?.target_exe_lower;
+  const enabled = !!snap?.settings.enabled;
+  const listenForHook = enabled || configuredEnabled || active;
+  const showHistory = enabled || active;
+  const revision = useWordcountRevision(enabled);
+  const requestId = useRef(0);
+
+  useEffect(() => {
+    effectiveGameKeyRef.current = effectiveGameKey;
+  }, [effectiveGameKey]);
+
+  const loadHistoryTail = useCallback(async (gameKey: string) => {
+    if (!gameKey) {
+      setHistory([]);
+      setHistoryHasMore(false);
+      setNextBeforeOffset(0);
+      setHistoryTotalLines(0);
+      setHistoryTotalExact(true);
+      setHistoryFileBytes(0);
+      return;
+    }
+    try {
+      const page = await invoke<TextHookHistoryPage>("texthook_history_page_cmd", {
+        gameKey,
+        beforeByteOffset: null,
+        limit: INITIAL_PAGE_LIMIT,
+      });
+      if (effectiveGameKeyRef.current && effectiveGameKeyRef.current !== gameKey) {
+        return;
+      }
+      setHistory(page.entries || []);
+      setHistoryHasMore(Boolean(page.has_more));
+      setNextBeforeOffset(page.next_before_offset || 0);
+      setHistoryTotalLines(page.total_lines || 0);
+      setHistoryTotalExact(Boolean(page.total_lines_exact));
+      setHistoryFileBytes(page.file_size_bytes || 0);
+      stickToBottomRef.current = true;
+      requestAnimationFrame(() => {
+        historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      });
+    } catch {
+      // Non-Tauri preview fallback
+    }
+  }, []);
+
+  const loadAnalyticsForGame = useCallback(async (gameKey: string, codepageHint?: number) => {
+    const id = ++requestId.current;
+    if (!gameKey) {
+      setAnalyticsOverride(null);
+      return;
+    }
+    try {
+      const a = await invoke<HookAnalyticsSnapshot>("texthook_analytics_cmd", {
+        gameKey, exe,
+        codepageHint: codepageHint ?? null,
+      });
+      if (id === requestId.current && effectiveGameKeyRef.current === gameKey && a?.game_key === gameKey) {
+        setAnalyticsOverride(a);
+      }
+    } catch {
+      // Non-Tauri preview fallback
+    }
+  }, [exe]);
+
+  const loadInitial = useCallback(async () => {
+    try {
+      const [s, initialLogs] = await Promise.all([
+        invoke<TextHookSnapshot>("texthook_state_cmd"),
+        invoke<HookLogEntry[]>("texthook_logs_cmd").catch(() => [] as HookLogEntry[]),
+      ]);
+      if (s) setSnap(current => current ?? s);
+      setLogs(initialLogs || []);
+      if (s?.settings) {
+        setHotkeyDraft(s.settings.pause_hotkey || "");
+        setDelayDraft(s.settings.flush_delay_ms || 200);
+      }
+    } catch {
+      // Non-Tauri preview fallback
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!snap && (configuredEnabled || active)) void loadInitial();
+  }, [active, configuredEnabled, snap, loadInitial]);
+
+  useEffect(() => {
+    if (!listenForHook) return;
+    let alive = true;
+
+    const listeners = [
+      listen<TextHookSnapshot>("texthook://state", (event) => {
+        if (!alive || !event.payload) return;
+        setSnap(event.payload);
+        onSettings(event.payload.settings);
+        if (
+          event.payload.analytics &&
+          (!effectiveGameKeyRef.current ||
+            event.payload.analytics.game_key === effectiveGameKeyRef.current)
+        ) {
+          setAnalyticsOverride(event.payload.analytics);
+        }
+        setHotkeyDraft(event.payload.settings.pause_hotkey || "");
+        setDelayDraft(event.payload.settings.flush_delay_ms || 200);
+      }),
+      listen<TextHookHistoryAppendEvent>("texthook://history-append", (event) => {
+        if (!alive || !event.payload) return;
+        const payload = event.payload;
+        if (payload.game_key !== effectiveGameKeyRef.current) return;
+        setHistory((prev) => {
+          if (prev.length > 0 && prev[prev.length - 1].id === payload.entry.id) {
+            return [...prev.slice(0, -1), payload.entry];
+          }
+          return [...prev, payload.entry];
+        });
+        if (!payload.replaces_tail) setHistoryTotalLines((n) => n + 1);
+        setHistoryFileBytes(payload.file_size_bytes || 0);
+        if (stickToBottomRef.current) {
+          requestAnimationFrame(() => {
+            historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+          });
+        }
+      }),
+      listen<HookLogEntry>("texthook://log-append", (event) => {
+        if (!alive || !event.payload) return;
+        const entry = event.payload;
+        setLogs((prev) => {
+          if (prev.length > 0 && prev[prev.length - 1].id === entry.id) {
+            return prev;
+          }
+          const next = [...prev, entry];
+          return next.length > MAX_LOG_ITEMS ? next.slice(next.length - MAX_LOG_ITEMS) : next;
+        });
+        if (logStickToBottomRef.current) {
+          requestAnimationFrame(() => {
+            logEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+          });
+        }
+      }),
+      listen<TextHookInstallProgress>("texthook://install-progress", (event) => {
+        if (!alive) return;
+        setProgress(event.payload || null);
+      }),
+    ];
+
+    return () => {
+      alive = false;
+      for (const p of listeners) {
+        void p.then((un) => un()).catch(() => {});
+      }
+    };
+  }, [listenForHook, onSettings]);
+
+  // Reload the latest 150 lines & analytics immediately whenever the active/selected game changes.
+  useEffect(() => {
+    setConfirmClear(false);
+    setConfirmResetStats(false);
+    if (showHistory) void loadHistoryTail(effectiveGameKey);
+  }, [showHistory, effectiveGameKey, loadHistoryTail]);
+
+  useEffect(() => {
+    if (enabled) void loadAnalyticsForGame(effectiveGameKey, snap?.active_codepage);
+    return () => { ++requestId.current; };
+  }, [enabled, effectiveGameKey, loadAnalyticsForGame, snap?.active_codepage, revision, attached]);
+
+  // Keep the latest dialogue line / log entry visible when switching back to the Text Hook tab.
+  useEffect(() => {
+    if (!active) return;
+    if (rightTab === "history" && history.length > 0 && stickToBottomRef.current) {
+      historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    } else if (rightTab === "log" && logs.length > 0 && logStickToBottomRef.current) {
+      logEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    }
+  }, [active, rightTab, history.length, logs.length]);
+
+  const handleLoadOlder = useCallback(async () => {
+    if (loadingOlder || !historyHasMore || !effectiveGameKey || nextBeforeOffset <= 0) {
+      return;
+    }
+    const listEl = historyListRef.current;
+    const prevScrollHeight = listEl?.scrollHeight ?? 0;
+    const prevScrollTop = listEl?.scrollTop ?? 0;
+
+    setLoadingOlder(true);
+    try {
+      const page = await invoke<TextHookHistoryPage>("texthook_history_page_cmd", {
+        gameKey: effectiveGameKey,
+        beforeByteOffset: nextBeforeOffset,
+        limit: OLDER_PAGE_LIMIT,
+      });
+      setHistory((prev) => {
+        const existingIds = new Set(prev.map((e) => e.id));
+        const older = (page.entries || []).filter((e) => !existingIds.has(e.id));
+        return [...older, ...prev];
+      });
+      setHistoryHasMore(Boolean(page.has_more));
+      setNextBeforeOffset(page.next_before_offset || 0);
+      setHistoryFileBytes(page.file_size_bytes || 0);
+      stickToBottomRef.current = false;
+      requestAnimationFrame(() => {
+        if (listEl) {
+          const delta = listEl.scrollHeight - prevScrollHeight;
+          listEl.scrollTop = prevScrollTop + delta;
+        }
+      });
+    } catch (err) {
+      flash(String(err), 3.0);
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [loadingOlder, historyHasMore, effectiveGameKey, nextBeforeOffset, flash]);
+
+  const handleHistoryScroll = useCallback(() => {
+    const el = historyListRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distFromBottom < 48;
+    if (el.scrollTop <= 24 && historyHasMore && !loadingOlder) {
+      void handleLoadOlder();
+    }
+  }, [historyHasMore, loadingOlder, handleLoadOlder]);
+
+  const handleLogScroll = useCallback(() => {
+    const el = logListRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    logStickToBottomRef.current = distFromBottom < 36;
+  }, []);
+
+  const settings = useMemo(() => ({ ...DEFAULT_SETTINGS, ...snap?.settings }), [snap?.settings]);
+  const activeCodepage = !attached && activeGame?.texthook?.codepage && snap?.target_game_key !== engineKey
+    ? activeGame.texthook.codepage : snap?.active_codepage ?? settings.codepage;
+  const analytics: HookAnalyticsSnapshot | null = useMemo(() => {
+    if (analyticsOverride && (!effectiveGameKey || analyticsOverride.game_key === effectiveGameKey)) {
+      return analyticsOverride;
+    }
+    if (snap?.analytics && (!effectiveGameKey || snap.analytics.game_key === effectiveGameKey)) {
+      return snap.analytics;
+    }
+    return null;
+  }, [analyticsOverride, snap?.analytics, effectiveGameKey]);
+
+  useEffect(() => {
+    publishReading(enabled ? analytics : null);
+  }, [enabled, analytics]);
+
+  useEffect(() => {
+    if (analytics) {
+      setCnRatioDraft((analytics.cn_ratio || 0.5).toFixed(2));
+      setCustomTargetDraft(
+        analytics.custom_target_chars > 0 ? String(analytics.custom_target_chars) : "",
+      );
+    }
+  }, [analytics?.game_key, analytics?.cn_ratio, analytics?.custom_target_chars]);
+  const installStatus = snap?.install_status ?? { status: "not_installed" as const, hook_dir: "" };
+  const isInstalled = installStatus.status === "installed";
+  const isCorrupted = installStatus.status === "corrupted_or_blocked";
+  const isInstalling = Boolean(snap?.installing);
+  const isAttached = snap?.state === "attached";
+  const isAttaching = snap?.state === "attaching";
+
+  const activeThread = useMemo(() => {
+    if (!snap?.selected_thread_id) return null;
+    return snap.threads.find((t) => t.id === snap.selected_thread_id) ?? null;
+  }, [snap?.selected_thread_id, snap?.threads]);
+
+  const showAvWarning =
+    isCorrupted ||
+    snap?.error_code === "antivirus_blocked" ||
+    snap?.error_code === "dll_load_failed" ||
+    snap?.error_code === "access_denied";
+
+  const saveSettings = useCallback(
+    async (patch: Partial<Required<TextHookConfig>>) => {
+      const next: Required<TextHookConfig> = { ...settings, ...patch };
+      try {
+        const updated = await invoke<TextHookSnapshot>("texthook_update_settings_cmd", {
+          settings: next,
+        });
+        setSnap(updated);
+      } catch (err) {
+        flash(String(err), 3.0);
+      }
+    },
+    [settings, flash],
+  );
+
+  const cleanupToggles = (className: string) =>
+    (["merge_line_breaks", "remove_spaces"] as const).map((field) => (
+      <label key={field} className={className}>
+        <input type="checkbox" checked={settings[field] ?? false}
+          onChange={(e) => void saveSettings({ [field]: e.target.checked })} />
+        <span>{tr(field === "merge_line_breaks" ? "Merge Line Breaks" : "Remove Spaces")}</span>
+      </label>
+    ));
+
+  const handleChangeCodepage = useCallback(
+    async (codepage: number) => {
+      try {
+        const updated = await invoke<TextHookSnapshot>("texthook_set_codepage_cmd", {
+          codepage,
+        });
+        setSnap(updated);
+        flash(tr("Encoding updated — advance dialogue to refresh"), 2.2);
+      } catch (err) {
+        flash(String(err), 3.0);
+      }
+    },
+    [flash, tr],
+  );
+
+  const handleInstallRuntime = useCallback(
+    async (enableAfter: boolean) => {
+      setBusy(true);
+      setProgress({
+        stage: "fetching_release",
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        percent: 2,
+        version: "",
+        message: tr("Checking latest official LunaHook release…"),
+      });
+      try {
+        const installed = await invoke<TextHookSnapshot>("texthook_install_runtime_cmd");
+        setSnap(installed);
+        clear("lunahook");
+        setProgress(null);
+        if (enableAfter && installed.install_status.status === "installed") {
+          const enabledSnap = await invoke<TextHookSnapshot>("texthook_update_settings_cmd", {
+            settings: { ...installed.settings, enabled: true },
+          });
+          setSnap(enabledSnap);
+        }
+        flash(tr("LunaHook runtime installed"), 2.5);
+      } catch (err) {
+        setProgress(null);
+        flash(String(err), 4.0);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [flash, tr, clear],
+  );
+
+  const checkRuntime = async () => {
+    setBusy(true);
+    try {
+      if (await check("lunahook")) {
+        await handleInstallRuntime(false);
+      } else {
+        flash(tr("Up to date"), 2.5);
+      }
+    } catch (err) {
+      flash(tr(String(err)), 4);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUninstallRuntime = useCallback(async () => {
+    setBusy(true);
+    setConfirmUninstall(false);
+    try {
+      const updated = await invoke<TextHookSnapshot>("texthook_uninstall_runtime_cmd");
+      setSnap(updated);
+      clear("lunahook");
+      flash(tr("LunaHook runtime uninstalled"), 2.5);
+    } catch (err) {
+      flash(String(err), 4.0);
+    } finally {
+      setBusy(false);
+    }
+  }, [flash, tr, clear]);
+
+  const handleAttachActive = useCallback(async () => {
+    setBusy(true);
+    try {
+      const updated = await invoke<TextHookSnapshot>("texthook_attach_active_cmd");
+      setSnap(updated);
+    } catch (err) {
+      flash(String(err), 3.5);
+    } finally {
+      setBusy(false);
+    }
+  }, [flash]);
+
+  const handleDetach = useCallback(async () => {
+    try {
+      const updated = await invoke<TextHookSnapshot>("texthook_detach_cmd");
+      setSnap(updated);
+    } catch (err) {
+      flash(String(err), 3.0);
+    }
+  }, [flash]);
+
+  const handleSelectThread = useCallback(
+    async (threadId: string) => {
+      try {
+        const updated = await invoke<TextHookSnapshot>("texthook_select_thread_cmd", {
+          threadId,
+        });
+        setSnap(updated);
+      } catch (err) {
+        flash(String(err), 3.0);
+      }
+    },
+    [flash],
+  );
+
+  const handleInsertHookCode = useCallback(async () => {
+    const code = hookCodeInput.trim();
+    if (!code) return;
+    try {
+      const updated = await invoke<TextHookSnapshot>("texthook_insert_hook_code_cmd", {
+        hookCode: code,
+        remember: rememberCode,
+      });
+      setSnap(updated);
+      setHookCodeInput("");
+      flash(tr("Hook code inserted"), 2.0);
+    } catch (err) {
+      flash(String(err), 3.5);
+    }
+  }, [hookCodeInput, rememberCode, flash, tr]);
+
+  const handleRemoveHookCode = useCallback(
+    async (code: string) => {
+      try {
+        const updated = await invoke<TextHookSnapshot>("texthook_remove_hook_code_cmd", {
+          hookCode: code,
+        });
+        setSnap(updated);
+      } catch (err) {
+        flash(String(err), 3.0);
+      }
+    },
+    [flash],
+  );
+
+  const handleTogglePause = useCallback(async () => {
+    try {
+      const paused = await invoke<boolean>("texthook_toggle_pause_cmd");
+      flash(paused ? tr("Auto-copy paused") : tr("Auto-copy resumed"), 1.8);
+    } catch (err) {
+      flash(String(err), 3.0);
+    }
+  }, [flash, tr]);
+
+  const handleCopyLast = useCallback(
+    async (count: number) => {
+      try {
+        const copied = await invoke<number>("texthook_copy_last_lines_cmd", {
+          count,
+          gameKey: effectiveGameKey || null,
+        });
+        flash(fmtTr(tr("Copied %d line(s) to clipboard"), copied), 2.0);
+      } catch (err) {
+        flash(String(err), 2.5);
+      }
+    },
+    [effectiveGameKey, flash, tr],
+  );
+
+  const handleCopyText = useCallback(
+    async (text: string) => {
+      try {
+        await invoke("texthook_copy_text_cmd", { text });
+        flash(tr("Copied line to clipboard"), 1.5);
+      } catch (err) {
+        flash(String(err), 2.5);
+      }
+    },
+    [flash, tr],
+  );
+
+  const handleClearHistory = useCallback(async () => {
+    setConfirmClear(false);
+    try {
+      await invoke("texthook_clear_history_cmd", {
+        gameKey: effectiveGameKey || null,
+      });
+      setHistory([]);
+      setHistoryHasMore(false);
+      setNextBeforeOffset(0);
+      setHistoryTotalLines(0);
+      setHistoryTotalExact(true);
+      setHistoryFileBytes(0);
+      flash(tr("Dialogue history cleared"), 2.0);
+    } catch (err) {
+      flash(String(err), 2.5);
+    }
+  }, [effectiveGameKey, flash, tr]);
+
+  const handleExportHistory = useCallback(async () => {
+    try {
+      const savedPath = await invoke<string | null>("texthook_export_history_txt_cmd", {
+        gameKey: effectiveGameKey || null,
+        gameTitle: effectiveGameTitle || null,
+      });
+      if (savedPath) {
+        flash(tr("Exported dialogue history (.txt)"), 2.5);
+      }
+    } catch (err) {
+      flash(String(err), 3.0);
+    }
+  }, [effectiveGameKey, effectiveGameTitle, flash, tr]);
+
+  const handleOpenHistoryFolder = useCallback(async () => {
+    try {
+      await invoke("texthook_open_history_folder_cmd");
+    } catch (err) {
+      flash(String(err), 2.5);
+    }
+  }, [flash]);
+
+  const handleOpenHookFolder = useCallback(async () => {
+    try {
+      await invoke("texthook_open_hook_folder_cmd");
+    } catch (err) {
+      flash(String(err), 2.5);
+    }
+  }, [flash]);
+
+  const handleUpdateProgress = useCallback(
+    async (
+      progressMode: ProgressMode | null,
+      cnRatio?: number,
+      customTargetChars?: number,
+    ) => {
+      if (!effectiveGameKey) {
+        flash(tr("Start a tracked visual novel first"), 2.5);
+        return;
+      }
+      try {
+        const updated = await invoke<HookAnalyticsSnapshot>("texthook_update_progress_cmd", {
+          gameKey: effectiveGameKey,
+          codepageHint: activeCodepage,
+          progressMode,
+          cnRatio: cnRatio ?? null,
+          customTargetChars: customTargetChars ?? null,
+        });
+        setAnalyticsOverride(updated);
+      } catch (err) {
+        flash(tr(String(err)), 3.0);
+      }
+    },
+    [effectiveGameKey, activeCodepage, flash, tr],
+  );
+
+  const handleFetchJiten = useCallback(
+    async (forceRefresh = false) => {
+      if (!effectiveGameKey) {
+        flash(tr("Start a tracked visual novel first"), 2.5);
+        return;
+      }
+      setJitenBusy(true);
+      try {
+        const vndbId = (snap?.target_vndb_id || activeGame?.vndb_id || "").trim() || null;
+        const originalTitle = (activeGame?.original || snap?.target_game_title || "").trim() || null;
+        const fallbackTitle = (activeGame?.title || effectiveGameTitle || "").trim() || null;
+        const updated = await invoke<HookAnalyticsSnapshot>("texthook_fetch_jiten_cmd", {
+          gameKey: effectiveGameKey,
+          vndbId,
+          originalTitle,
+          fallbackTitle,
+          codepageHint: activeCodepage,
+          forceRefresh,
+        });
+        setAnalyticsOverride(updated);
+        flash(
+          fmtTr(
+            tr("Fetched Jiten count: %s chars"),
+            updated.jiten_chars.toLocaleString(),
+          ),
+          2.8,
+        );
+      } catch (err) {
+        flash(String(err), 3.5);
+      } finally {
+        setJitenBusy(false);
+      }
+    },
+    [
+      effectiveGameKey,
+      snap?.target_vndb_id,
+      snap?.target_game_title,
+      activeGame?.vndb_id,
+      activeGame?.original,
+      activeGame?.title,
+      effectiveGameTitle,
+      activeCodepage,
+      flash,
+      tr,
+    ],
+  );
+
+  const handleOpenJitenUrl = useCallback(
+    async (url: string) => {
+      if (!url) return;
+      try {
+        await invoke("open_url_cmd", { url });
+      } catch (err) {
+        flash(String(err), 2.5);
+      }
+    },
+    [flash],
+  );
+
+  const handleCopyLog = useCallback(async () => {
+    if (logs.length === 0) return;
+    const formatted = logs
+      .map(
+        (e) =>
+          `[${formatLineTime(e.ts)}] [${e.level.toUpperCase()}] [${e.source}] ${e.message}`,
+      )
+      .join("\n");
+    try {
+      await invoke("texthook_copy_text_cmd", { text: formatted });
+      flash(tr("Copied hook log to clipboard"), 2.0);
+    } catch (err) {
+      flash(String(err), 2.5);
+    }
+  }, [logs, flash, tr]);
+
+  const handleClearLog = useCallback(async () => {
+    try {
+      await invoke("texthook_clear_logs_cmd");
+      setLogs([]);
+      flash(tr("Hook log cleared"), 1.8);
+    } catch (err) {
+      flash(String(err), 2.5);
+    }
+  }, [flash, tr]);
+
+  const handleResetAnalytics = useCallback(async () => {
+    setConfirmResetStats(false);
+    if (!effectiveGameKey) return;
+    try {
+      const reset = await invoke<HookAnalyticsSnapshot>("texthook_reset_analytics_cmd", {
+        gameKey: effectiveGameKey,
+        codepageHint: activeCodepage,
+      });
+      setAnalyticsOverride(reset);
+      flash(tr("Reading stats reset for this game"), 2.2);
+    } catch (err) {
+      flash(String(err), 3.0);
+    }
+  }, [effectiveGameKey, activeCodepage, flash, tr]);
+
+  const statusBadge = useMemo(() => {
+    if (isInstalling) return { kind: "warn", label: tr("Downloading…") };
+    if (!isInstalled) {
+      return isCorrupted
+        ? { kind: "err", label: tr("Blocked / Incomplete") }
+        : { kind: "muted", label: tr("Not Installed") };
+    }
+    if (isAttached) return { kind: "ok", label: tr("Attached") };
+    if (isAttaching) return { kind: "warn", label: tr("Attaching…") };
+    if (snap?.state === "error") return { kind: "err", label: tr("Error") };
+    return { kind: "idle", label: settings.enabled ? tr("Ready / Idle") : tr("Disabled") };
+  }, [isInstalling, isInstalled, isCorrupted, isAttached, isAttaching, snap?.state, settings.enabled, tr]);
+
+  const historyCountLabel = useMemo(() => {
+    if (history.length === 0 && historyTotalLines === 0) return "0";
+    const total = Math.max(history.length, historyTotalLines);
+    const prefix = historyTotalExact ? "" : "~";
+    const sizePart = historyFileBytes > 0 ? ` · ${formatBytes(historyFileBytes)}` : "";
+    return `${prefix}${total.toLocaleString()}${sizePart}`;
+  }, [history.length, historyTotalLines, historyTotalExact, historyFileBytes]);
+
+  return (
+    <div className="texthook-page">
+      {/* Top Status & Primary Controls Card */}
+      <div className="card texthook-header-card">
+        <div className="texthook-header-row">
+          <div className="texthook-title-group">
+            <h2 className="texthook-title">{tr("Text Hook")}</h2>
+            <span className={`th-badge th-badge-${statusBadge.kind}`}>{statusBadge.label}</span>
+            {isAttached && snap?.target_arch_label && (
+              <span className="th-badge th-badge-arch">{snap.target_arch_label}</span>
+            )}
+            {isAttached && snap?.attached_pid && (
+              <span className="th-meta-chip">PID {snap.attached_pid}</span>
+            )}
+            {isInstalled && installStatus.status === "installed" && (
+              <>
+                <span className="th-meta-chip">LunaHook {notices.lunahook ? "" : installStatus.version}</span>
+                <ToolBadge tool="lunahook" />
+              </>
+            )}
+          </div>
+
+          <div className="texthook-header-actions">
+            {!isInstalled ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || isInstalling}
+                onClick={() => void handleInstallRuntime(true)}
+              >
+                {isCorrupted ? tr("Re-download / Repair") : tr("Download / Enable Text Hook")}
+              </button>
+            ) : (
+              <>
+                <label className="th-inline-toggle">
+                  <input
+                    type="checkbox"
+                    checked={settings.enabled}
+                    onChange={(e) => void saveSettings({ enabled: e.target.checked })}
+                  />
+                  <span>{tr("Enable Text Hook")}</span>
+                </label>
+
+                {isAttached || isAttaching ? (
+                  <button type="button" className="btn btn-danger" onClick={() => void handleDetach()}>
+                    {tr("Detach")}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy || !activeGame}
+                    title={
+                      activeGame
+                        ? fmtTr(tr("Attach to %s"), activeGameTitle)
+                        : tr("Start a tracked visual novel first")
+                    }
+                    onClick={() => void handleAttachActive()}
+                  >
+                    {tr("Attach to Active Game")}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className={`btn ${settings.copy_paused ? "btn-warn" : ""}`}
+                  onClick={() => void handleTogglePause()}
+                  title={
+                    settings.pause_hotkey
+                      ? fmtTr(tr("Global hotkey: %s"), settings.pause_hotkey)
+                      : undefined
+                  }
+                >
+                  {settings.copy_paused ? tr("Resume Clipboard") : tr("Pause Clipboard")}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Active target / thread summary bar */}
+        {isInstalled && (
+          <div className="texthook-subbar">
+            {cleanupToggles("th-inline-toggle")}
+            <button type="button" className="btn" disabled={busy || isInstalling || isAttached || isAttaching}
+              title={isAttached || isAttaching ? tr("Detach before updating LunaHook") : undefined}
+              onClick={() => void checkRuntime()}>
+              {tr("Check & Update")}
+            </button>
+            {isAttached ? (
+              <>
+                <span className="th-subbar-item">
+                  <strong>{tr("Game")}:</strong> {snap?.target_game_title || activeGameTitle || "—"}
+                </span>
+                <span className="th-subbar-sep">•</span>
+                <span className="th-subbar-item">
+                  <strong>{tr("Active thread")}:</strong>{" "}
+                  {activeThread
+                    ? `${activeThread.hook_name} (${activeThread.hook_code})`
+                    : tr("Select a dialogue thread below")}
+                </span>
+                <span className="th-subbar-sep">•</span>
+                <span className="th-subbar-item">
+                  <strong>{tr("Clipboard")}:</strong>{" "}
+                  {!settings.auto_copy
+                    ? tr("Manual")
+                    : settings.copy_paused
+                      ? tr("Paused")
+                      : fmtTr(tr("Auto-copying (%d)"), settings.auto_copy_lines || 1)}
+                </span>
+              </>
+            ) : (
+              <span className="th-subbar-muted">
+                {activeGame
+                  ? fmtTr(tr("Tracked game running: %s — click Attach or enable Auto-attach."), activeGameTitle)
+                  : tr("No tracked visual novel running. Text Hook uses zero background resources while idle.")}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Download / extraction progress bar */}
+        {(isInstalling || progress) && (
+          <div className="th-progress-wrap">
+            <div className="th-progress-bar">
+              <div
+                className="th-progress-fill"
+                style={{ width: `${Math.max(4, Math.min(100, progress?.percent ?? 10))}%` }}
+              />
+            </div>
+            <div className="th-progress-label">
+              {progress?.message || tr("Installing LunaHook runtime…")}
+            </div>
+          </div>
+        )}
+
+        {/* Not-installed onboarding note */}
+        {!isInstalled && !isCorrupted && !isInstalling && (
+          <div className="th-onboard-note">
+            <p>
+              {tr(
+                "To keep hygger-presence.exe clean and minimize antivirus false positives, LunaHook binaries are not bundled. Clicking Download / Enable Text Hook fetches the official signed LunaHook runtime (32-bit & 64-bit) into your AppData hook folder.",
+              )}
+            </p>
+          </div>
+        )}
+
+        {/* Error / Antivirus warning banner */}
+        {(showAvWarning || snap?.last_error) && (
+          <div className="th-alert-box">
+            <div className="th-alert-body">
+              <div className="th-alert-title">
+                {showAvWarning
+                  ? tr("Antivirus or permission block detected")
+                  : tr("Text Hook error")}
+              </div>
+              {snap?.last_error && <div className="th-alert-msg">{snap.last_error}</div>}
+              {showAvWarning && (
+                <div className="th-alert-help">
+                  {tr(
+                    "Windows Defender or antivirus software may quarantine LunaHook DLLs because text hooking injects into game processes. Add the hook folder to your antivirus exclusions, then click Re-download / Repair. If the game runs as Administrator, run Hygger Presence as Administrator as well.",
+                  )}
+                </div>
+              )}
+            </div>
+            <div className="th-alert-actions">
+              <button type="button" className="btn" onClick={() => void handleOpenHookFolder()}>
+                {tr("Open hook folder")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || isInstalling}
+                onClick={() => void handleInstallRuntime(settings.enabled)}
+              >
+                {tr("Re-download / Repair")}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Compact Reading Analytics & Progress Card when installed */}
+      {isInstalled && (
+        <div className="card texthook-analytics-card">
+          <div className="th-analytics-top">
+            <div className="th-metrics-row">
+              <div
+                className="th-metric-box"
+                title={tr("Characters read during the current hooked session (excludes Ctrl-Skip)")}
+              >
+                <span className="th-metric-label">{tr("Session Chars")}</span>
+                <span className="th-metric-value">
+                  {(analytics?.session_total_chars ?? 0).toLocaleString()}
+                </span>
+              </div>
+
+              <div
+                className="th-metric-box"
+                title={tr(
+                  "Isolated hooked reading speed (requires >= 30s active reading and >= 50 chars)",
+                )}
+              >
+                <span className="th-metric-label">{tr("Reading Speed")}</span>
+                <span className="th-metric-value">
+                  {analytics?.session_speed_cph != null
+                    ? `${analytics.session_speed_cph.toLocaleString()} ${tr("chars/hr")}`
+                    : analytics?.overall_speed_cph != null
+                      ? `${analytics.overall_speed_cph.toLocaleString()} ${tr("chars/hr")}`
+                      : "—"}
+                </span>
+                {analytics?.session_speed_cph != null &&
+                  analytics?.overall_speed_cph != null &&
+                  analytics.overall_speed_cph !== analytics.session_speed_cph && (
+                    <span className="th-metric-sub">
+                      {fmtTr(
+                        tr("Avg %s chars/hr"),
+                        analytics.overall_speed_cph.toLocaleString(),
+                      )}
+                    </span>
+                  )}
+              </div>
+
+              <div
+                className="th-metric-box"
+                title={tr(
+                  "Deduplicated unique characters for this game (lines > 6 chars are hashed per game)",
+                )}
+              >
+                <span className="th-metric-label">{tr("Unique Chars")}</span>
+                <span className="th-metric-value">
+                  {(analytics?.unique_chars_read ?? 0).toLocaleString()}
+                </span>
+              </div>
+
+              <div className="th-metric-box">
+                <span className="th-metric-label">{tr("Skip Filtered")}</span>
+                <span className="th-metric-value">
+                  <span
+                    className="th-skip-badge"
+                    data-active={analytics?.skip_active ? "true" : "false"}
+                  >
+                    {analytics?.skip_active
+                      ? tr("Skipping…")
+                      : fmtTr(
+                          tr("%d lines"),
+                          analytics?.skipped_lines ?? 0,
+                        )}
+                  </span>
+                </span>
+              </div>
+            </div>
+
+            <div className="th-analytics-controls">
+              <select
+                className="input th-mode-select"
+                value={analytics?.progress_mode_explicit ? analytics.progress_mode : ""}
+                disabled={!enabled || !effectiveGameKey || !analytics}
+                title={tr("Language / Progress Mode")}
+                onChange={(e) =>
+                  void handleUpdateProgress((e.target.value || null) as ProgressMode | null)
+                }
+              >
+                <option value="">
+                  {tr("Auto")}{analytics && " · " + tr(PROGRESS_MODES.find(m => m.value === analytics.progress_mode)?.key ?? "Unknown")}
+                </option>
+                {PROGRESS_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {tr(m.key)}
+                  </option>
+                ))}
+              </select>
+
+              {(analytics?.progress_mode === "japanese_jiten" ||
+                analytics?.progress_mode === "chinese_estimated" ||
+                !analytics) && (
+                <>
+                  {analytics?.jiten_chars && analytics.jiten_chars > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn th-jiten-link-btn"
+                        title={analytics.jiten_url}
+                        onClick={() => void handleOpenJitenUrl(analytics.jiten_url)}
+                      >
+                        Jiten: {analytics.jiten_chars.toLocaleString()} ↗
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={jitenBusy || !effectiveGameKey}
+                        title={tr("Refresh Jiten character count")}
+                        onClick={() => void handleFetchJiten(true)}
+                      >
+                        {jitenBusy ? tr("Fetching…") : tr("Refresh")}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={jitenBusy || !effectiveGameKey}
+                      onClick={() => void handleFetchJiten(false)}
+                    >
+                      {jitenBusy ? tr("Fetching…") : tr("Fetch from Jiten")}
+                    </button>
+                  )}
+                </>
+              )}
+
+              {(analytics?.progress_mode === "chinese_estimated" ||
+                (analytics?.progress_mode === "local_scan" && analytics.is_estimated)) && (
+                <label className="th-ratio-wrap" title={tr("Estimated Chinese-to-Japanese character ratio (0.35–0.75)")}>
+                  <span>{tr("CN Ratio")}</span>
+                  <input
+                    type="number"
+                    className="input th-ratio-input"
+                    min={0.35}
+                    max={0.75}
+                    step={0.05}
+                    value={cnRatioDraft}
+                    onChange={(e) => setCnRatioDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = Math.max(0.35, Math.min(0.75, Number(cnRatioDraft) || 0.5));
+                      setCnRatioDraft(v.toFixed(2));
+                      void handleUpdateProgress(null, v);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        const v = Math.max(0.35, Math.min(0.75, Number(cnRatioDraft) || 0.5));
+                        setCnRatioDraft(v.toFixed(2));
+                        void handleUpdateProgress(null, v);
+                      }
+                    }}
+                  />
+                </label>
+              )}
+
+              {analytics?.progress_mode === "custom_target" && (
+                <label className="th-target-wrap">
+                  <span>{tr("Target chars")}</span>
+                  <input
+                    type="number"
+                    className="input th-target-input"
+                    min={0}
+                    step={10000}
+                    placeholder="500000"
+                    value={customTargetDraft}
+                    onChange={(e) => setCustomTargetDraft(e.target.value)}
+                    onBlur={() => {
+                      const t = Math.max(0, Math.round(Number(customTargetDraft) || 0));
+                      void handleUpdateProgress("custom_target", undefined, t);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        const t = Math.max(0, Math.round(Number(customTargetDraft) || 0));
+                        void handleUpdateProgress("custom_target", undefined, t);
+                      }
+                    }}
+                  />
+                </label>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={
+                  !effectiveGameKey ||
+                  ((analytics?.total_chars_read ?? 0) === 0 &&
+                    (analytics?.unique_chars_read ?? 0) === 0 &&
+                    (analytics?.skipped_lines ?? 0) === 0 &&
+                    (analytics?.hook_reading_seconds ?? 0) === 0)
+                }
+                title={tr(
+                  "Reset character counts, reading speed, and seen-line hashes for this game (keeps Jiten link & playtime)",
+                )}
+                onClick={() => setConfirmResetStats(true)}
+              >
+                {tr("Reset stats")}
+              </button>
+            </div>
+          </div>
+
+          {analytics?.target_chars != null && analytics.progress_percent != null ? (
+            <div className="th-analytics-progress-block">
+              <div className="th-analytics-progress-meta">
+                <div className="th-analytics-progress-left">
+                  <span>
+                    {analytics.unique_chars_read.toLocaleString()} /{" "}
+                    {analytics.target_chars.toLocaleString()} {tr("chars")}
+                  </span>
+                  <span className="reading-language">{tr(languageLabel(analytics.progress_language))}</span>
+                  {analytics.is_estimated && (
+                    <span className="th-est-badge">{tr("~Est.")}</span>
+                  )}
+                  {analytics.jiten_title &&
+                    (analytics.progress_mode === "japanese_jiten" ||
+                      analytics.progress_mode === "chinese_estimated") && (
+                      <span>· {analytics.jiten_title}</span>
+                    )}
+                </div>
+                <div className="th-analytics-progress-right">
+                  <span className="th-analytics-pct">
+                    {analytics.progress_percent.toFixed(1)}%
+                  </span>
+                  {analytics.estimated_remaining_seconds != null && (
+                    <span>
+                      ·{" "}
+                      {fmtTr(
+                        tr("Est. remaining: %s"),
+                        formatRemainingDuration(analytics.estimated_remaining_seconds),
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="th-analytics-bar">
+                <div
+                  className="th-analytics-fill"
+                  style={{ width: `${Math.max(0, Math.min(100, analytics.progress_percent))}%` }}
+                />
+              </div>
+            </div>
+          ) : (
+            analytics?.progress_mode === "local_scan" ? (
+              <div className="th-analytics-progress-meta">{tr("No local count available. Scan in Game Details.")}</div>
+            ) : analytics?.progress_mode === "chinese_chars_only" && (
+              <div className="th-analytics-progress-meta">
+                <span>
+                  {tr(
+                    "Chinese Chars-Only mode tracks characters read & reading speed cleanly without a Japanese denominator.",
+                  )}
+                </span>
+              </div>
+            )
+          )}
+        </div>
+      )}
+
+      {/* Main Two-Column Workspace when installed */}
+      {isInstalled && (
+        <div className="texthook-grid">
+          {/* Left Column: Detected Threads + Custom H-code + Pipeline Settings */}
+          <div className="texthook-col-left">
+            <div className="card texthook-threads-card">
+              <div className="th-section-head">
+                <h3>{tr("Detected Text Threads")}</h3>
+                <span className="th-count-pill">{snap?.threads.length ?? 0}</span>
+              </div>
+
+              {!snap?.threads.length ? (
+                <div className="th-empty-hint">
+                  {isAttached
+                    ? tr("Advance dialogue in the game to detect text threads.")
+                    : tr("Attach to a running visual novel to view live text threads.")}
+                </div>
+              ) : (
+                <div className="th-thread-list">
+                  {snap.threads.map((t) => {
+                    const selected = t.id === snap.selected_thread_id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className="th-thread-row"
+                        data-selected={selected ? "true" : "false"}
+                        onClick={() => void handleSelectThread(t.id)}
+                      >
+                        <div className="th-thread-meta">
+                          <span className="th-thread-name">{t.hook_name || "Hook"}</span>
+                          <span className="th-thread-code">{t.hook_code}</span>
+                          {selected && <span className="th-selected-tag">{tr("Selected")}</span>}
+                        </div>
+                        <div className="th-thread-preview selectable-text">
+                          {t.last_text || tr("(waiting for text…)")}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Custom H-code insertion */}
+              <div className="th-hcode-bar">
+                <input
+                  type="text"
+                  className="input th-hcode-input"
+                  placeholder={tr("Custom H-code (e.g. HSN-4@123456:game.exe)")}
+                  value={hookCodeInput}
+                  onChange={(e) => setHookCodeInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleInsertHookCode();
+                  }}
+                  disabled={!isAttached}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!isAttached || !hookCodeInput.trim()}
+                  onClick={() => void handleInsertHookCode()}
+                >
+                  {tr("Insert H-code")}
+                </button>
+              </div>
+              <label className="th-remember-row">
+                <input
+                  type="checkbox"
+                  checked={rememberCode}
+                  onChange={(e) => setRememberCode(e.target.checked)}
+                />
+                <span>{tr("Remember hook code & selected thread for this game")}</span>
+              </label>
+
+              {snap && snap.saved_hook_codes.length > 0 && (
+                <div className="th-saved-codes">
+                  {snap.saved_hook_codes.map((code) => (
+                    <span key={code} className="th-code-chip">
+                      <span>{code}</span>
+                      <button
+                        type="button"
+                        className="th-code-chip-x"
+                        title={tr("Remove saved hook code")}
+                        onClick={() => void handleRemoveHookCode(code)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="th-subtle-hint">
+                {tr(
+                  "Tip: Avoid injecting LunaTranslator and Hygger Presence into the same game process simultaneously to prevent hook conflicts.",
+                )}
+              </div>
+            </div>
+
+            {/* Pipeline & Clipboard Settings */}
+            <div className="card texthook-settings-card">
+              <div className="th-section-head">
+                <h3>{tr("Text Cleaning & Clipboard")}</h3>
+              </div>
+
+              <div className="th-settings-grid">
+                {cleanupToggles("th-check-row")}
+                <label className="th-check-row">
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_attach}
+                    onChange={(e) => void saveSettings({ auto_attach: e.target.checked })}
+                  />
+                  <span>{tr("Auto-attach to tracked visual novel")}</span>
+                </label>
+
+                <label className="th-check-row">
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_copy}
+                    onChange={(e) => void saveSettings({ auto_copy: e.target.checked })}
+                  />
+                  <span>{tr("Auto-copy cleaned lines to clipboard")}</span>
+                </label>
+
+                <div className="th-field-row">
+                  <label className="th-field-label">{tr("Auto-copy line count")}</label>
+                  <select
+                    className="input th-select-input"
+                    value={settings.auto_copy_lines || 1}
+                    onChange={(e) =>
+                      void saveSettings({ auto_copy_lines: Number(e.target.value) })
+                    }
+                  >
+                    {AUTO_COPY_LINE_CHOICES.map((n) => (
+                      <option key={n} value={n}>
+                        {fmtTr(tr("Last %d line(s)"), n)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="th-check-row">
+                  <input
+                    type="checkbox"
+                    checked={settings.dedup_repeated_chars}
+                    onChange={(e) =>
+                      void saveSettings({ dedup_repeated_chars: e.target.checked })
+                    }
+                  />
+                  <span>{tr("Collapse repeated-character artifacts")}</span>
+                </label>
+
+                <label className="th-check-row">
+                  <input
+                    type="checkbox"
+                    checked={settings.drop_consecutive_duplicates}
+                    onChange={(e) =>
+                      void saveSettings({ drop_consecutive_duplicates: e.target.checked })
+                    }
+                  />
+                  <span>{tr("Drop consecutive duplicate lines")}</span>
+                </label>
+
+                <label className="th-check-row">
+                  <input
+                    type="checkbox"
+                    checked={settings.count_skipped_in_progress}
+                    onChange={(e) =>
+                      void saveSettings({ count_skipped_in_progress: e.target.checked })
+                    }
+                  />
+                  <span>{tr("Count skipped lines toward unique progress")}</span>
+                </label>
+
+                <div className="th-field-row">
+                  <label className="th-field-label">{tr("Flush delay (ms)")}</label>
+                  <input
+                    type="number"
+                    className="input th-num-input"
+                    min={30}
+                    max={2000}
+                    step={20}
+                    value={delayDraft}
+                    onChange={(e) => setDelayDraft(Number(e.target.value) || 200)}
+                    onBlur={() =>
+                      void saveSettings({
+                        flush_delay_ms: Math.max(30, Math.min(2000, Math.round(delayDraft))),
+                      })
+                    }
+                  />
+                </div>
+
+                <div className="th-field-row">
+                  <label className="th-field-label">
+                    {snap?.target_game_key
+                      ? tr("Game text encoding")
+                      : tr("Default encoding")}
+                  </label>
+                  <select
+                    className="input th-select-input th-codepage-select"
+                    value={activeCodepage}
+                    onChange={(e) => void handleChangeCodepage(Number(e.target.value))}
+                  >
+                    {CODEPAGE_PRESETS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {tr(opt.key)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="th-field-row">
+                  <label className="th-field-label">{tr("Pause/Resume hotkey")}</label>
+                  <input
+                    type="text"
+                    className="input th-hotkey-input"
+                    placeholder="Ctrl+Shift+P"
+                    value={hotkeyDraft}
+                    onChange={(e) => setHotkeyDraft(e.target.value)}
+                    onBlur={() => void saveSettings({ pause_hotkey: hotkeyDraft.trim() })}
+                  />
+                </div>
+              </div>
+
+              <div className="th-runtime-footer">
+                <button type="button" className="btn" onClick={() => void handleOpenHookFolder()}>
+                  {tr("Open hook folder")}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy || isInstalling}
+                  onClick={() => void handleInstallRuntime(settings.enabled)}
+                >
+                  {tr("Re-download")}
+                </button>
+                {confirmUninstall ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={busy}
+                    onClick={() => void handleUninstallRuntime()}
+                  >
+                    {tr("Confirm Uninstall")}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => setConfirmUninstall(true)}
+                  >
+                    {tr("Uninstall Runtime")}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Unlimited Persistent Per-Game Dialogue History + Hook Log */}
+          <div className="texthook-col-right">
+            <div className="card texthook-history-card">
+              <div className="th-section-head">
+                <div className="th-right-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={rightTab === "history"}
+                    className="th-right-tab"
+                    data-active={rightTab === "history" ? "true" : "false"}
+                    onClick={() => setRightTab("history")}
+                  >
+                    <span>{tr("Dialogue History")}</span>
+                    <span className="th-count-pill">{historyCountLabel}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={rightTab === "log"}
+                    className="th-right-tab"
+                    data-active={rightTab === "log" ? "true" : "false"}
+                    onClick={() => setRightTab("log")}
+                  >
+                    <span>{tr("Hook Log")}</span>
+                    <span className="th-count-pill">{logs.length}</span>
+                  </button>
+                </div>
+
+                {rightTab === "history" && (
+                  <div className="th-history-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={history.length === 0}
+                      onClick={() => void handleCopyLast(1)}
+                    >
+                      {tr("Copy last 1")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={history.length === 0}
+                      onClick={() => void handleCopyLast(5)}
+                    >
+                      {tr("Copy last 5 lines")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={history.length === 0}
+                      onClick={() => void handleCopyLast(10)}
+                    >
+                      {tr("Copy last 10 lines")}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {rightTab === "history" ? (
+                <>
+                  {snap?.burst_throttled && (
+                    <div className="th-burst-warning">
+                      {tr(
+                        "High-frequency output detected (>20 lines/sec). Disk writes are temporarily throttled — check that you selected a dialogue thread rather than a UI or timer thread.",
+                      )}
+                    </div>
+                  )}
+
+                  {history.length === 0 ? (
+                    <div className="th-empty-hint th-history-empty">
+                      {tr(
+                        "Captured dialogue lines are saved per game across sessions. Use Copy last 1, 5, or 10 lines anytime to paste dialogue context into an AI.",
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      ref={historyListRef}
+                      className="th-history-list"
+                      onScroll={handleHistoryScroll}
+                    >
+                      {historyHasMore && (
+                        <div className="th-load-older-wrap">
+                          <button
+                            type="button"
+                            className="btn th-load-older-btn"
+                            disabled={loadingOlder}
+                            onClick={() => void handleLoadOlder()}
+                          >
+                            {loadingOlder
+                              ? tr("Loading older lines…")
+                              : tr("Load older lines")}
+                          </button>
+                        </div>
+                      )}
+
+                      {history.map((entry, idx) => {
+                        const prevSession = idx > 0 ? history[idx - 1].session : null;
+                        const showDivider = idx === 0 || entry.session !== prevSession;
+                        return (
+                          <Fragment key={entry.id}>
+                            {showDivider && (
+                              <div className="th-session-divider">
+                                <span>{formatSessionDate(entry.ts)}</span>
+                              </div>
+                            )}
+                            <div
+                              className="th-history-row"
+                              data-latest={idx === history.length - 1 ? "true" : "false"}
+                            >
+                              <div className="th-history-text selectable-text">{entry.text}</div>
+                              <div className="th-history-row-meta">
+                                <span className="th-history-time">{formatLineTime(entry.ts)}</span>
+                                <button
+                                  type="button"
+                                  className="btn th-copy-line-btn"
+                                  onClick={() => void handleCopyText(entry.text)}
+                                >
+                                  {tr("Copy")}
+                                </button>
+                              </div>
+                            </div>
+                          </Fragment>
+                        );
+                      })}
+                      <div ref={historyEndRef} />
+                    </div>
+                  )}
+
+                  <div className="th-history-footer">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={history.length === 0}
+                      onClick={() => void handleExportHistory()}
+                    >
+                      {tr("Export .txt")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleOpenHistoryFolder()}
+                    >
+                      {tr("Open history folder")}
+                    </button>
+                    <div className="th-history-footer-spacer" />
+                    {confirmClear ? (
+                      <div className="th-confirm-inline">
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          onClick={() => void handleClearHistory()}
+                        >
+                          {tr("Confirm Clear")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setConfirmClear(false)}
+                        >
+                          {tr("Cancel")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={history.length === 0}
+                        onClick={() => setConfirmClear(true)}
+                      >
+                        {tr("Clear history")}
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  {logs.length === 0 ? (
+                    <div className="th-empty-hint th-history-empty">
+                      {tr(
+                        "LunaHook host messages and lifecycle events will appear here (kept in memory only, last 300 entries).",
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      ref={logListRef}
+                      className="th-log-list"
+                      onScroll={handleLogScroll}
+                    >
+                      {logs.map((entry) => (
+                        <div key={entry.id} className="th-log-row">
+                          <span className="th-log-time">{formatLineTime(entry.ts)}</span>
+                          <span className="th-log-level" data-level={entry.level}>
+                            {entry.level}
+                          </span>
+                          <span className="th-log-source">[{entry.source}]</span>
+                          <span className="th-log-msg selectable-text">{entry.message}</span>
+                        </div>
+                      ))}
+                      <div ref={logEndRef} />
+                    </div>
+                  )}
+
+                  <div className="th-history-footer">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={logs.length === 0}
+                      onClick={() => void handleCopyLog()}
+                    >
+                      {tr("Copy Log")}
+                    </button>
+                    <div className="th-history-footer-spacer" />
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={logs.length === 0}
+                      onClick={() => void handleClearLog()}
+                    >
+                      {tr("Clear Log")}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {confirmResetStats && (
+        <MessageDialog
+          dialog={{
+            title: tr("Reset reading stats?"),
+            message: fmtTr(
+              tr("Reset Text Hook character counts, reading speed, and seen-line hashes for “%s”?"),
+              effectiveGameTitle || effectiveGameKey,
+            ),
+            detail: tr(
+              "Your playtime sessions, total playtime, dialogue history, and Jiten link will NOT be affected.",
+            ),
+            kind: "confirm",
+            danger: true,
+            confirmLabel: tr("Reset stats"),
+            cancelLabel: tr("Cancel"),
+            onConfirm: () => void handleResetAnalytics(),
+          }}
+          onClose={() => setConfirmResetStats(false)}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { languageLabel, readingKey, useReading } from "../lib/reading";
 import { usePlayback } from "../lib/playback";
 import { invoke } from "@tauri-apps/api/core";
 import { ContextMenu, type ContextMenuEntry } from "../components/ContextMenu";
@@ -34,6 +35,37 @@ const STATUS_COLOURS: Record<string, string> = {
   Paused: "#e05a4a",
   Idle: "#f5c451",
 };
+
+function ReadingProgress({ gameKey }: { gameKey: string }) {
+  const { tr } = useI18n();
+  const data = useReading(gameKey);
+  if (!data) return null;
+  const speed = data.session_speed_cph ?? data.overall_speed_cph;
+  const pct = data.progress_percent;
+  const target = data.target_chars;
+  const source = data.progress_mode === "local_scan" ? "Local Scan"
+    : data.progress_mode === "custom_target" ? "Custom" : "Jiten";
+  return (
+    <div className="detection-reading">
+      <div className="reading-meta">
+        {target != null && pct != null ? <>
+          <strong>{pct.toFixed(1)}%</strong>
+          <span>{data.unique_chars_read.toLocaleString()} / {target.toLocaleString()} {tr("chars")}</span>
+          <span className="reading-language">{tr(languageLabel(data.progress_language))}</span>
+          {data.is_estimated && <span className="th-est-badge">{tr("~Est.")}</span>}
+          <span>{tr(source)}</span>
+        </> : <span>{tr("Unique Chars")} · {data.unique_chars_read.toLocaleString()}</span>}
+        {speed != null && <span className="reading-speed">{speed.toLocaleString()} {tr("chars/hr")}</span>}
+      </div>
+      {target != null && pct != null && (
+        <div className="th-analytics-bar" role="progressbar" aria-label={tr("Reading progress")}
+          aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+          <div className="th-analytics-fill" style={{ width: Math.min(100, Math.max(0, pct)) + "%" }} />
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface DetectionPageProps {
   active: boolean;
@@ -405,6 +437,7 @@ export function DetectionPage({
               </>
             )}
 
+            {game && config.texthook?.enabled && <ReadingProgress gameKey={readingKey(game)} />}
             <div style={{ flex: 1, minHeight: 8 }} />
 
             <div className="row" style={{ gap: 8 }}>

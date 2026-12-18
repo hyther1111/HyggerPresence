@@ -44,6 +44,7 @@ export interface RouteInput {
 export type VndbVote = number | null;
 
 export interface GameEntry {
+  texthook?: { codepage?: number };
   title?: string;
   original?: string;
   romanized?: string;
@@ -205,6 +206,152 @@ export interface UiConfig {
   [key: string]: unknown;
 }
 
+export interface TextHookConfig {
+  enabled?: boolean;
+  auto_attach?: boolean;
+  auto_copy?: boolean;
+  auto_copy_lines?: number;
+  copy_paused?: boolean;
+  pause_hotkey?: string;
+  flush_delay_ms?: number;
+  dedup_repeated_chars?: boolean;
+  merge_line_breaks?: boolean;
+  remove_spaces?: boolean;
+  drop_consecutive_duplicates?: boolean;
+  codepage?: number;
+  count_skipped_in_progress?: boolean;
+}
+
+export type CountLanguage = "jp" | "cn" | "zh_cn" | "zh_tw" | "en" | "unknown";
+
+export type ProgressMode =
+  | "local_scan"
+  | "japanese_jiten"
+  | "chinese_chars_only"
+  | "chinese_estimated"
+  | "custom_target";
+
+export interface HookAnalyticsSnapshot {
+  game_key: string;
+  session_total_chars: number;
+  session_unique_chars: number;
+  session_skipped_lines: number;
+  session_reading_seconds: number;
+  session_speed_cph: number | null;
+  total_chars_read: number;
+  unique_chars_read: number;
+  skipped_lines: number;
+  hook_reading_seconds: number;
+  overall_speed_cph: number | null;
+  skip_active: boolean;
+  progress_mode: ProgressMode;
+  progress_mode_explicit: boolean;
+  progress_language: CountLanguage;
+  cn_ratio: number;
+  custom_target_chars: number;
+  jiten_chars: number;
+  jiten_url: string;
+  jiten_title: string;
+  jiten_fetched_at: number;
+  target_chars: number | null;
+  progress_percent: number | null;
+  remaining_chars: number | null;
+  estimated_remaining_seconds: number | null;
+  is_estimated: boolean;
+}
+
+export interface HookLogEntry {
+  id: number;
+  ts: number;
+  level: "info" | "warn" | "error" | string;
+  source: "rust" | "lunahook" | string;
+  message: string;
+}
+
+export type RuntimeInstallStatus =
+  | { status: "not_installed"; hook_dir: string }
+  | { status: "installed"; version: string; installed_at: string; hook_dir: string }
+  | {
+      status: "corrupted_or_blocked";
+      version: string;
+      missing_files: string[];
+      mismatched_files: string[];
+      hook_dir: string;
+    };
+
+export interface HookThreadInfo {
+  id: string;
+  pid: number;
+  addr: number;
+  ctx: number;
+  ctx2: number;
+  hook_code: string;
+  hook_name: string;
+  signature: string;
+  last_text: string;
+  line_count: number;
+}
+
+export interface TextHookHistoryEntry {
+  id: number;
+  ts: number;
+  session: string;
+  text: string;
+}
+
+export interface TextHookHistoryPage {
+  game_key: string;
+  entries: TextHookHistoryEntry[];
+  file_size_bytes: number;
+  total_lines: number;
+  total_lines_exact: boolean;
+  has_more: boolean;
+  next_before_offset: number;
+}
+
+export interface TextHookHistoryAppendEvent {
+  replaces_tail: boolean;
+  game_key: string;
+  entry: TextHookHistoryEntry;
+  file_size_bytes: number;
+}
+
+export interface TextHookInstallProgress {
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  version: string;
+  message: string;
+}
+
+export interface TextHookSnapshot {
+  install_status: RuntimeInstallStatus;
+  installing: boolean;
+  settings: Required<TextHookConfig>;
+  state: "not_installed" | "idle" | "attaching" | "attached" | "error";
+  attached_pid: number | null;
+  target_arch: "x86" | "x64" | null;
+  target_arch_label: string;
+  target_game_title: string;
+  target_game_key: string;
+  target_exe_lower: string;
+  target_vndb_id: string;
+  threads: HookThreadInfo[];
+  selected_thread_id: string | null;
+  selected_thread_sig: string | null;
+  saved_hook_codes: string[];
+  active_codepage: number;
+  current_session_id: string;
+  burst_throttled: boolean;
+  history_file_size_bytes: number;
+  history_count: number;
+  analytics: HookAnalyticsSnapshot;
+  log_count: number;
+  last_error: string;
+  error_code: string;
+}
+
 export interface AppConfig {
   client_id?: string;
   theme?: string;
@@ -225,6 +372,7 @@ export interface AppConfig {
   vndb?: VndbConfig;
   ratings?: RatingsConfig;
   screenshot?: ScreenshotConfig;
+  texthook?: TextHookConfig;
   ui?: UiConfig;
   [key: string]: unknown;
 }
@@ -265,4 +413,4 @@ export interface BackupStatus {
   auto_backup_count: number;
 }
 
-export type NavIndex = 0 | 1 | 2 | 3 | 4;
+export type NavIndex = 0 | 1 | 2 | 3 | 4 | 5;

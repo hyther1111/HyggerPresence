@@ -6,7 +6,7 @@ Automatic Discord Rich Presence, playtime tracking, multi-platform VN ratings, r
 
 ## Quick Start
 
-1. Download and run `HyggerPresence.exe` (keep the Discord desktop client running if you want Rich Presence).
+1. Download and run `hygger-presence.exe` (keep the Discord desktop client running if you want Rich Presence).
 2. *(Optional)* To show your status on Discord:
    - Open [Discord Developer Portal](https://discord.com/developers/applications) → **New Application**.
    - Copy the **Application ID** from **General Information**.
@@ -74,6 +74,18 @@ Customize **Reading**, **Paused**, and **Idle** templates independently under **
 - **Statistics & Share Canvas:** SQLite-backed playtime history with daily/monthly charts, preset & custom calendar ranges, per-game session logs, and **Share…** — an interactive canvas creator where you can drag and resize blocks, apply presets, toggle Dark/Light matching themes, copy/save PNGs, or export CSV.
 - **Screenshots:** Capture the active game window (or Magpie upscaled output) with a game-only hotkey, optional **Hide cursor** mode, auto-trim black bars, optional clipboard copy, and a built-in gallery organized by game.
 
+### Text Hook (On-Demand LunaHook Runtime)
+- **Zero Bundled Injector DLLs:** `hygger-presence.exe` ships clean without bundled injector DLLs. Official signed `LunaHook` runtime binaries (`LunaHost64.dll`, `LunaHook32.dll`, `LunaHook64.dll`, `LunaSubprocess32.exe`, `LunaSubprocess64.exe`) are downloaded on demand from official [`HIllya51/LunaTranslator`](https://github.com/HIllya51/LunaTranslator) releases into `%APPDATA%\HyggerPresence\hook\` only when you click **Download / Enable Text Hook**.
+- **32-bit & 64-bit Support:** Automatically detects target visual novel architecture (`IsWow64Process2` / `IsWow64Process`) and routes injection to the matching 32-bit or 64-bit helper.
+- **Text cleanup in v2.4.5** — **Merge Line Breaks** joins wrapped dialogue. **Remove Spaces** removes padding and unwanted gaps. Both default to off and preserve a single separator between ASCII words. Change either in the Text Hook toolbar or **Text Cleaning & Clipboard**. The preview refreshes immediately and earlier history stays intact.
+- **Reading history** — Capture cleaned dialogue in per-game history, copy several lines at a time, and track reading progress. Repeated-character filtering and duplicate suppression help reduce redraw noise.
+- **Per-Game Remembered Hooks:** Automatically re-selects your preferred dialogue thread signature and re-applies custom H-codes next session.
+
+### Optional tools and updates
+- Install [vn-wordcount](https://github.com/hyther1111/vn-wordcount) in **Settings → General** to scan supported games for a reading progress target. You can change the language or rescan from Game Details.
+- With startup update checks enabled, Hygger Presence checks installed tools for newer releases at most once every eight hours. Dismiss a reminder to mute that version of that tool. Downloads require your action.
+- **Check & Update** always checks immediately. Use **Settings → General** for vn-wordcount and **Text Hook** for LunaHook. Detach from a running game before updating LunaHook.
+
 ### Launchers, Themes & Languages
 - **Launchers:** Start games via Locale Emulator (auto-reads `LEConfig.xml`), GalFC, or custom commands.
 - **Themes & Languages:** Classic Dark/Light and Material 3 Expressive (Dark/Light with dynamic accent color) themes, plus instant switching between English, Traditional Chinese (`繁體中文`), and Simplified Chinese (`简体中文`).
@@ -122,6 +134,10 @@ npm run tauri build
 
 ---
 
-## License
+## License & Attribution
 
-MIT — see [LICENSE](LICENSE).
+Hygger Presence is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** — see [LICENSE](LICENSE).
+
+### Third-Party Attributions
+- **[LunaHook / LunaTranslator](https://github.com/HIllya51/LunaTranslator)** by **HIllya51** (GPL-3.0): Official on-demand native text-hooking host and injector binaries (`LunaHost64.dll`, `LunaHook32.dll`, `LunaHook64.dll`, `LunaSubprocess32.exe`, `LunaSubprocess64.exe`).
+- **[Textractor](https://github.com/Artikash/Textractor)** by **Artikash** (GPL-3.0): Upstream visual novel hooking engine, hook-code format, and thread architecture upon which LunaHook is built.
