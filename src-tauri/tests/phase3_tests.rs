@@ -522,18 +522,18 @@ fn test_hotkey_parse_and_describe() {
 
 #[test]
 fn test_updater_version_pick_exe_validation_and_script() {
-    assert_eq!(version_tuple("v2.4.5"), vec![2, 4, 5]);
+    assert_eq!(version_tuple("v2.4.6"), vec![2, 4, 6]);
     assert_eq!(version_tuple("2.4.4-rc1"), vec![2, 4, 4, 1]);
     assert_eq!(version_tuple(""), vec![0]);
 
-    assert!(is_newer("v2.4.5", "2.4.4"));
+    assert!(is_newer("v2.4.6", "2.4.5"));
     assert!(is_newer("2.5", "2.4.9"));
     assert!(!is_newer("2.4.4", "2.4.4"));
     assert!(!is_newer("2.4.3", "2.4.4"));
 
     // 1. HTTPS & GitHub host allowlist
     for valid_url in [
-        "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+        "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence.exe",
         "https://api.github.com/repos/hyther1111/HyggerPresence/releases/latest",
         "https://objects.githubusercontent.com/github-production-release-asset/12345/HyggerPresence.exe",
         "https://release-assets.githubusercontent.com/github-production-release-asset/12345/HyggerPresence.exe",
@@ -544,13 +544,13 @@ fn test_updater_version_pick_exe_validation_and_script() {
         );
     }
     for bad_url in [
-        "http://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+        "http://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence.exe",
         "https://evil.com/HyggerPresence.exe",
         "https://github.com.evil.com/HyggerPresence.exe",
         "https://evil-github.com/HyggerPresence.exe",
         "https://sub.objects.githubusercontent.com/HyggerPresence.exe",
-        "https://user:pass@github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
-        "https://github.com:8443/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+        "https://user:pass@github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence.exe",
+        "https://github.com:8443/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence.exe",
         "file:///C:/Temp/HyggerPresence.exe",
         "",
     ] {
@@ -562,20 +562,20 @@ fn test_updater_version_pick_exe_validation_and_script() {
 
     // 2. pick_exe prefers HyggerPresence.exe, rejects installer/setup .exes & unsafe names/URLs
     let release = json!({
-        "version": "2.4.5",
-        "tag": "v2.4.5",
+        "version": "2.4.6",
+        "tag": "v2.4.6",
         "assets": [
             {
-                "name": "Hygger-Presence_2.4.5_x64-setup.exe",
-                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/Hygger-Presence_2.4.5_x64-setup.exe"
+                "name": "Hygger-Presence_2.4.6_x64-setup.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/Hygger-Presence_2.4.6_x64-setup.exe"
             },
             {
                 "name": "hygger-presence.exe",
-                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/hygger-presence.exe"
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/hygger-presence.exe"
             },
             {
                 "name": "HyggerPresence.exe",
-                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe"
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence.exe"
             }
         ]
     });
@@ -585,16 +585,16 @@ fn test_updater_version_pick_exe_validation_and_script() {
     let only_installers = json!({
         "assets": [
             {
-                "name": "Hygger-Presence_2.4.5_x64-setup.exe",
-                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/Hygger-Presence_2.4.5_x64-setup.exe"
+                "name": "Hygger-Presence_2.4.6_x64-setup.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/Hygger-Presence_2.4.6_x64-setup.exe"
             },
             {
                 "name": "HyggerPresence-installer.exe",
-                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence-installer.exe"
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence-installer.exe"
             },
             {
                 "name": "setup.exe",
-                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/setup.exe"
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/setup.exe"
             }
         ]
     });
@@ -604,7 +604,7 @@ fn test_updater_version_pick_exe_validation_and_script() {
         "assets": [
             {
                 "name": "..\\HyggerPresence.exe",
-                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe"
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence.exe"
             },
             {
                 "name": "HyggerPresence.exe",
@@ -682,10 +682,10 @@ fn test_updater_version_pick_exe_validation_and_script() {
     }
 
     let valid_release = VerifiedReleaseAsset::from_release(
-        &json!({"version": "2.4.5", "tag": "v2.4.5"}),
+        &json!({"version": "2.4.6", "tag": "v2.4.6"}),
         &json!({
             "name": "HyggerPresence.exe",
-            "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+            "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.6/HyggerPresence.exe",
             "size": 120_000,
             "digest": format!("sha256:{actual_hash}"),
         }),
@@ -695,7 +695,7 @@ fn test_updater_version_pick_exe_validation_and_script() {
     assert_eq!(valid_release.sha256_digest.as_deref(), Some(actual_hash.as_str()));
 
     assert!(VerifiedReleaseAsset::from_release(
-        &json!({"version": "2.4.5", "tag": "v2.4.5"}),
+        &json!({"version": "2.4.6", "tag": "v2.4.6"}),
         &json!({
             "name": "HyggerPresence.exe",
             "browser_download_url": "https://evil.example/HyggerPresence.exe",
@@ -710,7 +710,7 @@ fn test_updater_version_pick_exe_validation_and_script() {
         VerifiedDownload {
             path: good.clone(),
             sha256: actual_hash.clone(),
-            version: "2.4.5".to_string(),
+            version: "2.4.6".to_string(),
         },
         false,
     );
@@ -730,7 +730,7 @@ fn test_updater_version_pick_exe_validation_and_script() {
         VerifiedDownload {
             path: good.clone(),
             sha256: actual_hash,
-            version: "2.4.5".to_string(),
+            version: "2.4.6".to_string(),
         },
         true,
     );

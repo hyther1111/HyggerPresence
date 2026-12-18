@@ -574,7 +574,7 @@ export default function App() {
             />
           </section>
 
-          {/* Page 4: Text Hook (v2.4.5 On-Demand LunaHook) */}
+          {/* Page 4: Text Hook (On-Demand LunaHook) */}
           <section className="page-panel page-panel-scroll" data-active={activeTab === 4 ? "true" : "false"}>
             <TextHookPage
               openUpdates={openUpdates}

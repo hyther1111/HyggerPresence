@@ -260,12 +260,34 @@ impl ThreadCoalescer {
 
 // ====================== TEXT CLEANING & DEDUPLICATION ======================
 
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Stop as soon as the signature has enough distinct letters or digits.
+fn has_distinct_content<const N: usize>(chars: impl Iterator<Item = char>) -> bool {
+    let mut seen = ['\0'; N];
+    let mut count = 0;
+    for ch in chars {
+        if is_jiten_countable_char(ch) && !seen[..count].contains(&ch) {
+            seen[count] = ch;
+            count += 1;
+            if count == N {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Only infer a multiplier when every content run supports it. Taking the GCD
 /// preserves natural doubles inside the multiplied text, including for k > 4.
 fn uniform_repeat(chars: &[char]) -> Option<String> {
     let mut runs = Vec::new();
     let mut factor = 0;
-    let mut content_runs = 0;
     let mut start = 0;
     while start < chars.len() {
         let ch = chars[start];
@@ -276,18 +298,14 @@ fn uniform_repeat(chars: &[char]) -> Option<String> {
         let len = end - start;
         runs.push((ch, len));
         if is_jiten_countable_char(ch) {
-            content_runs += 1;
-            let mut divisor = len;
-            while divisor != 0 {
-                (factor, divisor) = (divisor, factor % divisor);
-            }
+            factor = gcd(factor, len);
             if factor == 1 {
                 return None;
             }
         }
         start = end;
     }
-    if content_runs < 3 {
+    if factor < 2 {
         return None;
     }
     let mut out = String::new();
@@ -389,13 +407,126 @@ fn paired_chunks(chars: &[char]) -> Option<String> {
     multi.then(|| out.into_iter().rev().collect())
 }
 
+struct CharRun {
+    ch: char,
+    start: usize,
+    len: usize,
+}
+
+/// A redraw can start or stop anywhere in a burst. Require independent
+/// evidence from text, so punctuation and repeated interjections don't vote.
+fn span_multiplier(span: &[CharRun], whole: bool) -> Option<usize> {
+    // Short whole utterances like いいこと have just three runs.
+    let short = whole && span.len() == 3;
+    let chars = span.iter().map(|r| r.ch);
+    let enough = if short {
+        has_distinct_content::<3>(chars)
+    } else {
+        span.len() >= 4 && has_distinct_content::<4>(chars)
+    };
+    if !enough {
+        return None;
+    }
+    let mut factor = 0;
+    let mut pairs = 0usize;
+    let mut triples = 0usize;
+    let mut content = 0usize;
+    for run in span.iter().filter(|r| is_jiten_countable_char(r.ch)) {
+        content += 1;
+        factor = gcd(factor, run.len);
+        pairs += usize::from(run.len == 2);
+        triples += usize::from(run.len == 3);
+    }
+    if factor >= 2 {
+        Some(factor)
+    } else if short {
+        // Only accept jitter here alongside a genuine doubled character.
+        (pairs == 1 && triples == 1 && span.iter().any(|r| r.len == 4)).then_some(2)
+    } else if pairs >= 2 && pairs > triples && (pairs + triples) * 2 >= content {
+        Some(2)
+    } else if triples * 2 > content {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Ignore separators for detection, but keep them in the original order for
+/// cleanup_whitespace. A blank line ends a burst even if merging is enabled.
+fn collapse_spans(input: &str) -> Option<String> {
+    let mut runs: Vec<CharRun> = Vec::new();
+    for (start, ch) in input.char_indices().filter(|(_, ch)| !ch.is_whitespace()) {
+        match runs.last_mut() {
+            Some(last) if last.ch == ch => last.len += 1,
+            _ => runs.push(CharRun { ch, start, len: 1 }),
+        }
+    }
+    let mut out = String::new();
+    let mut cursor = 0;
+    for span in runs.split(|r| r.len == 1) {
+        let Some(k) = span_multiplier(span, span.len() == runs.len()) else {
+            continue;
+        };
+        for run in span {
+            // In a 2x burst, 3 is jitter, but 4 and 6 represent
+            // genuine doubles and triples.
+            let copies = match run.len {
+                3 if k == 2 => 1,
+                n if n % k == 0 => n / k,
+                _ => continue,
+            };
+            out.push_str(&input[cursor..run.start]);
+            cursor = run.start;
+            let mut seen = 0;
+            for ch in input[run.start..].chars() {
+                if !ch.is_whitespace() {
+                    seen += 1;
+                }
+                if ch.is_whitespace() || seen <= copies {
+                    out.push(ch);
+                }
+                cursor += ch.len_utf8();
+                if seen == run.len {
+                    break;
+                }
+            }
+        }
+    }
+    if cursor == 0 {
+        return None;
+    }
+    out.push_str(&input[cursor..]);
+    Some(out)
+}
+
 pub fn collapse_repeated_chars(input: &str) -> String {
-    input.split('\n').map(collapse_repeated_chars_line).collect::<Vec<_>>().join("\n")
+    let mut out = String::with_capacity(input.len());
+    for (i, block) in input.split("\n\n").enumerate() {
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        let collapsed = collapse_spans(block);
+        let lines = collapsed.as_deref().unwrap_or(block).split('\n');
+        for (j, (raw, line)) in block.split('\n').zip(lines).enumerate() {
+            if j > 0 {
+                out.push('\n');
+            }
+            // Never feed a repaired line back into another redraw heuristic.
+            if raw == line {
+                out.push_str(&collapse_repeated_chars_line(raw));
+            } else {
+                out.push_str(line);
+            }
+        }
+    }
+    out
 }
 
 fn collapse_repeated_chars_line(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
-    if chars.len() < 6 {
+    // Whole-line and phrase redraws must not swallow repeated interjections
+    // like いい、いい、いい, even when every run has a common divisor.
+    if chars.len() < 6 || !has_distinct_content::<3>(chars.iter().copied()) {
         return line.to_owned();
     }
     if let Some(out) = uniform_repeat(&chars) {

@@ -212,7 +212,7 @@ async function run() {
               engine_set_record_time_cmd:{record_time:args.enabled,presence_enabled:true},
               engine_set_presence_enabled_cmd:{record_time:true,presence_enabled:args.enabled},
               load_games_cmd: games,
-              app_info: { app_dir: "Fixture", version: "2.4.5" },
+              app_info: { app_dir: "Fixture", version: "2.4.6" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,

@@ -971,7 +971,8 @@ impl TextHookService {
             let prev_effective_cp = st.effective_codepage();
             let prev_delay = st.settings.flush_delay_ms;
             should_detach = !next.enabled && st.attached_pid.is_some();
-            let reformat = st.settings.merge_line_breaks != next.merge_line_breaks
+            let reformat = st.settings.dedup_repeated_chars != next.dedup_repeated_chars
+                || st.settings.merge_line_breaks != next.merge_line_breaks
                 || st.settings.remove_spaces != next.remove_spaces;
             st.settings = next.clone();
             let next_effective_cp = st.effective_codepage();
@@ -2126,6 +2127,62 @@ mod tests {
         assert_eq!(loaded.cn_ratio, 0.61);
         assert!(change(Some(ProgressMode::LocalScan), None).progress_mode_explicit);
         assert_eq!(store.load_hook_game_state("game", 936).0.progress_mode, ProgressMode::LocalScan);
+    }
+
+    #[test]
+    fn embed_redraw_is_cleaned_once_after_coalescing_for_all_outputs() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"),
+            dir.path().to_owned(),
+            TextHookSettings {
+                enabled: true,
+                auto_copy: true,
+                merge_line_breaks: true,
+                remove_spaces: true,
+                ..Default::default()
+            },
+        );
+        let key = ThreadKey { pid: 1, addr: 0x2188, ctx: 0, ctx2: 0 };
+        let chunks = ["「こちらへよ", " よよ\nうう", "ここそそ！！」」"];
+        for chunk in chunks {
+            svc.handle_worker_event(HostEvent::TextOutput {
+                pid: key.pid,
+                addr: key.addr,
+                ctx: key.ctx,
+                ctx2: key.ctx2,
+                hook_name: "EmbedKrkrZ".into(),
+                hook_code: "ENHVXN-8@2188".into(),
+                text: chunk.into(),
+            });
+        }
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "game".into();
+            st.selected_thread = Some(key);
+            st.epoch = Instant::now() - Duration::from_secs(3);
+        }
+        let mut copied = Vec::new();
+        svc.flush_due_chunks(|text| {
+            copied.push(text.to_owned());
+            Ok(())
+        });
+        let expected = "「こちらへようこそ！」";
+        let snap = svc.snapshot();
+        assert_eq!(copied, [expected]);
+        assert_eq!(snap.threads[0].last_text, expected);
+        assert_eq!(snap.analytics.total_chars_read, stats::count_jiten_chars(expected));
+        let raw = svc.update_settings(TextHookSettings {
+            dedup_repeated_chars: false,
+            ..snap.settings.clone()
+        });
+        assert_eq!(raw.threads[0].last_text, "「こちらへよよよううここそそ！！」」");
+        let restored = svc.update_settings(snap.settings);
+        assert_eq!(restored.threads[0].last_text, expected);
+        assert_eq!(restored.analytics.total_chars_read, snap.analytics.total_chars_read);
+        let history = svc.history_page(Some("game"), None, None).unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].text, expected);
     }
 
     #[test]

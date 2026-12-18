@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.6 - 2026-12-18
+
+- Fixed partial-line character duplication in Text Hook, including intermittent triple characters from EmbedKrkrZ in *D.C.5 Plus Happiness*. The filter works across spaces and line breaks with either cleanup setting on or off.
+
 ## 2.4.5 - 2026-12-18
 
 - Added on-demand LunaHook text capture, per-game hook profiles, persistent history, multi-line clipboard copying and reading statistics.

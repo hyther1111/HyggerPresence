@@ -141,7 +141,7 @@ const STATIC_UPDATE_PS1: &str = concat!(
 
 // ====================== VERSION COMPARISON ======================
 
-/// Split a version string (`"v2.4.5"`, `"2.4.4-rc1"`, etc.) into numeric components.
+/// Split a version string (`"v2.4.6"`, `"2.4.4-rc1"`, etc.) into numeric components.
 pub fn version_tuple(value: &str) -> Vec<u64> {
     let parts: Vec<u64> = NON_DIGIT_RE
         .split(value)

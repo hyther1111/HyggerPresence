@@ -77,7 +77,7 @@ Customize **Reading**, **Paused**, and **Idle** templates independently under **
 ### Text Hook (On-Demand LunaHook Runtime)
 - **Zero Bundled Injector DLLs:** `HyggerPresence.exe` ships clean without bundled injector DLLs. Official signed `LunaHook` runtime binaries (`LunaHost64.dll`, `LunaHook32.dll`, `LunaHook64.dll`, `LunaSubprocess32.exe`, `LunaSubprocess64.exe`) are downloaded on demand from official [`HIllya51/LunaTranslator`](https://github.com/HIllya51/LunaTranslator) releases into `%APPDATA%\HyggerPresence\hook\` when you enable Text Hook or install LunaHook in **Settings → Updates**.
 - **32-bit & 64-bit Support:** Automatically detects target visual novel architecture (`IsWow64Process2` / `IsWow64Process`) and routes injection to the matching 32-bit or 64-bit helper.
-- **Text cleanup in v2.4.5** — **Merge Line Breaks** joins wrapped dialogue. **Remove Spaces** removes padding and unwanted gaps. Both default to off and preserve a single separator between ASCII words. Change either in the Text Hook toolbar or **Text Cleaning & Clipboard**. The preview refreshes immediately and earlier history stays intact.
+- **Text cleanup in v2.4.6** — Under **Text Cleaning & Clipboard**, **Collapse repeated-character artifacts** can repair a duplicated part of a line even when a hook occasionally sends a character three times instead of twice. **Merge Line Breaks** and **Remove Spaces** work independently and default to off. Changing these settings refreshes the preview and leaves earlier history intact.
 - **Reading history** — Capture cleaned dialogue in per-game history, copy several lines at a time, and track reading progress. Repeated-character filtering and duplicate suppression help reduce redraw noise.
 - **Per-Game Remembered Hooks:** Automatically re-selects your preferred dialogue thread signature and re-applies custom H-codes next session.
 
@@ -115,7 +115,7 @@ npm install
 npm run tauri dev
 ```
 
-To build the standalone single-file executable (`outputs/v2.4.5/HyggerPresence.exe`):
+To build the standalone single-file executable (`outputs/v2.4.6/HyggerPresence.exe`):
 
 ```bash
 npm run build:release

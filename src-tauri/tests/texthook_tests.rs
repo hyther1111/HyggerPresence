@@ -1,4 +1,4 @@
-//! Comprehensive v2.4.5 Text Hook & i18n parity verification suite.
+//! Comprehensive v2.4.6 Text Hook & i18n parity verification suite.
 
 use hygger_presence_lib::backup::{create_backup_zip_in, restore_backup_zip_in};
 use hygger_presence_lib::stats::StatsStore;
@@ -207,6 +207,86 @@ fn test_repeated_character_dedup_and_duplicate_line_suppression() {
         dedup.process("こんにちは", &cfg),
         Some("こんにちは".to_string())
     );
+}
+
+#[test]
+fn embed_krkr_z_captures_and_clean_kirikiri_z_agree() {
+    let captures = [
+        (
+            "「それとも、プレレゼゼンントトをを無無下下ににすすするるっってていいううのの？？」」",
+            "「それとも、プレゼントを無下にするっていうの？」",
+        ),
+        (
+            "「そういうわわけけ、、どどううししてててもも納納得得ででききなないいなならら、、こここれれががアアタタシシかかららののククリリススママススププレレゼゼンントトっっててこここととににししてて♪♪」」",
+            "「そういうわけ、どうしても納得できないなら、これがアタシからのクリスマスプレゼントってことにして♪」",
+        ),
+    ];
+    for merge_line_breaks in [false, true] {
+        for remove_spaces in [false, true] {
+            let mut cfg = PipelineConfig {
+                merge_line_breaks,
+                remove_spaces,
+                ..Default::default()
+            };
+            for (raw, clean) in captures {
+                assert_eq!(clean_text_line(raw, &cfg), clean);
+                assert_eq!(clean_text_line(clean, &cfg), clean);
+            }
+            for (sep, enabled) in [(" ", remove_spaces), ("\n", merge_line_breaks)] {
+                let kept = if enabled { "" } else { sep };
+                for raw in ["前ここんん_ににちちはは後", "前ここん_んににちちはは後"] {
+                    assert_eq!(
+                        clean_text_line(&raw.replace('_', sep), &cfg),
+                        format!("前こん{kept}にちは後")
+                    );
+                }
+                for raw in ["いいいいこ_ことと", "いいいいこ_こことと"] {
+                    assert_eq!(
+                        clean_text_line(&raw.replace('_', sep), &cfg),
+                        format!("いいこ{kept}と")
+                    );
+                }
+            }
+            cfg.dedup_repeated_chars = false;
+            for (raw, _) in captures {
+                assert_eq!(clean_text_line(raw, &cfg), raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_redraws_preserve_natural_multiples() {
+    for k in [2, 3, 4, 8] {
+        let noisy: String = "こんにちは".chars().flat_map(|c| std::iter::repeat_n(c, k)).collect();
+        assert_eq!(collapse_repeated_chars(&noisy), "こんにちは");
+        assert_eq!(collapse_repeated_chars(&format!("前{noisy}後")), "前こんにちは後");
+    }
+    for (raw, clean) in [
+        ("ここんんににちちはは、元気？", "こんにちは、元気？"),
+        ("前ここんんにににちちはは後", "前こんにちは後"),
+        ("前こここんんんにににちちちははは後", "前こんにちは後"),
+        ("前いいいいこここととだだよよ………………後", "前いいことだよ………後"),
+        ("前ああ…………いいいいううええ後", "前あ……いいうえ後"),
+        ("いいいいこことと", "いいこと"),
+        ("いいいいここことと", "いいこと"),
+        ("前ここんんににちちははとせせかかいいでですす", "前こんにちはとせかいです"),
+    ] {
+        assert_eq!(collapse_repeated_chars(raw), clean, "{raw}");
+    }
+}
+
+#[test]
+fn natural_doubles_and_punctuation_are_not_redraws() {
+    for clean in [
+        "いいこと", "ここにある", "おおきい", "ままにする", "ちょっと待って",
+        "あっ、ちょっと待って", "……そうか", "ああああああ", "っっ", "「……ッ！」",
+        "ｗｗｗｗｗ", "ねぇねぇ", "balloon", "committee", "bookkeeper", "coffee",
+        "mississippi", "Hello world", "前ああいいああいい後", "……！！？？～～",
+        "ああいいああいい", "いい、いい、いい", "ああ、ええ、ああ",
+    ] {
+        assert_eq!(collapse_repeated_chars(clean), clean, "{clean}");
+    }
 }
 
 #[test]

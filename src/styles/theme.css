@@ -4850,7 +4850,7 @@ body.tray-popup-mode #root {
   border-radius: 999px;
 }
 
-/* ---------------- Text Hook Page (v2.4.5) ---------------- */
+/* ---------------- Text Hook Page ---------------- */
 .texthook-page {
   display: flex;
   flex-direction: column;
