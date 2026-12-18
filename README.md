@@ -75,16 +75,17 @@ Customize **Reading**, **Paused**, and **Idle** templates independently under **
 - **Screenshots:** Capture the active game window (or Magpie upscaled output) with a game-only hotkey, optional **Hide cursor** mode, auto-trim black bars, optional clipboard copy, and a built-in gallery organized by game.
 
 ### Text Hook (On-Demand LunaHook Runtime)
-- **Zero Bundled Injector DLLs:** `hygger-presence.exe` ships clean without bundled injector DLLs. Official signed `LunaHook` runtime binaries (`LunaHost64.dll`, `LunaHook32.dll`, `LunaHook64.dll`, `LunaSubprocess32.exe`, `LunaSubprocess64.exe`) are downloaded on demand from official [`HIllya51/LunaTranslator`](https://github.com/HIllya51/LunaTranslator) releases into `%APPDATA%\HyggerPresence\hook\` only when you click **Download / Enable Text Hook**.
+- **Zero Bundled Injector DLLs:** `hygger-presence.exe` ships clean without bundled injector DLLs. Official signed `LunaHook` runtime binaries (`LunaHost64.dll`, `LunaHook32.dll`, `LunaHook64.dll`, `LunaSubprocess32.exe`, `LunaSubprocess64.exe`) are downloaded on demand from official [`HIllya51/LunaTranslator`](https://github.com/HIllya51/LunaTranslator) releases into `%APPDATA%\HyggerPresence\hook\` when you enable Text Hook or install LunaHook in **Settings → Updates**.
 - **32-bit & 64-bit Support:** Automatically detects target visual novel architecture (`IsWow64Process2` / `IsWow64Process`) and routes injection to the matching 32-bit or 64-bit helper.
 - **Text cleanup in v2.4.5** — **Merge Line Breaks** joins wrapped dialogue. **Remove Spaces** removes padding and unwanted gaps. Both default to off and preserve a single separator between ASCII words. Change either in the Text Hook toolbar or **Text Cleaning & Clipboard**. The preview refreshes immediately and earlier history stays intact.
 - **Reading history** — Capture cleaned dialogue in per-game history, copy several lines at a time, and track reading progress. Repeated-character filtering and duplicate suppression help reduce redraw noise.
 - **Per-Game Remembered Hooks:** Automatically re-selects your preferred dialogue thread signature and re-applies custom H-codes next session.
 
 ### Optional tools and updates
-- Install [vn-wordcount](https://github.com/hyther1111/vn-wordcount) in **Settings → General** to scan supported games for a reading progress target. You can change the language or rescan from Game Details.
-- With startup update checks enabled, Hygger Presence checks installed tools for newer releases at most once every eight hours. Dismiss a reminder to mute that version of that tool. Downloads require your action.
-- **Check & Update** always checks immediately. Use **Settings → General** for vn-wordcount and **Text Hook** for LunaHook. Detach from a running game before updating LunaHook.
+- Install [vn-wordcount](https://github.com/hyther1111/vn-wordcount) in **Settings → Updates** to scan supported games for a reading progress target. You can change the language or rescan from Game Details.
+- **Settings → Updates** has separate startup checks and automatic installation for Hygger Presence, LunaHook, and vn-wordcount. Automatic installation is off by default. Enabling it also enables startup checks for that component. Optional tools require a first manual installation.
+- **Check now** bypasses the eight-hour startup cooldown for optional tools. **Dismiss** skips that release, including automatic installation. Choose **Clear skipped version** to restore reminders.
+- App updates are staged when no game is tracked and Text Hook is detached, then applied on exit. LunaHook waits for Text Hook to detach. vn-wordcount waits for scans to finish. If an update is deferred, use **Update now** when ready or wait for the next startup.
 
 ### Launchers, Themes & Languages
 - **Launchers:** Start games via Locale Emulator (auto-reads `LEConfig.xml`), GalFC, or custom commands.

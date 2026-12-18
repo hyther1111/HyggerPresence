@@ -2,6 +2,7 @@ import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useSta
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { preferences, type Component, type Preferences } from "./lib/updates";
 import { ToolBanner, ToolUpdates, useToolChecks } from "./components/ToolUpdates";
 import { Sidebar as SidebarView } from "./components/Sidebar";
 import { StatusBar as StatusBarView } from "./components/StatusBar";
@@ -30,7 +31,6 @@ import type {
   EngineStateSnapshot,
   GameEntry,
   NavIndex,
-  UpdateReleaseInfo,
 } from "./types";
 
 const Sidebar = memo(SidebarView);
@@ -63,7 +63,6 @@ export default function App() {
   const [maximized, setMaximized] = useState<boolean>(false);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
-  const tools = useToolChecks(!!appInfo && config.auto_check !== false);
   const [summary, setSummary] = useState<DataSummary>({ games: 0, sessions: 0 });
   const [games, setGames] = useState<GameEntry[]>([]);
   const [engineState, applyEngineState] = useState<EngineStateSnapshot | null>(null);
@@ -91,9 +90,8 @@ export default function App() {
   }, []);
   const [shotDir, setShotDir] = useState<string>("");
 
-  const [updateInfo, setUpdateInfo] = useState<UpdateReleaseInfo | null>(null);
-  const [updateHint, setUpdateHint] = useState<string>("");
-  const [pendingUpdate, setPendingUpdate] = useState<boolean>(false);
+  const [readyHint, setUpdateHint] = useState<string>("");
+  const [manualPending, setPendingUpdate] = useState<boolean>(false);
   const [flashMessage, setFlashMessage] = useState<string | null>(null);
 
   const flashTimerRef = useRef<number | null>(null);
@@ -137,6 +135,26 @@ export default function App() {
     );
   }, []);
 
+  const saveUpdate = useCallback((key: Component, patch: Partial<Preferences>) => {
+    const cfg = configRef.current;
+    const previous = preferences(cfg, key);
+    const value = { ...previous, ...patch };
+    const apply = (p: Preferences) => {
+      const current = configRef.current;
+      configRef.current = { ...current, updates: { ...current.updates, [key]: p } };
+      setConfig(configRef.current);
+    };
+    apply(value);
+    void invoke("update_config_section_cmd", { section: "updates", values: { [key]: value } })
+      .catch(() => {
+        if (configRef.current.updates?.[key] === value) apply(previous);
+        flashStatus(tr("Could not save update settings."));
+      });
+  }, [flashStatus, tr]);
+  const tools = useToolChecks(appInfo?.version, config, saveUpdate);
+  const pendingUpdate = manualPending || tools.info?.outcome === "scheduled";
+  const updateHint = readyHint || (pendingUpdate ? tr("Restart to install the update") : "");
+
   const syncTextHookSettings = useCallback((settings: NonNullable<AppConfig["texthook"]>) => {
     if (JSON.stringify(configRef.current.texthook) === JSON.stringify(settings)) return;
     configRef.current = { ...configRef.current, texthook: settings };
@@ -144,6 +162,7 @@ export default function App() {
   }, []);
 
   const persistConfig = useCallback(async (nextConfig: AppConfig) => {
+    nextConfig = { ...nextConfig, updates: configRef.current.updates };
     setConfig(nextConfig);
     configRef.current = nextConfig;
     try {
@@ -261,21 +280,7 @@ export default function App() {
     };
   }, [tr]);
 
-  // Quiet startup update check (2500ms) & VNDB auto-sync (3200ms) matching `hp2/ui.py:12259-12260`
   useEffect(() => {
-    const updateTimer = window.setTimeout(() => {
-      const cfg = configRef.current;
-      if (cfg.auto_check === false) return;
-      void invoke<UpdateReleaseInfo>("updater_check_cmd")
-        .then((info) => {
-          setUpdateInfo(info);
-          if (!info || info.status !== "ok" || !info.is_newer || !info.version) return;
-          if ((configRef.current.skip_version || "") === info.version) return;
-          setUpdateHint(`${tr("Update available")} ${info.version}`);
-        })
-        .catch(() => {});
-    }, 2500);
-
     const vndbTimer = window.setTimeout(() => {
       const vcfg = configRef.current.vndb || {};
       if (vcfg.enable_list_sync && vcfg.auto_sync_on_start && (vcfg.api_token || "").trim()) {
@@ -284,7 +289,6 @@ export default function App() {
     }, 3200);
 
     return () => {
-      window.clearTimeout(updateTimer);
       window.clearTimeout(vndbTimer);
     };
   }, [tr]);
@@ -436,6 +440,10 @@ export default function App() {
     [tr],
   );
 
+  useEffect(() => {
+    if (tools.info?.outcome === "scheduled") handlePendingUpdateReady(tools.info.version || "");
+  }, [tools.info, handlePendingUpdateReady]);
+
   const handleRestartForUpdate = useCallback(() => {
     setPendingUpdate(true);
     window.setTimeout(() => {
@@ -443,14 +451,18 @@ export default function App() {
     }, 150);
   }, []);
 
+  const openUpdates = useCallback(() => {
+    handleSelectTab(5);
+    settingsRef.current?.selectTab(4);
+  }, [handleSelectTab]);
+
   const handleClickUpdateHint = useCallback(() => {
     if (pendingUpdate) {
       void invoke("app_quit_cmd").catch(() => {});
     } else {
-      handleSelectTab(5);
-      settingsRef.current?.selectTab(4);
+      openUpdates();
     }
-  }, [handleSelectTab, pendingUpdate]);
+  }, [openUpdates, pendingUpdate]);
 
   const saveUi = useCallback(
     (patch: Record<string, unknown>) => {
@@ -494,11 +506,7 @@ export default function App() {
         onClickUpdateHint={handleClickUpdateHint}
       />
 
-      <ToolBanner open={() => {
-        handleSelectTab(5);
-        settingsRef.current?.selectTab(0);
-        requestAnimationFrame(() => document.getElementById("tool-settings")?.scrollIntoView({ block: "center" }));
-      }} onError={flashStatus} />
+      <ToolBanner open={openUpdates} />
 
       <div className="app-body">
         <Sidebar
@@ -569,6 +577,7 @@ export default function App() {
           {/* Page 4: Text Hook (v2.4.5 On-Demand LunaHook) */}
           <section className="page-panel page-panel-scroll" data-active={activeTab === 4 ? "true" : "false"}>
             <TextHookPage
+              openUpdates={openUpdates}
               configuredEnabled={!!config.texthook?.enabled}
               onSettings={syncTextHookSettings}
               active={refreshTab === 4}
@@ -581,7 +590,6 @@ export default function App() {
           <section className="page-panel" data-active={activeTab === 5 ? "true" : "false"}>
             <SettingsPage
               ref={settingsRef}
-              onOpenHook={() => handleSelectTab(4)}
               active={refreshTab === 5}
               config={config}
               appInfo={appInfo}
@@ -589,7 +597,6 @@ export default function App() {
               themeKey={themeKey}
               m3eSeed={m3eSeed}
               shotDir={shotDir}
-              updateInfo={updateInfo}
               onThemeChange={handleThemeChange}
               onSeedChange={handleSeedChange}
               onLanguageChange={handleLanguageChange}
@@ -598,7 +605,6 @@ export default function App() {
               onReloadData={handleReloadData}
               onApplyReloadResult={applyReloadResult}
               onSyncVndbNow={handleSyncVndbFromSettings}
-              onUpdateInfoChange={setUpdateInfo}
               onPendingUpdateReady={handlePendingUpdateReady}
               onRestartForUpdate={handleRestartForUpdate}
             />

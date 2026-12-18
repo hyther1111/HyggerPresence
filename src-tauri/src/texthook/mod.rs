@@ -1082,13 +1082,32 @@ impl TextHookService {
         paused
     }
 
+    pub(crate) fn runtime_busy(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.attached_pid.is_some() || st.attaching || st.installing
+    }
+
     /// Download and install the official LunaHook runtime on demand.
-    pub fn install_runtime<F>(self: &Arc<Self>, mut on_progress: F) -> Result<TextHookSnapshot, String>
+    pub fn install_runtime<F>(self: &Arc<Self>, on_progress: F) -> Result<TextHookSnapshot, String>
+    where
+        F: FnMut(InstallProgress),
+    {
+        self.install_checked(None, on_progress)
+    }
+
+    pub(crate) fn install_checked<F>(
+        self: &Arc<Self>,
+        expected: Option<&str>,
+        on_progress: F,
+    ) -> Result<TextHookSnapshot, String>
     where
         F: FnMut(InstallProgress),
     {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.attached_pid.is_some() || st.attaching {
+                return Err("hook".into());
+            }
             if st.installing {
                 return Err("LunaHook installation is already in progress".to_string());
             }
@@ -1096,17 +1115,15 @@ impl TextHookService {
             st.last_error.clear();
             st.error_code.clear();
         }
-        // Detach any running host worker so all files in `hook/` are unlocked for overwrite.
-        self.detach();
         self.notify_state();
 
-        let res = download_and_install_runtime(&self.hook_dir, |p| on_progress(p));
+        let res = download_and_install_runtime(&self.hook_dir, expected, on_progress);
         let fresh_status = inspect_runtime_in(&self.hook_dir);
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.installing = false;
             st.install_status = fresh_status;
-            if let Err(ref err) = res {
+            if let (Err(err), None) = (&res, expected) {
                 st.last_error = err.clone();
                 st.error_code = "install_failed".to_string();
             } else {
@@ -1120,6 +1137,11 @@ impl TextHookService {
 
     /// Cleanly detach and uninstall all LunaHook runtime binaries from `%APPDATA%\HyggerPresence\hook\`.
     pub fn uninstall_runtime(&self) -> Result<TextHookSnapshot, String> {
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.installing { return Err("hook".into()); }
+            st.installing = true;
+        }
         self.detach();
         // Give OS a brief moment to release DLL handles after child exit.
         std::thread::sleep(Duration::from_millis(80));
@@ -1127,6 +1149,7 @@ impl TextHookService {
         let fresh = inspect_runtime_in(&self.hook_dir);
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.installing = false;
             st.install_status = fresh;
             st.settings.enabled = false;
             st.last_error.clear();
@@ -1286,6 +1309,7 @@ impl TextHookService {
 
         let (codepage, flush_delay_ms) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.installing { return Err("LunaHook installation is already in progress".into()); }
             st.install_status = install_status;
             st.connected = false;
             st.attaching = true;
@@ -2015,7 +2039,7 @@ impl TextHookService {
             (
                 st.settings.enabled,
                 st.settings.auto_attach,
-                st.install_status.is_ready(),
+                st.install_status.is_ready() && !st.installing,
                 st.attached_pid,
                 st.auto_attached_key.clone(),
                 st.last_auto_attempt_pid,
@@ -2069,6 +2093,19 @@ impl TextHookService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updating_never_detaches_an_active_hook() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"), dir.path().to_owned(), TextHookSettings::default(),
+        );
+        svc.inner.lock().unwrap().attached_pid = Some(123);
+        assert!(svc.runtime_busy());
+        assert_eq!(svc.install_checked(Some("2"), |_| panic!()).unwrap_err(), "hook");
+        assert_eq!(svc.snapshot().attached_pid, Some(123));
+        assert!(!svc.snapshot().installing);
+    }
 
     #[test]
     fn progress_choice_persists_even_when_identical_to_default_and_can_return_to_auto() {

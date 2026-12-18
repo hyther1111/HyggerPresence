@@ -499,14 +499,25 @@ fn publish(dir: &Path, stage: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn install(dir: &Path) -> Result<Status, String> {
+pub(crate) fn scanning() -> bool {
+    !IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+pub(crate) fn auto_install(expected: &str) -> Result<(), String> {
+    install(&root()?, Some(expected)).map(|_| ())
+}
+
+fn install(dir: &Path, expected: Option<&str>) -> Result<Status, String> {
     let client = client()?;
     let (manifest, raw) = remote(&client)?;
     if !manifest.compatible() {
         return Err("Update Hygger Presence to use this release".into());
     }
+    if expected.is_some_and(|v| v != manifest.version) {
+        return Err("Release changed".into());
+    }
     let bundle = fetch(&client, BUNDLE_URL, 120, MAX_BUNDLE)?;
-    install_bundle(dir, &manifest, &raw, &bundle)
+    install_bundle(dir, &manifest, &raw, &bundle, expected)
 }
 
 fn install_bundle(
@@ -514,6 +525,7 @@ fn install_bundle(
     manifest: &Manifest,
     raw: &[u8],
     bundle: &[u8],
+    expected: Option<&str>,
 ) -> Result<Status, String> {
     check_path(dir)?;
     let staging = dir.join("_staging");
@@ -525,6 +537,9 @@ fn install_bundle(
         fs::write(stage.join(BUNDLE), bundle).map_err(err)?;
         if sha256_hex(bundle) != manifest.sha256 {
             return Err("vn-wordcount SHA-256 mismatch".into());
+        }
+        if scanning() {
+            return Err("scan".into());
         }
         let _lock = runtime_lock(dir)?;
         if status(dir)
@@ -541,6 +556,15 @@ fn install_bundle(
             return Err("vn-wordcount info does not match the release manifest".into());
         }
         fs::write(stage.join("manifest.json"), raw).map_err(err)?;
+        if let Some(tag) = expected {
+            let current = status(dir).version.unwrap_or_default();
+            if !crate::update_policy::still_allowed("wordcount", tag, &manifest.version, &current) {
+                return Err("Release changed".into());
+            }
+        }
+        if scanning() {
+            return Err("scan".into());
+        }
         publish(dir, stage)?;
         Ok(status(dir))
     })();
@@ -878,7 +902,8 @@ pub(crate) fn latest_version() -> Result<String, String> {
 }
 
 fn local_status(dir: &Path) -> Result<Status, String> {
-    let _lock = if dir.exists() {
+    // Scans prevent publication. Avoid waiting behind a long-running game scan.
+    let _lock = if dir.exists() && !scanning() {
         Some(runtime_lock(dir)?)
     } else {
         None
@@ -902,7 +927,12 @@ pub(crate) async fn wordcount_check_update() -> Result<Update, String> {
 
 #[tauri::command]
 pub(crate) async fn wordcount_install_or_update(app: AppHandle) -> Result<Status, String> {
-    let installed = worker(install).await?;
+    let installed = worker(|dir| {
+        if scanning() {
+            return Err("scan".into());
+        }
+        install(dir, None)
+    }).await?;
     let _ = app.emit("wordcount://updated", ());
     Ok(installed)
 }
@@ -1296,6 +1326,7 @@ mod tests {
             &Manifest::parse(&manifest()).unwrap(),
             &manifest(),
             b"wrong",
+            None,
         )
         .unwrap_err();
         assert!(error.contains("SHA-256"));
@@ -1450,7 +1481,7 @@ mod tests {
         let dir = root().unwrap();
         let (remote_manifest, _) = remote(&client().unwrap()).unwrap();
         println!("before: {:?}", compare(status(&dir), remote_manifest));
-        let installed = install(&dir).unwrap();
+        let installed = install(&dir, None).unwrap();
         println!("installed: {installed:?}");
         assert!(installed.installed);
         assert!(!dir.join("_staging").exists());

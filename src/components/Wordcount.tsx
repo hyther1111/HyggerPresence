@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
-import { ToolBadge, useToolUpdates } from "./ToolUpdates";
+import { useToolUpdates } from "./ToolUpdates";
 import { languageLabel, useWordcountRevision } from "../lib/reading";
 import type { CountLanguage } from "../types";
 import { fmtTr } from "../lib/format";
@@ -33,83 +33,6 @@ interface GameContext {
 
 const status = () => invoke<EngineStatus>("wordcount_get_status");
 const install = () => invoke<EngineStatus>("wordcount_install_or_update");
-
-export function WordcountSettings({ active, onOpenHook }: { active: boolean; onOpenHook: () => void }) {
-  const { notices, check, clear } = useToolUpdates();
-  const { tr } = useI18n();
-  const [engine, setEngine] = useState<EngineStatus>();
-  const [busy, setBusy] = useState("");
-  const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (!active) return;
-    let current = true;
-    void status().then(
-      (value) => { if (current) setEngine(value); },
-      (e) => { if (current) setError(String(e)); },
-    );
-    return () => { current = false; };
-  }, [active]);
-
-  const update = async () => {
-    setError("");
-    setMessage("");
-    try {
-      if (engine?.installed) {
-        setBusy("Checking…");
-        if (!await check("wordcount")) {
-          setMessage("Up to date");
-          return;
-        }
-      }
-      setBusy("Installing…");
-      setEngine(await install());
-      clear("wordcount");
-      setMessage("Installation complete");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  return (
-    <div id="tool-settings">
-      {notices.lunahook && (
-        <div className="card settings-field-group" style={{ marginTop: 14 }}>
-          <div className="row">
-            <span className="settings-label">LunaHook</span>
-            <ToolBadge tool="lunahook" />
-            <button type="button" className="btn" style={{ marginLeft: "auto" }} onClick={onOpenHook}>
-              {tr("Text Hook")} →
-            </button>
-          </div>
-        </div>
-      )}
-      <div className="card settings-field-group" style={{ marginTop: 14 }}>
-        <div className="row">
-          <span className="settings-label">{tr("VN Wordcount Engine")}</span>
-          {notices.wordcount ? <ToolBadge tool="wordcount" /> :
-            <span className="pill" title={engine?.exe_path}>
-              {engine?.installed ? [tr("Installed"), "v" + engine.version?.replace(/^v/i, "")].join(" · ")
-                : engine ? tr("Not installed") : tr(error ? "Error" : "Loading…")}
-            </span>}
-          {engine?.installed && <span className="sub">
-            {fmtTr(tr("%d supported engines"), engine.supported_engines_count)}
-          </span>}
-          <button type="button" className="btn" style={{ marginLeft: "auto" }}
-            disabled={!!busy || (!engine && !error)} onClick={() => void update()}>
-            {tr(busy || (engine?.installed ? "Check & Update" : "Install"))}
-          </button>
-        </div>
-        <div className="help">{tr("Once installed, scans each PC game on first launch. Rescan or select a language in Game Details.")}</div>
-        {message && <div role="status" className="sub">{tr(message)}</div>}
-        {error && <div role="alert" className="help selectable-text">{tr("Error")} · {tr(error)}</div>}
-      </div>
-    </div>
-  );
-}
 
 export function GameWordcount({ exe }: { exe: string }) {
   const { clear } = useToolUpdates();

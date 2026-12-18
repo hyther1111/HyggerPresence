@@ -16,6 +16,7 @@ pub mod stats;
 pub mod store;
 pub mod texthook;
 mod tool_updates;
+mod update_policy;
 pub mod tray;
 pub mod updater;
 pub mod vndb;
@@ -1578,8 +1579,11 @@ fn hotkey_set_cmd(spec: String, state: State<'_, AppState>) -> Result<(), String
 // ====================== UPDATER COMMANDS ======================
 
 #[tauri::command]
-async fn updater_check_cmd() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn updater_check_cmd(automatic: Option<bool>, app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if automatic == Some(true) && !update_policy::preferences("app").startup() {
+            return Ok(json!({"status":"disabled"}));
+        }
         let mut info = updater::latest_release(12)?;
         if info.get("status").and_then(Value::as_str) == Some("ok") {
             let ver = info
@@ -1599,6 +1603,9 @@ async fn updater_check_cmd() -> Result<Value, String> {
                     map.insert("exe_asset".to_string(), a);
                 }
             }
+        }
+        if automatic == Some(true) {
+            info["outcome"] = json!(update_policy::auto_app(&app.state::<AppState>(), &info));
         }
         Ok(info)
     })
@@ -2705,7 +2712,6 @@ pub fn run() {
             wordcount::wordcount_get_status,
             wordcount::wordcount_check_update,
             tool_updates::check_tool_update,
-            tool_updates::dismiss_tool_update,
             wordcount::wordcount_install_or_update,
             wordcount::wordcount_game_context,
             wordcount::wordcount_set_language,

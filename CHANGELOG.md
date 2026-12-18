@@ -5,7 +5,7 @@
 - Added on-demand LunaHook text capture, per-game hook profiles, persistent history, multi-line clipboard copying and reading statistics.
 - Added independent **Merge Line Breaks** and **Remove Spaces** controls. Both are off by default. Live previews refresh without changing earlier history or statistics.
 - Added optional vn-wordcount scans, language selection and reading progress targets.
-- Added quiet update reminders for installed LunaHook and vn-wordcount versions, with separate dismissals and manual updates.
+- Moved all three updaters to Settings → Updates, with independent startup checks, opt-in automatic installation, version skips, and localized status messages.
 - Changed the project license to GPL-3.0-or-later.
 
 ## 2.4.4 - 2026-12-15

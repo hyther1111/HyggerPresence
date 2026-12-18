@@ -10,7 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ContextMenu, type ContextMenuEntry } from "../components/ContextMenu";
 import { NumberInput } from "../components/NumberInput";
-import { WordcountSettings } from "../components/Wordcount";
+import { UpdateCards, useToolUpdates } from "../components/ToolUpdates";
 import {
   ColorPickerDialog,
   HotkeyDialog,
@@ -75,8 +75,6 @@ interface SettingsPageProps {
   themeKey: ThemeKey;
   m3eSeed: string;
   shotDir: string;
-  updateInfo: UpdateReleaseInfo | null;
-  onOpenHook: () => void;
   onThemeChange: (key: ThemeKey) => void;
   onSeedChange: (hex: string) => void;
   onLanguageChange: (code: string) => Promise<void>;
@@ -85,7 +83,6 @@ interface SettingsPageProps {
   onReloadData: () => Promise<DataSummary>;
   onApplyReloadResult: (res: ReloadDataResult) => Promise<DataSummary>;
   onSyncVndbNow: () => void;
-  onUpdateInfoChange: (info: UpdateReleaseInfo | null) => void;
   onPendingUpdateReady: (version: string) => void;
   onRestartForUpdate: () => void;
 }
@@ -163,8 +160,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     themeKey,
     m3eSeed,
     shotDir,
-    updateInfo,
-    onOpenHook,
     onThemeChange,
     onSeedChange,
     onLanguageChange,
@@ -173,7 +168,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     onReloadData,
     onApplyReloadResult,
     onSyncVndbNow,
-    onUpdateInfoChange,
     onPendingUpdateReady,
     onRestartForUpdate,
   },
@@ -259,8 +253,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   } | null>(null);
 
   // ---- Updates state ----
-  const [autoCheck, setAutoCheck] = useState(config.auto_check !== false);
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const { info: updateInfo, check, save, clear, config: updateConfig } = useToolUpdates();
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [updateNotes, setUpdateNotes] = useState("");
   const [updatePercent, setUpdatePercent] = useState<number | null>(null);
@@ -302,7 +295,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       setAutoFetchVndb(Boolean(cfg.auto_fetch_vndb));
       setTitleMode(cfg.library_title_mode === "romanized" ? "romanized" : "original");
       setIdleSeconds(clampIdle(cfg.idle_seconds));
-      setAutoCheck(cfg.auto_check !== false);
 
       setTemplates(buildTemplatesDraft(cfg));
       const p = cfg.presence || {};
@@ -420,17 +412,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       void unlistenP.then((u) => u()).catch(() => {});
     };
   }, [tr]);
-
-  // Sync update notes when updateInfo arrives from startup check
-  useEffect(() => {
-    if (!updateInfo) return;
-    if (updateInfo.status === "ok" && updateInfo.is_newer && updateInfo.version) {
-      const notes = (updateInfo.notes || "").slice(0, 400);
-      setUpdateNotes(
-        fmtTr(tr("Version %s is available."), updateInfo.version) + (notes ? `\n${notes}` : ""),
-      );
-    }
-  }, [updateInfo, tr]);
 
   useEffect(() => () => {
     if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
@@ -799,74 +780,30 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   };
 
   // ---- Updates helpers ----
-  const skippedVersion = config.skip_version || "";
-  const canUpdateNow = Boolean(updateInfo?.status === "ok" && updateInfo?.is_newer);
-
   const handleCheckUpdates = async () => {
-    setCheckingUpdates(true);
-    try {
-      const info = await invoke<UpdateReleaseInfo>("updater_check_cmd");
-      onUpdateInfoChange(info);
-      if (!info || info.status !== "ok") {
-        setUpdateNotes(tr("Could not check for updates."));
-        setDialog({
-          title: tr("Check Update"),
-          message: fmtTr(tr("Could not check for updates.\n%s"), info?.error || ""),
-        });
-        return;
-      }
-      if (!info.version) {
-        setUpdateNotes(tr("No releases found yet."));
-        return;
-      }
-      if (info.is_newer) {
-        const notes = (info.notes || "").slice(0, 400);
-        setUpdateNotes(
-          fmtTr(tr("Version %s is available."), info.version) + (notes ? `\n${notes}` : ""),
-        );
-        const alreadySkipped = skippedVersion === info.version;
-        setDialog({
-          title: tr("Update available"),
-          message:
-            fmtTr(tr("Version %s is available."), info.version) +
-            "\n\n" +
-            notes +
-            "\n\n" +
-            tr("Update now?"),
-          kind: "confirm",
-          confirmLabel: tr("Update now"),
-          cancelLabel: tr("Later"),
-          onConfirm: () => void handleInstallUpdate(info),
-          onCancel: () => {
-            if (!alreadySkipped && info.version) {
-              setDialog({
-                title: tr("Skip this version"),
-                message: fmtTr(tr("Stop telling me about %s?"), info.version),
-                kind: "confirm",
-                onConfirm: () => {
-                  void onPersistConfig({
-                    ...configRef.current,
-                    skip_version: info.version,
-                  });
-                },
-              });
-            }
-          },
-        });
-      } else {
-        setUpdateNotes(
-          fmtTr(tr("You are up to date (%s)."), appInfo?.version || "2.4.5"),
-        );
-      }
-    } catch (err) {
-      setUpdateNotes(tr("Could not check for updates."));
-      setDialog({
-        title: tr("Check Update"),
-        message: fmtTr(tr("Could not check for updates.\n%s"), String(err)),
-      });
-    } finally {
-      setCheckingUpdates(false);
-    }
+    setUpdateNotes("");
+    const info = await check("app");
+    if (!info?.is_newer || !info.version) return;
+    const version = info.version;
+    setDialog({
+      title: tr("Update available"),
+      message: [fmtTr(tr("Version %s is available."), version), (info.notes || "").slice(0, 400),
+        tr("Update now?")].filter(Boolean).join("\n\n"),
+      kind: "confirm",
+      confirmLabel: tr("Update now"),
+      cancelLabel: tr("Later"),
+      onConfirm: () => void handleInstallUpdate(info),
+      onCancel: () => {
+        if ((updateConfig.updates?.app?.skipped_version ?? updateConfig.skip_version) !== version) {
+          setDialog({
+            title: tr("Skip this version"),
+            message: fmtTr(tr("Stop telling me about %s?"), version),
+            kind: "confirm",
+            onConfirm: () => save("app", { skipped_version: version }),
+          });
+        }
+      },
+    });
   };
 
   const handleInstallUpdate = async (infoOverride?: UpdateReleaseInfo | null) => {
@@ -903,22 +840,19 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       if (!res.ok) {
         setUpdatePercent(null);
         setUpdateNotes(tr("Could not install the update."));
-        setDialog({ title: tr("Update"), message: res.message, kind: "warning" });
+        setDialog({ title: tr("Update"), message: tr("Could not install the update."), kind: "warning" });
         return;
       }
       setUpdatePercent(100);
+      clear("app");
       setUpdateReadyVersion(info.version || "");
     } catch (err) {
       setUpdatePercent(null);
       setUpdateNotes(tr("Could not install the update."));
-      setDialog({ title: tr("Update"), message: String(err), kind: "warning" });
+      setDialog({ title: tr("Update"), message: tr("Could not install the update."), kind: "warning" });
     } finally {
       setDownloadingUpdate(false);
     }
-  };
-
-  const handleClearSkip = async () => {
-    await onPersistConfig({ ...configRef.current, skip_version: "" });
   };
 
   // ---- Screenshots immediate section updates (`ScreenshotSettingsMixin`) ----
@@ -991,7 +925,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       debug_log: debugLog,
       close_to_tray: closeToTray,
       idle_seconds: clampIdle(idleSeconds),
-      auto_check: autoCheck,
       auto_fetch_vndb: autoFetchVndb,
       vndb: nextVndb,
       ratings: {
@@ -1304,7 +1237,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                 </div>
               </div>
 
-              <WordcountSettings active={active} onOpenHook={onOpenHook} />
 
               <div className="settings-field-group backup-section" style={{ marginTop: 20 }}>
                 <label className="settings-label">{tr("Backup & Restore")}</label>
@@ -2002,56 +1934,8 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
 
           {/* ============ TAB 4: UPDATES ============ */}
           {mainTab === 4 && (
-            <div className="settings-scroll-body">
-              <div>
-                {tr("Current version:")} {appInfo?.version || "2.4.5"}
-              </div>
-
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  className="checkbox"
-                  checked={autoCheck}
-                  onChange={(e) => setAutoCheck(e.target.checked)}
-                />
-                <span>{tr("Check for updates when the app starts")}</span>
-              </label>
-
-              <div className="help">
-                {fmtTr(tr("Skipped version: %s"), skippedVersion || tr("none"))}
-              </div>
-
-              <div className="row" style={{ gap: 8, marginTop: 4 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={checkingUpdates || downloadingUpdate}
-                  onClick={() => void handleCheckUpdates()}
-                >
-                  {checkingUpdates ? tr("Checking\u2026") : tr("Check now")}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!canUpdateNow || downloadingUpdate}
-                  title={tr("Becomes available when a newer release exists")}
-                  onClick={() => void handleInstallUpdate()}
-                >
-                  {tr("Update now")}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!skippedVersion || downloadingUpdate}
-                  title={tr(
-                    "You chose \u201cskip this version\u201d for a release. This forgets that, so you get told about it again.",
-                  )}
-                  onClick={() => void handleClearSkip()}
-                >
-                  {tr("Clear skipped version")}
-                </button>
-              </div>
-
+            <UpdateCards checkApp={handleCheckUpdates} installApp={() => void handleInstallUpdate()}
+              downloading={downloadingUpdate}>
               {updateNotes && (
                 <div className="help selectable-text" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
                   {updateNotes}
@@ -2071,12 +1955,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                 </div>
               )}
 
-              <div className="help" style={{ marginTop: 6 }}>
-                {tr(
-                  "Updating replaces this .exe in place; games.json, config.json and stats.db are kept.",
-                )}
-              </div>
-            </div>
+            </UpdateCards>
           )}
 
           {/* ============ TAB 5: SCREENSHOTS ============ */}

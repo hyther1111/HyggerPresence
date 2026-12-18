@@ -49,6 +49,13 @@ async function run() {
         ui: {},
         vndb: { api_token: "fixture", enable_search: true },
       };
+      const auto = tools && location.search === "?auto";
+      if (auto) config.updates = {
+        app: {check_on_startup:false, auto_update:true},
+        lunahook: {check_on_startup:false, auto_update:false},
+        wordcount: {check_on_startup:false, auto_update:true},
+      };
+      let scanner = { installed: true, version: "0.1.4", supported_engines_count: 26 };
       const titles = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota"];
       if (profile) while (titles.length < 160) titles.push("Fixture " + titles.length);
       const games = titles.map((title, i) => ({
@@ -135,12 +142,21 @@ async function run() {
             return args.handler;
           }
           if (cmd === "plugin:event|unlisten") listeners[args.event]?.delete(args.eventId);
+          if (!tools && cmd === "wordcount_get_status") return {installed:false, version:null, supported_engines_count:0};
+          if (cmd === "texthook_refresh_status_cmd") return structuredClone(hook.install_status);
           if (tools) {
+            if (auto && cmd === "updater_check_cmd")
+              return {status:"ok",version:"3.0.0",is_newer:true,outcome:"game"};
+            if (auto && cmd === "check_tool_update" && args.tool === "wordcount") {
+              scanner = {installed:true, version:"0.1.5", supported_engines_count:29};
+              return {current:"0.1.4", latest:"0.1.5", outcome:"installed"};
+            }
             if (cmd === "check_tool_update") return args.tool === "wordcount"
               ? { current: "0.1.4", latest: "v0.1.5", dismissed: false }
               : { current: "1", latest: "v2", dismissed: false };
+            if (cmd === "wordcount_install_or_update") scanner.version = "0.1.5";
             if (cmd === "wordcount_get_status" || cmd === "wordcount_install_or_update")
-              return { installed: true, version: cmd === "wordcount_get_status" ? "0.1.4" : "0.1.5", supported_engines_count: 26 };
+              return structuredClone(scanner);
             if (cmd === "texthook_update_settings_cmd") hook.settings = args.settings;
             if (cmd === "texthook_install_runtime_cmd") hook.install_status.version = "v2";
             if (["texthook_state_cmd", "texthook_update_settings_cmd", "texthook_install_runtime_cmd"].includes(cmd))
@@ -180,7 +196,7 @@ async function run() {
               bangumi, egs: { egs_median: "79", egs_average: "78" },
             }[args.site];
           }
-          if (cmd === "update_config_section_cmd") Object.assign(config.ui, args.values);
+          if (cmd === "update_config_section_cmd") Object.assign(config[args.section] ??= {}, args.values);
           if (cmd === "stats_sessions_cmd")
             return history
               .filter((r) => !args.title || args.title === r.title)
@@ -264,18 +280,37 @@ async function run() {
     };
     await el(".library-table tbody tr").first().waitFor();
     if (process.env.HYGGER_TOOLS_TEST) {
-      await el(".tool-count").filter({ hasText: "2" }).waitFor({timeout: 8000});
+      const badge = n => el(".tool-count").filter({ hasText: String(n) }).waitFor({timeout: 8000});
+      const card = key => el('[data-component="' + key + '"]');
+      const button = (key, name) => card(key).getByRole("button", {name, exact:true});
+      await badge(3);
       assert.equal((await calls("check_tool_update")).filter(x => !x.manual).length, 2);
       await click("Dismiss LunaHook v2");
-      await el(".tool-count").filter({ hasText: "1" }).waitFor();
-      assert.deepEqual(await calls("dismiss_tool_update"), [{tool: "lunahook", version: "v2"}]);
+      await badge(2);
+      assert.equal((await calls("update_config_section_cmd")).at(-1).values.lunahook.skipped_version, "v2");
       await click("Open Settings");
-      await el("#tool-settings .tool-badge").filter({hasText: "0.1.4 → v0.1.5"}).waitFor();
+      await el('#tool-settings .tool-badge').filter({hasText: "0.1.4 → v0.1.5"}).waitFor();
+      assert.equal(await el(".settings-tabs-host [aria-selected=true]").first().innerText(), "Updates");
+      assert.equal(await el("#tool-settings input[type=checkbox]").count(), 6);
+      await button("lunahook", "Clear skipped version").click();
+      await badge(3);
       await save("tool-settings");
-      await click("Check & Update");
-      await el(".tool-banner").waitFor({state: "detached"});
-      assert.equal(await el(".tool-count").count(), 0);
-      await click("Text Hook →");
+      for (const key of ["app","lunahook","wordcount"]) {
+        const boxes = card(key).getByRole("checkbox");
+        await boxes.first().uncheck();
+        await boxes.last().check();
+        assert.deepEqual((await calls("update_config_section_cmd")).at(-1).values[key],
+          {check_on_startup:false,auto_update:true,skipped_version:""});
+      }
+      await click("Dismiss Hygger Presence 3.0.0");
+      await badge(2);
+      await button("wordcount", "Check now").click();
+      await button("wordcount", "Update now").click();
+      await badge(1);
+      assert.ok(await button("wordcount", "Update now").isDisabled());
+      await tab(0);
+      assert.equal(await el("#tool-settings").count(), 0);
+      await nav(4);
       await el(".texthook-subbar").waitFor();
       const toggle = (name) => p.getByRole("checkbox", {name, exact: true});
       await toggle("Merge Line Breaks").first().check();
@@ -287,11 +322,25 @@ async function run() {
       assert.equal(settings.merge_line_breaks, false);
       assert.equal(settings.remove_spaces, true);
       await save("tool-hook");
-      await click("Check & Update");
-      await el(".texthook-title-group .tool-badge").waitFor({state:"detached"});
+      assert.equal(await p.getByText("Check & Update", {exact:true}).count(), 0);
+      await el(".hook-version").click();
+      await button("lunahook","Check now").click();
+      await button("lunahook","Update now").click();
+      await el(".tool-banner").waitFor({state:"detached"});
+      assert.equal(await el(".tool-count").count(), 0);
       assert.deepEqual((await calls("check_tool_update")).filter(x => x.manual).map(x => x.tool), ["wordcount", "lunahook"]);
       assert.equal((await calls("texthook_install_runtime_cmd")).length, 1);
       await check("tool updates and cleanup");
+      await p.goto("http://localhost/?auto");
+      await badge(1);
+      await click("Open Settings");
+      await card("app").getByText("Update deferred while a game is being tracked.").waitFor();
+      await card("wordcount").getByText("29 supported engines").waitFor({timeout:6000});
+      assert.ok(await button("wordcount","Update now").isDisabled());
+      assert.deepEqual(await calls("check_tool_update"), [{tool:"wordcount", manual:false}]);
+      assert.deepEqual(await calls("updater_check_cmd"), [{automatic:true}]);
+      await badge(1);
+      await check("auto-install and deferral");
       console.log("PASS tool reminders, per-version dismissal, manual updates and synchronized cleanup toggles");
       return;
     }
@@ -602,6 +651,12 @@ async function run() {
         for (let i = 0; i < 6; i++) {
           await tab(i);
           await check("Settings " + i);
+          if (i === 4) {
+            const card = el('[data-component="wordcount"]');
+            await card.getByText(locales[lang]["Not installed"], {exact:true}).waitFor();
+            assert.ok(await card.getByRole("button", {name: locales[lang]["Install now"], exact:true}).isEnabled());
+            assert.equal(await el("#tool-settings .update-card").count(), 3);
+          }
           if (theme === "m3e_dark" && lang === "en") await save("settings" + i);
           if (i === 1)
             for (let j = 0; j < 5; j++) {
@@ -768,8 +823,8 @@ async function run() {
     await tab(2);await click("Verify");assert.equal((await calls("vndb_verify_token_cmd")).length,1);
     await tab(3);await el(".settings-launchers-body").getByText("Add…",{exact:true}).click();await el(".context-menu").getByText("Custom command…").click();
     await el(".modal-dialog").last().waitFor();await click("Cancel");
-    await tab(4);await click("Check now");await click("Later");await click("Yes");
-    assert.equal((await calls("save_config_cmd")).at(-1).config.skip_version,"3.0.0");
+    await tab(4);await el('[data-component="app"]').getByText("Check now").click();await click("Later");await click("Yes");
+    assert.equal((await calls("update_config_section_cmd")).at(-1).values.app.skipped_version,"3.0.0");
     await tab(5);await click("Set…");await p.keyboard.press("Control+F9");await p.waitForTimeout(100);
     await el(".modal-dialog").getByRole("button",{name:"Save",exact:true}).click();
     assert.match((await calls("hotkey_set_cmd")).at(-1).spec,/F9/i);

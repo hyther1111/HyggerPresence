@@ -551,6 +551,7 @@ pub(crate) fn latest_version() -> Result<String, String> {
 /// install the 5 signed LunaHook runtime binaries into `hook_dir`.
 pub fn download_and_install_runtime(
     hook_dir: &Path,
+    expected: Option<&str>,
     mut on_progress: impl FnMut(InstallProgress),
 ) -> Result<RuntimeManifest, String> {
     fs::create_dir_all(hook_dir)
@@ -573,6 +574,11 @@ pub fn download_and_install_runtime(
         .map_err(|e| format!("HTTP client init failed: {e}"))?;
 
     let (version, asset) = latest_runtime(&client)?;
+    let allowed = || expected.is_none_or(|tag| {
+        matches!(inspect_runtime_in(hook_dir), RuntimeInstallStatus::Installed { version: current, .. }
+            if crate::update_policy::still_allowed("lunahook", tag, &version, &current))
+    });
+    if !allowed() { return Err("Release changed".into()); }
     let asset_name = asset.name.clone();
     let expected_size = asset.size;
     debug_log(&format!(
@@ -629,6 +635,10 @@ pub fn download_and_install_runtime(
     }
     drop(out);
 
+    if !allowed() {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err("Release changed".into());
+    }
     let res = extract_lunahook_from_zip(
         &tmp_zip,
         hook_dir,

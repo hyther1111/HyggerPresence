@@ -20,6 +20,7 @@ import type {
 } from "../types";
 
 interface TextHookPageProps {
+  openUpdates: () => void;
   configuredEnabled: boolean;
   onSettings: (settings: TextHookConfig) => void;
   active: boolean;
@@ -104,10 +105,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function TextHookPage({ active, engineState, flash, configuredEnabled, onSettings }: TextHookPageProps) {
+export function TextHookPage({ openUpdates, active, engineState, flash, configuredEnabled, onSettings }: TextHookPageProps) {
   const { tr } = useI18n();
 
-  const { notices, check, clear } = useToolUpdates();
+  const { pending, clear, local } = useToolUpdates();
   const [snap, setSnap] = useState<TextHookSnapshot | null>(null);
   const [history, setHistory] = useState<TextHookHistoryEntry[]>([]);
   const [historyHasMore, setHistoryHasMore] = useState<boolean>(false);
@@ -234,6 +235,16 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
     if (!snap && (configuredEnabled || active)) void loadInitial();
   }, [active, configuredEnabled, snap, loadInitial]);
 
+  // When Text Hook is disabled its event listeners sleep off-page.
+  useEffect(() => {
+    if (!active || !local.lunahook) return;
+    let current = true;
+    void invoke<TextHookSnapshot>("texthook_state_cmd").then(s => {
+      if (current && s) setSnap(s);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [active, local.lunahook]);
+
   useEffect(() => {
     if (!listenForHook) return;
     let alive = true;
@@ -242,6 +253,7 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
       listen<TextHookSnapshot>("texthook://state", (event) => {
         if (!alive || !event.payload) return;
         setSnap(event.payload);
+        if (!event.payload.installing) setProgress(null);
         onSettings(event.payload.settings);
         if (
           event.payload.analytics &&
@@ -429,10 +441,10 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
         });
         setSnap(updated);
       } catch (err) {
-        flash(String(err), 3.0);
+        flash(tr("Could not save Text Hook settings."), 3.0);
       }
     },
-    [settings, flash],
+    [settings, flash, tr],
   );
 
   const cleanupToggles = (className: string) =>
@@ -484,28 +496,13 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
         flash(tr("LunaHook runtime installed"), 2.5);
       } catch (err) {
         setProgress(null);
-        flash(String(err), 4.0);
+        flash(tr("Could not install the update."), 4.0);
       } finally {
         setBusy(false);
       }
     },
     [flash, tr, clear],
   );
-
-  const checkRuntime = async () => {
-    setBusy(true);
-    try {
-      if (await check("lunahook")) {
-        await handleInstallRuntime(false);
-      } else {
-        flash(tr("Up to date"), 2.5);
-      }
-    } catch (err) {
-      flash(tr(String(err)), 4);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleUninstallRuntime = useCallback(async () => {
     setBusy(true);
@@ -515,8 +512,8 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
       setSnap(updated);
       clear("lunahook");
       flash(tr("LunaHook runtime uninstalled"), 2.5);
-    } catch (err) {
-      flash(String(err), 4.0);
+    } catch {
+      flash(tr("Could not uninstall LunaHook."), 4.0);
     } finally {
       setBusy(false);
     }
@@ -833,10 +830,10 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
               <span className="th-meta-chip">PID {snap.attached_pid}</span>
             )}
             {isInstalled && installStatus.status === "installed" && (
-              <>
-                <span className="th-meta-chip">LunaHook {notices.lunahook ? "" : installStatus.version}</span>
-                <ToolBadge tool="lunahook" />
-              </>
+              <button type="button" className="th-meta-chip hook-version" onClick={openUpdates}
+                title={tr("Open update settings")}>
+                {tr("LunaHook")} {pending.includes("lunahook") ? <ToolBadge tool="lunahook" /> : installStatus.version}
+              </button>
             )}
           </div>
 
@@ -902,11 +899,6 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
         {isInstalled && (
           <div className="texthook-subbar">
             {cleanupToggles("th-inline-toggle")}
-            <button type="button" className="btn" disabled={busy || isInstalling || isAttached || isAttaching}
-              title={isAttached || isAttaching ? tr("Detach before updating LunaHook") : undefined}
-              onClick={() => void checkRuntime()}>
-              {tr("Check & Update")}
-            </button>
             {isAttached ? (
               <>
                 <span className="th-subbar-item">
@@ -949,7 +941,7 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
               />
             </div>
             <div className="th-progress-label">
-              {progress?.message || tr("Installing LunaHook runtime…")}
+              {tr("Installing LunaHook runtime…")} {progress && progress.percent + "%"}
             </div>
           </div>
         )}
@@ -974,7 +966,7 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
                   ? tr("Antivirus or permission block detected")
                   : tr("Text Hook error")}
               </div>
-              {snap?.last_error && <div className="th-alert-msg">{snap.last_error}</div>}
+              {snap?.last_error && <div className="th-alert-msg">{snap.error_code === "install_failed" ? tr("Could not install the update.") : tr(snap.last_error)}</div>}
               {showAvWarning && (
                 <div className="th-alert-help">
                   {tr(
@@ -987,14 +979,14 @@ export function TextHookPage({ active, engineState, flash, configuredEnabled, on
               <button type="button" className="btn" onClick={() => void handleOpenHookFolder()}>
                 {tr("Open hook folder")}
               </button>
-              <button
+              {!isInstalled && <button
                 type="button"
                 className="btn btn-primary"
                 disabled={busy || isInstalling}
                 onClick={() => void handleInstallRuntime(settings.enabled)}
               >
                 {tr("Re-download / Repair")}
-              </button>
+              </button>}
             </div>
           </div>
         )}

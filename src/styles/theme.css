@@ -258,6 +258,27 @@ textarea:focus,
   text-decoration: underline;
 }
 
+.update-card {
+  flex: none;
+  padding: 14px;
+}
+
+.update-card .row, .tool-banner {
+  flex-wrap: wrap;
+}
+
+.update-card .row {
+  gap: 8px 16px;
+}
+
+.hook-version {
+  cursor: pointer;
+}
+
+.hook-version:hover {
+  text-decoration: underline;
+}
+
 .tool-banner {
   flex: none;
   justify-content: center;

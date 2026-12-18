@@ -286,6 +286,12 @@ fn shallow_merge_over(defaults: &Value, overlay: Option<&Value>) -> Value {
 /// Load `config.json` from `path` with all legacy migrations and default filling.
 /// Exact 1:1 port of `hp2/store.py:load_config()`.
 pub fn load_config_from(path: &Path) -> Value {
+    let mut cfg = load_config_base(path);
+    cfg["updates"] = crate::update_policy::migrate(&cfg, path.parent().unwrap_or(Path::new("")));
+    cfg
+}
+
+fn load_config_base(path: &Path) -> Value {
     let defaults = default_config();
     if !path.exists() {
         return defaults;

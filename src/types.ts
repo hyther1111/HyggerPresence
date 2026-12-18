@@ -360,6 +360,7 @@ export interface AppConfig {
   library_title_mode?: "original" | "romanized";
   debug_log?: boolean;
   close_to_tray?: boolean;
+  updates?: Partial<Record<import("./lib/updates").Component, Partial<import("./lib/updates").Preferences>>>;
   auto_check?: boolean;
   auto_fetch_vndb?: boolean;
   skip_version?: string;
@@ -378,6 +379,7 @@ export interface AppConfig {
 }
 
 export interface UpdateReleaseInfo {
+  outcome?: import("./lib/updates").Outcome;
   status?: string;
   version?: string;
   notes?: string;
