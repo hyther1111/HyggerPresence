@@ -447,15 +447,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
     [settings, flash, tr],
   );
 
-  const cleanupToggles = (className: string) =>
-    (["merge_line_breaks", "remove_spaces"] as const).map((field) => (
-      <label key={field} className={className}>
-        <input type="checkbox" checked={settings[field] ?? false}
-          onChange={(e) => void saveSettings({ [field]: e.target.checked })} />
-        <span>{tr(field === "merge_line_breaks" ? "Merge Line Breaks" : "Remove Spaces")}</span>
-      </label>
-    ));
-
   const handleChangeCodepage = useCallback(
     async (codepage: number) => {
       try {
@@ -830,7 +821,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
               <span className="th-meta-chip">PID {snap.attached_pid}</span>
             )}
             {isInstalled && installStatus.status === "installed" && (
-              <button type="button" className="th-meta-chip hook-version" onClick={openUpdates}
+              <button type="button" className="th-badge hook-version" onClick={openUpdates}
                 title={tr("Open update settings")}>
                 {tr("LunaHook")} {pending.includes("lunahook") ? <ToolBadge tool="lunahook" /> : installStatus.version}
               </button>
@@ -898,7 +889,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
         {/* Active target / thread summary bar */}
         {isInstalled && (
           <div className="texthook-subbar">
-            {cleanupToggles("th-inline-toggle")}
             {isAttached ? (
               <>
                 <span className="th-subbar-item">
@@ -1355,7 +1345,16 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
               </div>
 
               <div className="th-settings-grid">
-                {cleanupToggles("th-check-row")}
+                {(["merge_line_breaks", "remove_spaces"] as const).map((field) => (
+                  <label key={field} className="th-check-row">
+                    <input
+                      type="checkbox"
+                      checked={settings[field] ?? false}
+                      onChange={(e) => void saveSettings({ [field]: e.target.checked })}
+                    />
+                    <span>{tr(field === "merge_line_breaks" ? "Merge Line Breaks" : "Remove Spaces")}</span>
+                  </label>
+                ))}
                 <label className="th-check-row">
                   <input
                     type="checkbox"

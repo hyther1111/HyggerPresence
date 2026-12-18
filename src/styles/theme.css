@@ -271,14 +271,6 @@ textarea:focus,
   gap: 8px 16px;
 }
 
-.hook-version {
-  cursor: pointer;
-}
-
-.hook-version:hover {
-  text-decoration: underline;
-}
-
 .tool-banner {
   flex: none;
   justify-content: center;
@@ -4906,6 +4898,24 @@ body.tray-popup-mode #root {
   border: 1px solid var(--border);
   background: var(--surface2);
   color: var(--subtext);
+}
+
+.hook-version {
+  appearance: none;
+  font-family: inherit;
+  line-height: inherit;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.hook-version:hover {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface2));
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+
+.hook-version:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .th-badge-ok {

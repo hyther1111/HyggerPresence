@@ -312,24 +312,58 @@ async function run() {
       assert.equal(await el("#tool-settings").count(), 0);
       await nav(4);
       await el(".texthook-subbar").waitFor();
-      const toggle = (name) => p.getByRole("checkbox", {name, exact: true});
-      await toggle("Merge Line Breaks").first().check();
-      assert.ok(await toggle("Merge Line Breaks").last().isChecked());
-      await toggle("Remove Spaces").last().check();
-      assert.ok(await toggle("Remove Spaces").first().isChecked());
-      await toggle("Merge Line Breaks").first().uncheck();
+      const header = el(".texthook-header-card");
+      const cleaning = el(".texthook-settings-card").filter({hasText: "Text Cleaning & Clipboard"});
+      const toggle = (name) => cleaning.getByRole("checkbox", {name, exact: true});
+      for (const name of ["Merge Line Breaks", "Remove Spaces"]) {
+        assert.equal(await header.getByText(name, {exact: true}).count(), 0);
+        assert.equal(await p.getByRole("checkbox", {name, exact: true, includeHidden: true}).count(), 1);
+        assert.ok(!(await toggle(name).isChecked()));
+        await toggle(name).check();
+        assert.ok(await toggle(name).isChecked());
+      }
+      assert.equal(await header.locator(".texthook-subbar > :first-child.th-subbar-muted").count(), 1);
+      await toggle("Merge Line Breaks").uncheck();
       const {settings} = (await calls("texthook_update_settings_cmd")).at(-1);
       assert.equal(settings.merge_line_breaks, false);
       assert.equal(settings.remove_spaces, true);
       await save("tool-hook");
       assert.equal(await p.getByText("Check & Update", {exact:true}).count(), 0);
-      await el(".hook-version").click();
+      const version = header.locator(".hook-version");
+      await version.locator(".tool-badge").filter({hasText: "1 → v2"}).waitFor();
+      await header.scrollIntoViewIfNeeded();
+      await save("hook-update-pending");
+      await version.click();
+      assert.equal(await el(".settings-tabs-host [aria-selected=true]").first().innerText(), "Updates");
       await button("lunahook","Check now").click();
       await button("lunahook","Update now").click();
       await el(".tool-banner").waitFor({state:"detached"});
       assert.equal(await el(".tool-count").count(), 0);
       assert.deepEqual((await calls("check_tool_update")).filter(x => x.manual).map(x => x.tool), ["wordcount", "lunahook"]);
       assert.equal((await calls("texthook_install_runtime_cmd")).length, 1);
+      await nav(4);
+      await version.filter({hasText: "LunaHook v2"}).waitFor();
+      assert.ok(await toggle("Remove Spaces").isChecked());
+      assert.ok(!(await toggle("Merge Line Breaks").isChecked()));
+      const pillStyle = (pill) => pill.evaluate(e => {
+        const s = getComputedStyle(e);
+        return [s.border, s.borderRadius, s.backgroundColor, s.fontFamily, s.fontSize, s.fontWeight, s.padding, s.height];
+      });
+      await header.scrollIntoViewIfNeeded();
+      await p.mouse.move(0, 0);
+      assert.equal(await version.evaluate(e => getComputedStyle(e).appearance), "none");
+      assert.deepEqual(await pillStyle(version), await pillStyle(header.locator(".th-badge-idle")));
+      await save("hook-idle");
+      const background = () => version.evaluate(e => getComputedStyle(e).backgroundColor);
+      const idleBackground = await background();
+      await version.hover();
+      assert.notEqual(await background(), idleBackground);
+      await version.focus();
+      await p.keyboard.press("Tab");
+      await p.keyboard.press("Shift+Tab");
+      assert.ok(await version.evaluate(e => e.matches(":focus-visible") && getComputedStyle(e).outlineStyle === "solid"));
+      await p.keyboard.press("Enter");
+      await card("lunahook").waitFor();
       await check("tool updates and cleanup");
       await p.goto("http://localhost/?auto");
       await badge(1);
@@ -341,7 +375,7 @@ async function run() {
       assert.deepEqual(await calls("updater_check_cmd"), [{automatic:true}]);
       await badge(1);
       await check("auto-install and deferral");
-      console.log("PASS tool reminders, per-version dismissal, manual updates and synchronized cleanup toggles");
+      console.log("PASS tool reminders, dismissal, updates, version pill and panel-only cleanup toggles");
       return;
     }
     if (process.env.HYGGER_RATINGS_TEST) {
