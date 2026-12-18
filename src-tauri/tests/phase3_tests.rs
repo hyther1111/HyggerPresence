@@ -15,8 +15,12 @@ use hygger_presence_lib::screenshot::{
     cached_thumb_in, sanitise, thumb_cache_key, trim_bars, RgbaFrame, ScreenRect, ScreenshotStore,
     FOLDER_FALLBACK,
 };
+use hygger_presence_lib::texthook::installer::sha256_hex;
 use hygger_presence_lib::updater::{
-    is_newer, pick_exe, update_script_with_pid, validate_downloaded_exe, version_tuple,
+    build_update_command, is_newer, parse_sha256_digest, pick_exe, safe_update_temp_path,
+    updater_script_bytes, updater_script_source, validate_asset_name, validate_downloaded_exe,
+    validate_github_release_url, validate_updater_path, verify_optional_digest, version_tuple,
+    PendingUpdateStore, VerifiedDownload, VerifiedReleaseAsset, SAFE_UPDATE_TEMP_FILENAME,
 };
 use hygger_presence_lib::vndb::{
     cover_bytes_from_disk_in, cover_bytes_to_disk_in, extract_vn_info, fmt_rating, fmt_user_vote,
@@ -527,21 +531,93 @@ fn test_updater_version_pick_exe_validation_and_script() {
     assert!(!is_newer("2.4.4", "2.4.4"));
     assert!(!is_newer("2.4.3", "2.4.4"));
 
-    // pick_exe prefers asset containing "hygger"
+    // 1. HTTPS & GitHub host allowlist
+    for valid_url in [
+        "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+        "https://api.github.com/repos/hyther1111/HyggerPresence/releases/latest",
+        "https://objects.githubusercontent.com/github-production-release-asset/12345/HyggerPresence.exe",
+        "https://release-assets.githubusercontent.com/github-production-release-asset/12345/HyggerPresence.exe",
+    ] {
+        assert!(
+            validate_github_release_url(valid_url).is_ok(),
+            "expected allowed URL: {valid_url}"
+        );
+    }
+    for bad_url in [
+        "http://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+        "https://evil.com/HyggerPresence.exe",
+        "https://github.com.evil.com/HyggerPresence.exe",
+        "https://evil-github.com/HyggerPresence.exe",
+        "https://sub.objects.githubusercontent.com/HyggerPresence.exe",
+        "https://user:pass@github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+        "https://github.com:8443/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+        "file:///C:/Temp/HyggerPresence.exe",
+        "",
+    ] {
+        assert!(
+            validate_github_release_url(bad_url).is_err(),
+            "expected rejected URL: {bad_url}"
+        );
+    }
+
+    // 2. pick_exe prefers HyggerPresence.exe, rejects installer/setup .exes & unsafe names/URLs
     let release = json!({
+        "version": "2.4.5",
+        "tag": "v2.4.5",
         "assets": [
-            {"name": "checksums.txt", "browser_download_url": "https://example/c.txt"},
-            {"name": "setup.exe", "browser_download_url": "https://example/setup.exe"},
-            {"name": "HyggerPresence-2.4.5.exe", "browser_download_url": "https://example/hp.exe"}
+            {
+                "name": "Hygger-Presence_2.4.5_x64-setup.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/Hygger-Presence_2.4.5_x64-setup.exe"
+            },
+            {
+                "name": "hygger-presence.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/hygger-presence.exe"
+            },
+            {
+                "name": "HyggerPresence.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe"
+            }
         ]
     });
     let picked = pick_exe(&release).unwrap();
-    assert_eq!(picked["name"], "HyggerPresence-2.4.5.exe");
+    assert_eq!(picked["name"], "HyggerPresence.exe");
+
+    let only_installers = json!({
+        "assets": [
+            {
+                "name": "Hygger-Presence_2.4.5_x64-setup.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/Hygger-Presence_2.4.5_x64-setup.exe"
+            },
+            {
+                "name": "HyggerPresence-installer.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence-installer.exe"
+            },
+            {
+                "name": "setup.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/setup.exe"
+            }
+        ]
+    });
+    assert!(pick_exe(&only_installers).is_none());
+
+    let untrusted_and_traversal = json!({
+        "assets": [
+            {
+                "name": "..\\HyggerPresence.exe",
+                "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe"
+            },
+            {
+                "name": "HyggerPresence.exe",
+                "browser_download_url": "https://github.com.evil.com/HyggerPresence.exe"
+            }
+        ]
+    });
+    assert!(pick_exe(&untrusted_and_traversal).is_none());
 
     let no_exe = json!({"assets": [{"name": "notes.zip"}]});
     assert!(pick_exe(&no_exe).is_none());
 
-    // validate_downloaded_exe: <100KB, Content-Length mismatch, non-MZ, valid MZ
+    // 3. validate_downloaded_exe: <100KB, Content-Length mismatch, non-MZ, valid MZ
     let dir = test_tempdir();
     let small = dir.path().join("small.exe");
     fs::write(&small, b"MZtiny").unwrap();
@@ -559,19 +635,181 @@ fn test_updater_version_pick_exe_validation_and_script() {
     assert!(validate_downloaded_exe(&good, Some(120_000), 120_000).is_ok());
     assert!(validate_downloaded_exe(&good, Some(120_000), 130_000).is_err());
 
-    // update_script_with_pid exact structure
-    let script = update_script_with_pid(
-        Path::new("C:\\Temp\\HyggerPresence-new.exe"),
-        Path::new("C:\\Apps\\HyggerPresence\\HyggerPresence.exe"),
-        4242,
+    // 4. GitHub API digest verification (without requiring SHA256SUMS.txt)
+    let actual_hash = sha256_hex(&payload);
+    let good_digest = json!(format!("sha256:{}", actual_hash.to_ascii_uppercase()));
+    assert!(verify_optional_digest(&actual_hash, Some(&good_digest)).is_ok());
+    // Missing / null digest (no SHA256SUMS.txt) must NOT break updates
+    assert!(verify_optional_digest(&actual_hash, None).is_ok());
+    assert!(verify_optional_digest(&actual_hash, Some(&Value::Null)).is_ok());
+    // Mismatched or malformed digest must fail closed
+    let wrong_digest = json!(format!("sha256:{}", "0".repeat(64)));
+    assert!(verify_optional_digest(&actual_hash, Some(&wrong_digest)).is_err());
+    for malformed in [
+        json!(""),
+        json!("md5:d41d8cd98f00b204e9800998ecf8427e"),
+        json!("sha256:short"),
+        json!(format!("sha256:{}", "z".repeat(64))),
+        json!(actual_hash.clone()),
+        json!(12345),
+    ] {
+        assert!(
+            verify_optional_digest(&actual_hash, Some(&malformed)).is_err(),
+            "expected malformed digest rejected: {malformed}"
+        );
+    }
+    assert!(parse_sha256_digest(&format!("sha256:{actual_hash}")).is_ok());
+
+    // 5. Server-side release / download / install path enforcement
+    let safe_path = safe_update_temp_path();
+    assert_eq!(
+        safe_path.file_name().and_then(|n| n.to_str()),
+        Some(SAFE_UPDATE_TEMP_FILENAME)
     );
-    assert!(script.contains("\r\n"));
-    assert!(script.contains("tasklist /FI \"PID eq 4242\" 2>NUL | find \" 4242 \" >NUL"));
-    assert!(script.contains("move /Y \"C:\\Temp\\HyggerPresence-new.exe\" \"C:\\Apps\\HyggerPresence\\HyggerPresence.exe\""));
-    assert!(script.contains("if %tries% geq 20 goto failed"));
-    assert!(script.contains("hygger_update_error.txt"));
-    assert!(script.contains("start \"\" /D \"C:\\Apps\\HyggerPresence\" \"C:\\Apps\\HyggerPresence\\HyggerPresence.exe\""));
-    assert!(script.contains("del \"%~f0\""));
+    assert!(!SAFE_UPDATE_TEMP_FILENAME.contains('/') && !SAFE_UPDATE_TEMP_FILENAME.contains('\\'));
+    for bad_name in [
+        "../HyggerPresence.exe",
+        "sub/HyggerPresence.exe",
+        "sub\\HyggerPresence.exe",
+        "C:HyggerPresence.exe",
+        "HyggerPresence.exe\n",
+        "HyggerPresence-setup.exe",
+    ] {
+        assert!(
+            validate_asset_name(bad_name).is_err(),
+            "expected unsafe asset name rejected: {bad_name}"
+        );
+    }
+
+    let valid_release = VerifiedReleaseAsset::from_release(
+        &json!({"version": "2.4.5", "tag": "v2.4.5"}),
+        &json!({
+            "name": "HyggerPresence.exe",
+            "browser_download_url": "https://github.com/hyther1111/HyggerPresence/releases/download/v2.4.5/HyggerPresence.exe",
+            "size": 120_000,
+            "digest": format!("sha256:{actual_hash}"),
+        }),
+    )
+    .unwrap();
+    assert_eq!(valid_release.name, "HyggerPresence.exe");
+    assert_eq!(valid_release.sha256_digest.as_deref(), Some(actual_hash.as_str()));
+
+    assert!(VerifiedReleaseAsset::from_release(
+        &json!({"version": "2.4.5", "tag": "v2.4.5"}),
+        &json!({
+            "name": "HyggerPresence.exe",
+            "browser_download_url": "https://evil.example/HyggerPresence.exe",
+        }),
+    )
+    .is_err());
+
+    let store = PendingUpdateStore::new();
+    // Scheduling without a verified download must fail closed
+    assert!(store.schedule_verified_download().is_err());
+    store.record_verified_download(
+        VerifiedDownload {
+            path: good.clone(),
+            sha256: actual_hash.clone(),
+            version: "2.4.5".to_string(),
+        },
+        false,
+    );
+    let scheduled = store.schedule_verified_download().unwrap();
+    assert_eq!(scheduled.path, good);
+    assert!(store.has_scheduled());
+
+    // Tampering with the downloaded file on disk must cause schedule & exit install to fail closed
+    let mut tampered = payload.clone();
+    tampered[64] ^= 0xFF;
+    fs::write(&good, &tampered).unwrap();
+    assert!(store.schedule_verified_download().is_err());
+    assert!(!store.has_scheduled());
+
+    // Re-record tampered hash check on take_verified_for_install
+    store.record_verified_download(
+        VerifiedDownload {
+            path: good.clone(),
+            sha256: actual_hash,
+            version: "2.4.5".to_string(),
+        },
+        true,
+    );
+    assert!(store.take_verified_for_install().is_none());
+
+    // 6. Unicode (CJK) & batch-metacharacter paths in static PowerShell updater launcher
+    let script_bytes = updater_script_bytes();
+    assert_eq!(&script_bytes[..3], &[0xEF, 0xBB, 0xBF], "script must start with UTF-8 BOM");
+    let script_src = updater_script_source();
+    assert!(script_src.contains("$env:NEW_EXE"));
+    assert!(script_src.contains("$env:TARGET_EXE"));
+    assert!(script_src.contains("$env:TARGET_DIR"));
+    assert!(script_src.contains("$env:PARENT_PID"));
+    assert!(script_src.contains("Move-Item -LiteralPath $newExe -Destination $targetExe -Force"));
+    assert!(script_src.contains("Start-Process -FilePath $targetExe -WorkingDirectory $targetDir"));
+
+    let unicode_target = Path::new("C:\\Apps\\測試\\遊戲\\a&b%TEMP%^c!d (v2)\\hygger-presence.exe");
+    let unicode_new = Path::new("C:\\Apps\\測試\\暫存\\HyggerPresence-update.exe");
+    let script_path = dir.path().join("hygger_update.ps1");
+    fs::write(&script_path, &script_bytes).unwrap();
+
+    assert!(validate_updater_path(unicode_target).is_ok());
+    assert!(validate_updater_path(Path::new("C:\\Apps\\bad\r\npath.exe")).is_err());
+    assert!(validate_updater_path(Path::new("C:\\Apps\\bad\0path.exe")).is_err());
+
+    let cmd = build_update_command(&script_path, unicode_new, unicode_target, 4242).unwrap();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.contains(&"-NoProfile".to_string()));
+    assert!(args.contains(&"-ExecutionPolicy".to_string()));
+    assert!(args.contains(&"Bypass".to_string()));
+    assert!(args.contains(&"-File".to_string()));
+    assert!(args.contains(&script_path.to_string_lossy().into_owned()));
+
+    let env_map: std::collections::HashMap<String, String> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        env_map.get("NEW_EXE").map(String::as_str),
+        Some("C:\\Apps\\測試\\暫存\\HyggerPresence-update.exe")
+    );
+    assert_eq!(
+        env_map.get("TARGET_EXE").map(String::as_str),
+        Some("C:\\Apps\\測試\\遊戲\\a&b%TEMP%^c!d (v2)\\hygger-presence.exe")
+    );
+    assert_eq!(
+        env_map.get("TARGET_DIR").map(String::as_str),
+        Some("C:\\Apps\\測試\\遊戲\\a&b%TEMP%^c!d (v2)")
+    );
+    assert_eq!(env_map.get("PARENT_PID").map(String::as_str), Some("4242"));
+
+    // Verify PowerShell parser accepts the static UTF-8 BOM script with zero syntax errors on Windows
+    #[cfg(windows)]
+    {
+        let ps = hygger_presence_lib::updater::powershell_exe_path();
+        let output = std::process::Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:TEST_PS1, [ref]$null, [ref]$e); if ($e.Count -gt 0) { $e | Out-String; exit 1 }",
+            ])
+            .env("TEST_PS1", script_path.as_os_str())
+            .output()
+            .expect("PowerShell syntax check failed to launch");
+        assert!(
+            output.status.success(),
+            "PowerShell syntax errors in updater script: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

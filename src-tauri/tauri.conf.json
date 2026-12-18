@@ -28,8 +28,8 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": "all",
+    "active": false,
+    "targets": [],
     "license": "GPL-3.0-or-later",
     "icon": [
       "icons/icon.ico"

@@ -21,6 +21,10 @@ pub const LUNA_RELEASE_REPO: &str = "HIllya51/LunaTranslator";
 pub const LUNA_RELEASE_API_URL: &str =
     "https://api.github.com/repos/HIllya51/LunaTranslator/releases/latest";
 pub const LUNA_PREFERRED_ASSET: &str = "LunaTranslator_x64.zip";
+/// Maximum allowed LunaHook archive download size (128 MiB; current upstream x64 zip is ~64 MiB).
+pub const MAX_LUNA_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum total uncompressed size extracted across the 5 allowlisted LunaHook binaries (128 MiB).
+pub const MAX_LUNA_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The exact 5 official LunaHook runtime binaries extracted on demand.
 pub const REQUIRED_RUNTIME_FILES: &[&str] = &[
@@ -336,13 +340,65 @@ pub fn match_required_zip_entry(entry_name: &str) -> Option<&'static str> {
     }
 }
 
+/// Validate a LunaHook GitHub release asset's download URL, declared size, and optional
+/// GitHub Release API `digest` field before downloading.
+pub fn validate_lunahook_asset(
+    download_url: &str,
+    size: u64,
+    digest: Option<&serde_json::Value>,
+) -> Result<Option<String>, String> {
+    crate::updater::validate_github_release_url(download_url)?;
+    if size > MAX_LUNA_ARCHIVE_BYTES {
+        return Err(format!(
+            "LunaHook archive size ({size} bytes) exceeds maximum allowed limit ({MAX_LUNA_ARCHIVE_BYTES} bytes)."
+        ));
+    }
+    crate::updater::parse_optional_digest_value(digest)
+}
+
+/// Verify a downloaded LunaHook ZIP archive against the download size cap and optional
+/// GitHub Release API `digest` (`"sha256:..."`), failing closed on any mismatch or malformed digest.
+pub fn verify_lunahook_archive_digest(
+    zip_path: &Path,
+    digest: Option<&serde_json::Value>,
+) -> Result<String, String> {
+    let (size, actual_hash) = sha256_file(zip_path)?;
+    if size > MAX_LUNA_ARCHIVE_BYTES {
+        return Err(format!(
+            "LunaHook archive size ({size} bytes) exceeds maximum allowed limit ({MAX_LUNA_ARCHIVE_BYTES} bytes)."
+        ));
+    }
+    crate::updater::verify_optional_digest(&actual_hash, digest)?;
+    Ok(actual_hash)
+}
+
 /// Extract ONLY the 5 required LunaHook binaries from an official `LunaTranslator_x64.zip`
-/// into `hook_dir` via an atomic staging folder, verifying PE `MZ` header and computing SHA-256.
+/// into `hook_dir` via an atomic staging folder, enforcing the uncompressed size cap,
+/// verifying PE `MZ` header, and computing SHA-256.
 pub fn extract_lunahook_from_zip(
     zip_path: &Path,
     hook_dir: &Path,
     version: &str,
     asset_name: &str,
+    on_progress: &mut dyn FnMut(InstallProgress),
+) -> Result<RuntimeManifest, String> {
+    extract_lunahook_from_zip_with_limit(
+        zip_path,
+        hook_dir,
+        version,
+        asset_name,
+        MAX_LUNA_UNPACKED_BYTES,
+        on_progress,
+    )
+}
+
+/// Same as `extract_lunahook_from_zip` with an explicit total uncompressed byte cap.
+pub fn extract_lunahook_from_zip_with_limit(
+    zip_path: &Path,
+    hook_dir: &Path,
+    version: &str,
+    asset_name: &str,
+    max_unpacked_bytes: u64,
     on_progress: &mut dyn FnMut(InstallProgress),
 ) -> Result<RuntimeManifest, String> {
     fs::create_dir_all(hook_dir)
@@ -360,6 +416,7 @@ pub fn extract_lunahook_from_zip(
 
     let mut extracted_files: HashMap<String, ManifestFileEntry> = HashMap::new();
     let total_required = REQUIRED_RUNTIME_FILES.len() as u64;
+    let mut total_unpacked = 0u64;
 
     for idx in 0..archive.len() {
         let mut entry = archive
@@ -373,6 +430,16 @@ pub fn extract_lunahook_from_zip(
         };
         if extracted_files.contains_key(target_name) {
             continue;
+        }
+        if entry.is_symlink() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("Refusing symlink entry for {target_name} in ZIP archive"));
+        }
+        if entry.size() > max_unpacked_bytes.saturating_sub(total_unpacked) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "LunaHook archive exceeds maximum uncompressed size limit ({max_unpacked_bytes} bytes)"
+            ));
         }
 
         let staged_path = staging.join(target_name);
@@ -390,6 +457,14 @@ pub fn extract_lunahook_from_zip(
                 .map_err(|e| format!("failed reading {target_name} from ZIP: {e}"))?;
             if n == 0 {
                 break;
+            }
+            total_unpacked = total_unpacked.saturating_add(n as u64);
+            if total_unpacked > max_unpacked_bytes {
+                drop(out);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "LunaHook archive exceeds maximum uncompressed size limit ({max_unpacked_bytes} bytes)"
+                ));
             }
             if magic_filled < 2 {
                 let take = (2 - magic_filled).min(n);
@@ -500,6 +575,8 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     size: u64,
+    #[serde(default)]
+    digest: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -508,15 +585,29 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
+fn build_luna_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .https_only(true)
+        .redirect(crate::updater::github_redirect_policy())
+        .user_agent(format!("HyggerPresence/{APP_VERSION}"))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))
+}
+
 fn latest_runtime(client: &reqwest::blocking::Client) -> Result<(String, GhAsset), String> {
-    let release: GhRelease = client
+    crate::updater::validate_github_release_url(LUNA_RELEASE_API_URL)?;
+    let resp = client
         .get(LUNA_RELEASE_API_URL)
         .timeout(Duration::from_secs(12))
         .header("Accept", "application/vnd.github+json")
         .send()
         .map_err(|e| format!("Failed contacting GitHub Releases: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("GitHub Releases API error: {e}"))?
+        .map_err(|e| format!("GitHub Releases API error: {e}"))?;
+    crate::updater::validate_github_release_url(resp.url().as_str())?;
+    let release: GhRelease = resp
         .json()
         .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
 
@@ -536,19 +627,17 @@ fn latest_runtime(client: &reqwest::blocking::Client) -> Result<(String, GhAsset
                 release.tag_name
             )
         })?;
+    validate_lunahook_asset(&asset.browser_download_url, asset.size, asset.digest.as_ref())?;
     Ok((release.tag_name, asset.clone()))
 }
 
 pub(crate) fn latest_version() -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(format!("HyggerPresence/{APP_VERSION}"))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_luna_client(15)?;
     latest_runtime(&client).map(|(version, _)| version)
 }
 
 /// Download the latest official `LunaTranslator_x64.zip` from GitHub Releases and
-/// install the 5 signed LunaHook runtime binaries into `hook_dir`.
+/// install the 5 LunaHook runtime binaries into `hook_dir`.
 pub fn download_and_install_runtime(
     hook_dir: &Path,
     expected: Option<&str>,
@@ -566,12 +655,7 @@ pub fn download_and_install_runtime(
         message: "Checking latest official LunaHook release...".to_string(),
     });
 
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(format!("HyggerPresence/{APP_VERSION}"))
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let client = build_luna_client(300)?;
 
     let (version, asset) = latest_runtime(&client)?;
     let allowed = || expected.is_none_or(|tag| {
@@ -579,6 +663,7 @@ pub fn download_and_install_runtime(
             if crate::update_policy::still_allowed("lunahook", tag, &version, &current))
     });
     if !allowed() { return Err("Release changed".into()); }
+    validate_lunahook_asset(&asset.browser_download_url, asset.size, asset.digest.as_ref())?;
     let asset_name = asset.name.clone();
     let expected_size = asset.size;
     debug_log(&format!(
@@ -594,46 +679,78 @@ pub fn download_and_install_runtime(
         .map_err(|e| format!("Download failed: {e}"))?
         .error_for_status()
         .map_err(|e| format!("Download HTTP error: {e}"))?;
+    crate::updater::validate_github_release_url(resp.url().as_str())?;
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_LUNA_ARCHIVE_BYTES)
+    {
+        return Err(format!(
+            "LunaHook archive exceeds maximum allowed download size ({MAX_LUNA_ARCHIVE_BYTES} bytes)."
+        ));
+    }
 
     let total_bytes = resp.content_length().unwrap_or(expected_size);
     let mut out = File::create(&tmp_zip)
         .map_err(|e| format!("Failed creating temporary archive: {e}"))?;
+    let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     let mut downloaded = 0u64;
     let mut last_pct = 0u8;
 
-    loop {
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| format!("Download interrupted: {e}"))?;
-        if n == 0 {
-            break;
+    let stream_res: Result<(), String> = (|| {
+        loop {
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| format!("Download interrupted: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(n as u64);
+            if downloaded > MAX_LUNA_ARCHIVE_BYTES {
+                return Err(format!(
+                    "LunaHook archive exceeds maximum allowed download size ({MAX_LUNA_ARCHIVE_BYTES} bytes)."
+                ));
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Failed writing archive: {e}"))?;
+            hasher.update(&buf[..n]);
+            let pct = if total_bytes > 0 {
+                (5 + ((downloaded * 70) / total_bytes).min(70)) as u8
+            } else {
+                35
+            };
+            if pct != last_pct {
+                last_pct = pct;
+                on_progress(InstallProgress {
+                    stage: "downloading".to_string(),
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    percent: pct,
+                    version: version.clone(),
+                    message: format!(
+                        "Downloading LunaHook {version} ({:.1} / {:.1} MB)...",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        (total_bytes.max(1) as f64) / (1024.0 * 1024.0)
+                    ),
+                });
+            }
         }
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("Failed writing archive: {e}"))?;
-        downloaded += n as u64;
-        let pct = if total_bytes > 0 {
-            (5 + ((downloaded * 70) / total_bytes).min(70)) as u8
-        } else {
-            35
-        };
-        if pct != last_pct {
-            last_pct = pct;
-            on_progress(InstallProgress {
-                stage: "downloading".to_string(),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                percent: pct,
-                version: version.clone(),
-                message: format!(
-                    "Downloading LunaHook {version} ({:.1} / {:.1} MB)...",
-                    downloaded as f64 / (1024.0 * 1024.0),
-                    (total_bytes.max(1) as f64) / (1024.0 * 1024.0)
-                ),
-            });
-        }
-    }
+        out.flush()
+            .map_err(|e| format!("Failed flushing archive: {e}"))
+    })();
     drop(out);
+
+    if let Err(err) = stream_res {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(err);
+    }
+
+    let actual_sha256 = hasher.finalize_hex();
+    if let Err(err) = crate::updater::verify_optional_digest(&actual_sha256, asset.digest.as_ref()) {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(err);
+    }
 
     if !allowed() {
         let _ = fs::remove_file(&tmp_zip);

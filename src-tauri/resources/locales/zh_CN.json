@@ -1011,7 +1011,7 @@
   "Tracked game running: %s — click Attach or enable Auto-attach.": "检测到游戏运行中：%s — 点击“附加”或启用自动附加。",
   "No tracked visual novel running. Text Hook uses zero background resources while idle.": "当前没有追踪中的视觉小说在运行。文本提取在空闲时不占用任何后台资源。",
   "Installing LunaHook runtime…": "正在安装 LunaHook 运行环境…",
-  "To keep hygger-presence.exe clean and minimize antivirus false positives, LunaHook binaries are not bundled. Clicking Download / Enable Text Hook fetches the official signed LunaHook runtime (32-bit & 64-bit) into your AppData hook folder.": "为保持 hygger-presence.exe 干净并降低杀毒软件误报，本程序不内置注入 DLL。点击“下载／启用文本提取”后，将按需从官方下载已签名的 LunaHook（支持 32/64 位）至 AppData 的 hook 文件夹。",
+  "To keep HyggerPresence.exe clean and minimize antivirus false positives, LunaHook binaries are not bundled. Clicking Download / Enable Text Hook fetches the official signed LunaHook runtime (32-bit & 64-bit) into your AppData hook folder.": "为保持 HyggerPresence.exe 干净并降低杀毒软件误报，本程序不内置注入 DLL。点击“下载／启用文本提取”后，将按需从官方下载已签名的 LunaHook（支持 32/64 位）至 AppData 的 hook 文件夹。",
   "Antivirus or permission block detected": "检测到杀毒软件拦截或权限不足",
   "Text Hook error": "文本提取错误",
   "Windows Defender or antivirus software may quarantine LunaHook DLLs because text hooking injects into game processes. Add the hook folder to your antivirus exclusions, then click Re-download / Repair. If the game runs as Administrator, run Hygger Presence as Administrator as well.": "由于文本提取需要注入游戏进程，Windows Defender 或杀毒软件可能会隔离 LunaHook DLL。请将 hook 文件夹加入杀毒排除项后再点击“重新下载／修复”。若游戏以管理员身份运行，也请以管理员身份运行 Hygger Presence。",

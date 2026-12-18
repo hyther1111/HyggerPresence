@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -136,24 +136,22 @@ pub fn auto_app(state: &AppState, info: &Value) -> Option<Outcome> {
     if let Some(reason) = app_guard(state) {
         return Some(reason);
     }
-    let asset = info.get("exe_asset")?;
-    if !asset["name"]
-        .as_str()?
-        .eq_ignore_ascii_case("hygger-presence.exe")
+    let release = state.pending_update.get_verified_release()?;
+    if !release.name.eq_ignore_ascii_case(updater::PRIMARY_EXE_ASSET)
+        || release.version != latest
     {
         return Some(Outcome::Blocked);
     }
-    let downloaded = updater::download_update(asset, None);
-    let path = PathBuf::from(downloaded.path?);
+    let downloaded = updater::download_verified_update(&release, None).ok()?;
     if let Some(reason) = app_guard(state) {
         return Some(reason);
     }
-    if !still_allowed("app", latest, latest, APP_VERSION) || state.pending_update.get().is_some() {
+    if !still_allowed("app", latest, latest, APP_VERSION) || state.pending_update.has_scheduled() {
         return None;
     }
     // A mislabeled binary must not start an endless chain of replacements.
     store::write_json_atomic(&marker, &attempt).ok()?;
-    state.pending_update.set(Some(path));
+    state.pending_update.record_verified_download(downloaded, true);
     Some(Outcome::Scheduled)
 }
 

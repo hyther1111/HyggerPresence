@@ -941,7 +941,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
           <div className="th-onboard-note">
             <p>
               {tr(
-                "To keep hygger-presence.exe clean and minimize antivirus false positives, LunaHook binaries are not bundled. Clicking Download / Enable Text Hook fetches the official signed LunaHook runtime (32-bit & 64-bit) into your AppData hook folder.",
+                "To keep HyggerPresence.exe clean and minimize antivirus false positives, LunaHook binaries are not bundled. Clicking Download / Enable Text Hook fetches the official signed LunaHook runtime (32-bit & 64-bit) into your AppData hook folder.",
               )}
             </p>
           </div>

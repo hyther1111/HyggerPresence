@@ -832,10 +832,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     try {
       const res = await invoke<{ ok: boolean; message: string; path?: string | null }>(
         "updater_download_cmd",
-        {
-          asset: info.exe_asset,
-          version: info.version || null,
-        },
       );
       if (!res.ok) {
         setUpdatePercent(null);

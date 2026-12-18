@@ -16,8 +16,10 @@ use hygger_presence_lib::texthook::history::{
 };
 use hygger_presence_lib::texthook::host_worker::{build_luna_settings_params, CThreadParam};
 use hygger_presence_lib::texthook::installer::{
-    extract_lunahook_from_zip, inspect_runtime_in, match_required_zip_entry, sha256_hex,
-    uninstall_runtime_in, RuntimeInstallStatus, REQUIRED_RUNTIME_FILES,
+    extract_lunahook_from_zip, extract_lunahook_from_zip_with_limit, inspect_runtime_in,
+    match_required_zip_entry, sha256_hex, uninstall_runtime_in, validate_lunahook_asset,
+    verify_lunahook_archive_digest, RuntimeInstallStatus, MAX_LUNA_ARCHIVE_BYTES,
+    MAX_LUNA_UNPACKED_BYTES, REQUIRED_RUNTIME_FILES,
 };
 use hygger_presence_lib::texthook::jiten::{
     fetch_jiten_for_game_in, load_jiten_cache, lookup_cache_entry, parse_by_link_id_response,
@@ -1459,4 +1461,112 @@ fn test_reading_speed_idle_rollback_respects_idle_after_and_record_time_off() {
     let before = seg_tracker.row.hook_reading_seconds;
     seg_tracker.advance_reading_time(5.0, false, 200_000);
     assert!((seg_tracker.row.hook_reading_seconds - before).abs() < 1e-6);
+}
+
+#[test]
+fn test_lunahook_installer_https_allowlist_zip_cap_and_digest_verification() {
+    assert_eq!(MAX_LUNA_UNPACKED_BYTES, 128 * 1024 * 1024);
+
+    // 1. HTTPS & GitHub host allowlist + archive download size cap
+    for ok_url in [
+        "https://github.com/HIllya51/LunaTranslator/releases/download/v12.1.4.10/LunaTranslator_x64.zip",
+        "https://objects.githubusercontent.com/github-production-release-asset/1/LunaTranslator_x64.zip",
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/LunaTranslator_x64.zip",
+    ] {
+        assert!(validate_lunahook_asset(ok_url, 10_000_000, None).is_ok());
+    }
+    for bad_url in [
+        "http://github.com/HIllya51/LunaTranslator/releases/download/v12/LunaTranslator_x64.zip",
+        "https://evil.example/LunaTranslator_x64.zip",
+        "https://github.com.evil.com/HIllya51/LunaTranslator/LunaTranslator_x64.zip",
+    ] {
+        assert!(validate_lunahook_asset(bad_url, 10_000_000, None).is_err());
+    }
+    assert!(validate_lunahook_asset(
+        "https://github.com/HIllya51/LunaTranslator/releases/download/v12/LunaTranslator_x64.zip",
+        MAX_LUNA_ARCHIVE_BYTES + 1,
+        None,
+    )
+    .is_err());
+    assert!(validate_lunahook_asset(
+        "https://github.com/HIllya51/LunaTranslator/releases/download/v12/LunaTranslator_x64.zip",
+        1024,
+        Some(&json!("sha256:not-valid-hex")),
+    )
+    .is_err());
+
+    // 2. Build a synthetic valid LunaHook ZIP archive for digest & uncompressed cap tests
+    let tmp = test_tempdir();
+    let hook_dir = tmp.path().join("hook");
+    let zip_path = tmp.path().join("LunaTranslator_x64.zip");
+    {
+        let file = File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, tag) in [
+            ("LunaTranslator/files/LunaHook/LunaHost64.dll", b"HOST64".as_slice()),
+            ("LunaTranslator/files/LunaHook/LunaHook32.dll", b"HOOK32".as_slice()),
+            ("LunaTranslator/files/LunaHook/LunaHook64.dll", b"HOOK64".as_slice()),
+            ("LunaTranslator/files/LunaHook/LunaSubprocess32.exe", b"SUB32".as_slice()),
+            ("LunaTranslator/files/LunaHook/LunaSubprocess64.exe", b"SUB64".as_slice()),
+        ] {
+            zw.start_file(name, opts).unwrap();
+            let mut pe = make_fake_pe(tag);
+            pe.resize(2048, 0);
+            zw.write_all(&pe).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    // 3. Asset digest verification: matching passes, absent/null passes, mismatch/malformed fails closed
+    let zip_bytes = fs::read(&zip_path).unwrap();
+    let expected_hash = sha256_hex(&zip_bytes);
+    assert_eq!(
+        verify_lunahook_archive_digest(&zip_path, Some(&json!(format!("sha256:{expected_hash}"))))
+            .unwrap(),
+        expected_hash
+    );
+    assert!(verify_lunahook_archive_digest(&zip_path, None).is_ok());
+    assert!(verify_lunahook_archive_digest(&zip_path, Some(&Value::Null)).is_ok());
+    assert!(verify_lunahook_archive_digest(
+        &zip_path,
+        Some(&json!(format!("sha256:{}", "a".repeat(64))))
+    )
+    .is_err());
+    assert!(verify_lunahook_archive_digest(&zip_path, Some(&json!("md5:1234"))).is_err());
+
+    // 4. Total uncompressed ZIP extraction size cap (5 * 2048 = 10240 bytes)
+    let err = extract_lunahook_from_zip_with_limit(
+        &zip_path,
+        &hook_dir,
+        "v12.1.4.10",
+        "LunaTranslator_x64.zip",
+        4096,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("uncompressed size limit"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !hook_dir.join(".staging").exists(),
+        "staging directory must be cleaned up after rejecting oversized ZIP"
+    );
+    assert!(matches!(
+        inspect_runtime_in(&hook_dir),
+        RuntimeInstallStatus::NotInstalled { .. }
+    ));
+
+    // Succeeds when total uncompressed size fits within limit
+    let manifest = extract_lunahook_from_zip_with_limit(
+        &zip_path,
+        &hook_dir,
+        "v12.1.4.10",
+        "LunaTranslator_x64.zip",
+        10_240,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(manifest.files.len(), REQUIRED_RUNTIME_FILES.len());
 }

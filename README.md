@@ -6,7 +6,7 @@ Automatic Discord Rich Presence, playtime tracking, multi-platform VN ratings, r
 
 ## Quick Start
 
-1. Download and run `hygger-presence.exe` (keep the Discord desktop client running if you want Rich Presence).
+1. Download and run `HyggerPresence.exe` (keep the Discord desktop client running if you want Rich Presence).
 2. *(Optional)* To show your status on Discord:
    - Open [Discord Developer Portal](https://discord.com/developers/applications) → **New Application**.
    - Copy the **Application ID** from **General Information**.
@@ -75,7 +75,7 @@ Customize **Reading**, **Paused**, and **Idle** templates independently under **
 - **Screenshots:** Capture the active game window (or Magpie upscaled output) with a game-only hotkey, optional **Hide cursor** mode, auto-trim black bars, optional clipboard copy, and a built-in gallery organized by game.
 
 ### Text Hook (On-Demand LunaHook Runtime)
-- **Zero Bundled Injector DLLs:** `hygger-presence.exe` ships clean without bundled injector DLLs. Official signed `LunaHook` runtime binaries (`LunaHost64.dll`, `LunaHook32.dll`, `LunaHook64.dll`, `LunaSubprocess32.exe`, `LunaSubprocess64.exe`) are downloaded on demand from official [`HIllya51/LunaTranslator`](https://github.com/HIllya51/LunaTranslator) releases into `%APPDATA%\HyggerPresence\hook\` when you enable Text Hook or install LunaHook in **Settings → Updates**.
+- **Zero Bundled Injector DLLs:** `HyggerPresence.exe` ships clean without bundled injector DLLs. Official signed `LunaHook` runtime binaries (`LunaHost64.dll`, `LunaHook32.dll`, `LunaHook64.dll`, `LunaSubprocess32.exe`, `LunaSubprocess64.exe`) are downloaded on demand from official [`HIllya51/LunaTranslator`](https://github.com/HIllya51/LunaTranslator) releases into `%APPDATA%\HyggerPresence\hook\` when you enable Text Hook or install LunaHook in **Settings → Updates**.
 - **32-bit & 64-bit Support:** Automatically detects target visual novel architecture (`IsWow64Process2` / `IsWow64Process`) and routes injection to the matching 32-bit or 64-bit helper.
 - **Text cleanup in v2.4.5** — **Merge Line Breaks** joins wrapped dialogue. **Remove Spaces** removes padding and unwanted gaps. Both default to off and preserve a single separator between ASCII words. Change either in the Text Hook toolbar or **Text Cleaning & Clipboard**. The preview refreshes immediately and earlier history stays intact.
 - **Reading history** — Capture cleaned dialogue in per-game history, copy several lines at a time, and track reading progress. Repeated-character filtering and duplicate suppression help reduce redraw noise.
@@ -115,10 +115,10 @@ npm install
 npm run tauri dev
 ```
 
-To build a standalone single-file executable (`src-tauri/target/release/hygger-presence.exe`):
+To build the standalone single-file executable (`outputs/v2.4.5/HyggerPresence.exe`):
 
 ```bash
-npm run tauri build
+npm run build:release
 ```
 
 ---

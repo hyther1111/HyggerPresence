@@ -1584,6 +1584,7 @@ async fn updater_check_cmd(automatic: Option<bool>, app: AppHandle) -> Result<Va
         if automatic == Some(true) && !update_policy::preferences("app").startup() {
             return Ok(json!({"status":"disabled"}));
         }
+        let state = app.state::<AppState>();
         let mut info = updater::latest_release(12)?;
         if info.get("status").and_then(Value::as_str) == Some("ok") {
             let ver = info
@@ -1592,6 +1593,10 @@ async fn updater_check_cmd(automatic: Option<bool>, app: AppHandle) -> Result<Va
                 .unwrap_or("");
             let newer = updater::is_newer(ver, core::APP_VERSION);
             let exe_asset = updater::pick_exe(&info);
+            let verified = exe_asset
+                .as_ref()
+                .and_then(|a| updater::VerifiedReleaseAsset::from_release(&info, a).ok());
+            state.pending_update.set_verified_release(verified.clone());
             if let Some(map) = info.as_object_mut() {
                 map.insert("is_newer".to_string(), json!(newer));
                 map.insert("current_version".to_string(), json!(core::APP_VERSION));
@@ -1599,13 +1604,17 @@ async fn updater_check_cmd(automatic: Option<bool>, app: AppHandle) -> Result<Va
                     "can_self_update".to_string(),
                     json!(updater::can_self_update()),
                 );
-                if let Some(a) = exe_asset {
-                    map.insert("exe_asset".to_string(), a);
+                if verified.is_some() {
+                    if let Some(a) = exe_asset {
+                        map.insert("exe_asset".to_string(), a);
+                    }
                 }
             }
+        } else {
+            state.pending_update.set_verified_release(None);
         }
         if automatic == Some(true) {
-            info["outcome"] = json!(update_policy::auto_app(&app.state::<AppState>(), &info));
+            info["outcome"] = json!(update_policy::auto_app(&state, &info));
         }
         Ok(info)
     })
@@ -1615,11 +1624,16 @@ async fn updater_check_cmd(automatic: Option<bool>, app: AppHandle) -> Result<Va
 
 #[tauri::command]
 async fn updater_download_cmd(
-    asset: Value,
-    version: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DownloadUpdateResult, String> {
+    let Some(verified) = state.pending_update.get_verified_release() else {
+        return Ok(DownloadUpdateResult {
+            ok: false,
+            message: "No verified update release available. Check for updates first.".to_string(),
+            path: None,
+        });
+    };
     let pending = Arc::clone(&state.pending_update);
     let tray_ctl = Arc::clone(&state.tray);
     let app_done = app.clone();
@@ -1630,14 +1644,24 @@ async fn updater_download_cmd(
                 json!({ "received": received, "total": total }),
             );
         };
-        let res = updater::download_update(&asset, Some(&progress));
-        if res.ok {
-            if let Some(ref p) = res.path {
-                pending.set(Some(PathBuf::from(p)));
-                tray_ctl.set_badge(&app_done, true, "", version.as_deref());
+        match updater::download_verified_update(&verified, Some(&progress)) {
+            Ok(downloaded) => {
+                let path_str = downloaded.path.to_string_lossy().into_owned();
+                let ver = (!downloaded.version.is_empty()).then(|| downloaded.version.clone());
+                pending.record_verified_download(downloaded, true);
+                tray_ctl.set_badge(&app_done, true, "", ver.as_deref());
+                DownloadUpdateResult {
+                    ok: true,
+                    message: String::new(),
+                    path: Some(path_str),
+                }
             }
+            Err(message) => DownloadUpdateResult {
+                ok: false,
+                message,
+                path: None,
+            },
         }
-        res
     })
     .await
     .map_err(|e| e.to_string())
@@ -1645,19 +1669,17 @@ async fn updater_download_cmd(
 
 #[tauri::command]
 fn updater_schedule_install_cmd(
-    path: Option<String>,
-    version: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> bool {
-    if let Some(p) = path {
-        state.pending_update.set(Some(PathBuf::from(p)));
+    match state.pending_update.schedule_verified_download() {
+        Ok(dl) => {
+            let ver = (!dl.version.is_empty()).then_some(dl.version.as_str());
+            state.tray.set_badge(&app, true, "", ver);
+            true
+        }
+        Err(_) => false,
     }
-    let has_pending = state.pending_update.get().is_some();
-    if has_pending {
-        state.tray.set_badge(&app, true, "", version.as_deref());
-    }
-    has_pending
 }
 
 // ====================== WINDOW FRAME & TRAY COMMANDS ======================
@@ -2763,8 +2785,8 @@ pub fn run() {
             let watcher = app_handle.state::<AppState>().shot_watcher
                 .lock().unwrap_or_else(|e| e.into_inner()).take();
             drop(watcher);
-            if let Some(new_exe) = pending_update_exit.take() {
-                let _ = updater::install_on_exit(&new_exe, None);
+            if let Some(verified) = pending_update_exit.take_verified_for_install() {
+                let _ = updater::install_on_exit(&verified.path, None);
             }
         }
     });
