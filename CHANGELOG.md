@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.7 - 2026-12-18
+
+- Wired `--vndb-id <ID>` into `vn-wordcount` `scan` and `vfs-scan` invocations (with automatic fallback for older `vn-wordcount` binaries) so encrypted or unsupported visual novels can use verified multi-language counts from `known_wordcounts.json`.
+- Updated the `vn-wordcount` archive installer to accept and publish optional `known_wordcounts.json` data alongside the scanner executable and VFS probes.
+- Added a subtle **Known DB** (`參考資料庫` / `参考数据库`) reference badge with tooltip in Game Details when a word count comes from `known_wordcounts.json`, keeping full multi-language switching and **Rescan** intact.
+
 ## 2.4.6 - 2026-12-18
 
 - Fixed partial-line character duplication in Text Hook, including intermittent triple characters from EmbedKrkrZ in *D.C.5 Plus Happiness*. The filter works across spaces and line breaks with either cleanup setting on or off.

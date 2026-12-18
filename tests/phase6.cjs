@@ -166,8 +166,8 @@ async function run() {
             if (cmd === "texthook_analytics_cmd") return structuredClone(analytics);
             if (cmd === "wordcount_game_context") return {
               wordcount_lang: selected, auto_language: "zh_cn", game_dir: "C:\\Fixture",
-              result: { status: "Supported", engine: "Ren'Py", notes: [], language_counts: [
-                {code:"jp",chars_no_punct:100000}, {code:"zh_cn",chars_no_punct:50000}
+              result: { status: "Supported", source: "known_db", engine: "Ren'Py", notes: [], language_counts: [
+                {code:"jp",chars_no_punct:100000}, {code:"zh_cn",chars_no_punct:50000}, {code:"zh_tw",chars_no_punct:50010}
               ] },
             };
             if (cmd === "wordcount_set_language") {
@@ -212,7 +212,7 @@ async function run() {
               engine_set_record_time_cmd:{record_time:args.enabled,presence_enabled:true},
               engine_set_presence_enabled_cmd:{record_time:true,presence_enabled:args.enabled},
               load_games_cmd: games,
-              app_info: { app_dir: "Fixture", version: "2.4.6" },
+              app_info: { app_dir: "Fixture", version: "2.4.7" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -497,6 +497,9 @@ async function run() {
         await nav(0);
         await el(".library-table tbody tr").first().dblclick();
         await el(".wordcount-row").filter({hasText:"50,000 characters (ZH-CN)"}).waitFor();
+        await el('[data-testid="wordcount-known-db-badge"]').filter({hasText:"Known DB"}).waitFor();
+        await el(".wordcount-language").selectOption("zh_tw");
+        await el(".wordcount-row").filter({hasText:"50,010 characters (ZH-TW)"}).waitFor();
         await el(".wordcount-language").selectOption("jp");
         await el(".wordcount-row").filter({hasText:"100,000 characters (JP)"}).waitFor();
         await esc();

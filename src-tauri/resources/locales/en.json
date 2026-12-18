@@ -1170,5 +1170,7 @@
   "Update deferred while a word count scan is running.": "Update deferred while a word count scan is running.",
   "Automatic installation unavailable. Update manually.": "Automatic installation unavailable. Update manually.",
   "Start date": "Start date",
-  "Finish date": "Finish date"
+  "Finish date": "Finish date",
+  "Known DB": "Known DB",
+  "Local scripts are encrypted or unsupported. Showing a verified count from the reference database.": "Local scripts are encrypted or unsupported. Showing a verified count from the reference database."
 }

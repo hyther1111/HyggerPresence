@@ -18,6 +18,7 @@ interface Scan {
   engine: string;
   language_counts: { code: CountLanguage; chars_no_punct: number; unique_chars: number }[];
   status: string;
+  source?: string;
   has_runtime_cn_patch: boolean;
   notes: string[];
 }
@@ -34,7 +35,7 @@ interface GameContext {
 const status = () => invoke<EngineStatus>("wordcount_get_status");
 const install = () => invoke<EngineStatus>("wordcount_install_or_update");
 
-export function GameWordcount({ exe }: { exe: string }) {
+export function GameWordcount({ exe, vndbId }: { exe: string; vndbId?: string }) {
   const { clear } = useToolUpdates();
   const { tr } = useI18n();
   const revision = useWordcountRevision(true);
@@ -99,9 +100,10 @@ export function GameWordcount({ exe }: { exe: string }) {
       setPrompt(null);
       setBusy("Scanning…");
       const gameDir = game.game_dir;
+      const normalizedVndbId = vndbId?.trim() || null;
       const result = pid
-        ? await invoke<Scan>("wordcount_vfs_scan_game", { gameDir, pid })
-        : await invoke<Scan>("wordcount_scan_game", { gameDir });
+        ? await invoke<Scan>("wordcount_vfs_scan_game", { gameDir, pid, vndbId: normalizedVndbId })
+        : await invoke<Scan>("wordcount_scan_game", { gameDir, vndbId: normalizedVndbId });
       setGame({ ...game, result, pid: null, needs_vfs: false });
     } catch (e) {
       setError(String(e));
@@ -134,6 +136,15 @@ export function GameWordcount({ exe }: { exe: string }) {
             </select>
           )}
           <span className="sub">{tr(result.engine || "Unknown")}</span>
+          {result.source === "known_db" && result.status === "Supported" && (
+            <span
+              className="pill"
+              data-testid="wordcount-known-db-badge"
+              title={tr("Local scripts are encrypted or unsupported. Showing a verified count from the reference database.")}
+            >
+              {tr("Known DB")}
+            </span>
+          )}
           {result.has_runtime_cn_patch && displayed?.code === "jp" && (
             <span className="pill" title={tr("Runtime Chinese translation patch detected. This count uses the Japanese script.")}>
               {tr("Japanese baseline")}

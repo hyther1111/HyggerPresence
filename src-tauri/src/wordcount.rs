@@ -27,6 +27,7 @@ const FILES: [&str; 3] = [
     "probes/krkr_vfs_probe_x86.dll",
     "probes/krkr_vfs_probe_x64.dll",
 ];
+const OPTIONAL_DATA_FILES: [&str; 1] = ["known_wordcounts.json"];
 const MAX_BUNDLE: u64 = 64 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 128 * 1024 * 1024;
 
@@ -141,6 +142,8 @@ pub(crate) struct Scan {
     #[serde(alias = "detected_language")]
     language: String,
     status: String,
+    #[serde(default)]
+    source: String,
     has_runtime_cn_patch: bool,
     #[serde(alias = "total_chars_no_punct")]
     chars_no_punct: u64,
@@ -403,10 +406,19 @@ fn extract(bytes: &[u8], stage: &Path) -> Result<(), String> {
         }
         // Only fixed host paths may become destinations. No path normalization,
         // drive names, links, alternate streams, duplicate files, or traversal.
-        let name = FILES
-            .iter()
-            .find(|&&n| file.name_raw() == n.as_bytes())
-            .ok_or("Unexpected path in vn-wordcount archive")?;
+        let is_binary_entry = FILES.iter().any(|&n| file.name_raw() == n.as_bytes());
+        let name = if is_binary_entry {
+            FILES
+                .iter()
+                .find(|&&n| file.name_raw() == n.as_bytes())
+                .copied()
+        } else {
+            OPTIONAL_DATA_FILES
+                .iter()
+                .find(|&&n| file.name_raw() == n.as_bytes())
+                .copied()
+        }
+        .ok_or("Unexpected path in vn-wordcount archive")?;
         if !file.is_file() || file.is_symlink() || file.size() > remaining {
             return Err("Invalid vn-wordcount archive entry".into());
         }
@@ -414,8 +426,17 @@ fn extract(bytes: &[u8], stage: &Path) -> Result<(), String> {
         let mut output = File::create_new(&path).map_err(err)?;
         let size = file.size();
         let written = std::io::copy(&mut file.take(remaining + 1), &mut output).map_err(err)?;
-        if written != size || !is_binary(&path) {
-            return Err(format!("Invalid binary: {name}"));
+        if written != size {
+            return Err(format!("Invalid archive entry size: {name}"));
+        }
+        if is_binary_entry {
+            if !is_binary(&path) {
+                return Err(format!("Invalid binary: {name}"));
+            }
+        } else {
+            let data = fs::read(&path).map_err(err)?;
+            serde_json::from_slice::<serde_json::Value>(&data)
+                .map_err(|_| format!("Invalid JSON data file: {name}"))?;
         }
         remaining -= written;
     }
@@ -464,7 +485,11 @@ fn publish(dir: &Path, stage: &Path) -> Result<(), String> {
     let result = (|| -> std::io::Result<()> {
         // Invalidate the old manifest first, so a process interrupted halfway
         // through replacement cannot leave a mixed build marked as installed.
-        for name in ["manifest.json"].into_iter().chain(FILES) {
+        for name in ["manifest.json"]
+            .into_iter()
+            .chain(FILES)
+            .chain(OPTIONAL_DATA_FILES)
+        {
             let dest = dir.join(name);
             if dest.try_exists()? {
                 if !dest.is_file() {
@@ -474,10 +499,19 @@ fn publish(dir: &Path, stage: &Path) -> Result<(), String> {
                 moved.push(name);
             }
         }
-        for name in FILES.into_iter().chain(["manifest.json"]) {
+        for name in FILES {
             fs::rename(stage.join(name), dir.join(name))?;
             installed.push(name);
         }
+        for name in OPTIONAL_DATA_FILES {
+            let staged = stage.join(name);
+            if staged.try_exists()? {
+                fs::rename(staged, dir.join(name))?;
+                installed.push(name);
+            }
+        }
+        fs::rename(stage.join("manifest.json"), dir.join("manifest.json"))?;
+        installed.push("manifest.json");
         Ok(())
     })();
     if let Err(e) = result {
@@ -646,34 +680,79 @@ impl Drop for ScanGuard {
     }
 }
 
-fn scan(dir: &Path, game: &Path, pid: Option<u32>) -> Result<Scan, String> {
+fn normalize_vndb_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u64 = digits.parse().ok()?;
+    (parsed > 0).then(|| format!("v{parsed}"))
+}
+
+fn build_scan_args(game: &Path, pid: Option<u32>, vndb_id: Option<&str>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(6);
+    if let Some(pid) = pid {
+        args.push("vfs-scan".into());
+        args.push(game.as_os_str().to_owned());
+        args.push("--pid".into());
+        args.push(pid.to_string().into());
+    } else {
+        args.push("scan".into());
+        args.push(game.as_os_str().to_owned());
+    }
+    if let Some(id) = vndb_id.and_then(normalize_vndb_id) {
+        args.push("--vndb-id".into());
+        args.push(id.into());
+    }
+    args
+}
+
+fn scan(dir: &Path, game: &Path, pid: Option<u32>, vndb_id: Option<&str>) -> Result<Scan, String> {
     let game = game_path(game)?;
     let _guard = ScanGuard::enter(dir, &game, false)?;
     let _lock = runtime_lock(dir)?;
     if !status(dir).installed {
         return Err("Install VN Wordcount Engine first".into());
     }
-    let result = scan_locked(dir, &game, pid)?;
+    let result = scan_locked(dir, &game, pid, vndb_id)?;
     cache_result(dir, &game, &result)?;
     Ok(result)
 }
 
-fn scan_locked(dir: &Path, game: &Path, pid: Option<u32>) -> Result<Scan, String> {
-    let mut cmd = cli(dir);
+fn scan_locked(
+    dir: &Path,
+    game: &Path,
+    pid: Option<u32>,
+    vndb_id: Option<&str>,
+) -> Result<Scan, String> {
     if let Some(pid) = pid {
         // Recheck after waiting for the lock. Never pass a recycled unrelated
         // PID or a non-Kirikiri target to the live probe.
         if !cached(dir, game).is_some_and(|s| s.needs_vfs()) || !matches_game(pid, game) {
             return Err("The encrypted Kirikiri game is not running".into());
         }
-        cmd.arg("vfs-scan")
-            .arg(game)
-            .arg("--pid")
-            .arg(pid.to_string());
-    } else {
-        cmd.arg("scan").arg(game);
     }
-    let result = run_json::<Scan>(&mut cmd)?.with_languages();
+    let normalized_id = vndb_id.and_then(normalize_vndb_id);
+    let mut cmd = cli(dir);
+    cmd.args(build_scan_args(game, pid, normalized_id.as_deref()));
+    let parsed = match run_json::<Scan>(&mut cmd) {
+        Ok(scan) => scan,
+        Err(e) if normalized_id.is_some() && e.contains("--vndb-id") => {
+            // Gracefully fall back for older vn-wordcount (<0.1.6) binaries that do not accept `--vndb-id`.
+            let mut retry = cli(dir);
+            retry.args(build_scan_args(game, pid, None));
+            run_json::<Scan>(&mut retry)?
+        }
+        Err(e) => return Err(e),
+    };
+    let result = parsed.with_languages();
     if result.status.is_empty() {
         return Err("Missing vn-wordcount scan status".into());
     }
@@ -720,9 +799,16 @@ impl LaunchObserver {
         let Some(game) = game else { return };
         let game = game.clone();
         let app = app.clone();
+        let vndb_id = {
+            let raw = crate::engine::game_str(&game, "vndb_id");
+            normalize_vndb_id(raw)
+        };
         tauri::async_runtime::spawn_blocking(move || {
-            let result = root()
-                .and_then(|dir| auto_scan(&dir, &game, |dir, path| scan_locked(dir, path, None)));
+            let result = root().and_then(|dir| {
+                auto_scan(&dir, &game, |dir, path| {
+                    scan_locked(dir, path, None, vndb_id.as_deref())
+                })
+            });
             match result {
                 Ok(true) => {
                     let _ = app.emit("wordcount://updated", ());
@@ -989,9 +1075,38 @@ pub(crate) async fn wordcount_game_context(
     .await
 }
 
+fn lookup_game_vndb_id(state: &State<'_, AppState>, game_dir: &str) -> Option<String> {
+    let target = game_path(Path::new(game_dir)).ok()?;
+    let eng = state
+        .engine_service
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    eng.games.iter().find_map(|g| {
+        let exe = pc_exe(g)?;
+        let parent = Path::new(exe).parent()?;
+        let dir = game_path(parent).ok()?;
+        if paths_equal(&dir, &target) {
+            normalize_vndb_id(crate::engine::game_str(g, "vndb_id"))
+        } else {
+            None
+        }
+    })
+}
+
 #[tauri::command]
-pub(crate) async fn wordcount_scan_game(app: AppHandle, game_dir: String) -> Result<Scan, String> {
-    let result = worker(move |dir| scan(dir, Path::new(&game_dir), None)).await?;
+pub(crate) async fn wordcount_scan_game(
+    app: AppHandle,
+    game_dir: String,
+    vndb_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Scan, String> {
+    let resolved_id = vndb_id
+        .as_deref()
+        .and_then(normalize_vndb_id)
+        .or_else(|| lookup_game_vndb_id(&state, &game_dir));
+    let result =
+        worker(move |dir| scan(dir, Path::new(&game_dir), None, resolved_id.as_deref())).await?;
     let _ = app.emit("wordcount://updated", ());
     Ok(result)
 }
@@ -1001,8 +1116,16 @@ pub(crate) async fn wordcount_vfs_scan_game(
     app: AppHandle,
     game_dir: String,
     pid: u32,
+    vndb_id: Option<String>,
+    state: State<'_, AppState>,
 ) -> Result<Scan, String> {
-    let result = worker(move |dir| scan(dir, Path::new(&game_dir), Some(pid))).await?;
+    let resolved_id = vndb_id
+        .as_deref()
+        .and_then(normalize_vndb_id)
+        .or_else(|| lookup_game_vndb_id(&state, &game_dir));
+    let result =
+        worker(move |dir| scan(dir, Path::new(&game_dir), Some(pid), resolved_id.as_deref()))
+            .await?;
     let _ = app.emit("wordcount://updated", ());
     Ok(result)
 }
@@ -1413,6 +1536,146 @@ mod tests {
     }
 
     #[test]
+    fn vndb_id_args_and_known_db_multilang_round_trip() {
+        assert_eq!(normalize_vndb_id("v16044").as_deref(), Some("v16044"));
+        assert_eq!(normalize_vndb_id("V59728").as_deref(), Some("v59728"));
+        assert_eq!(normalize_vndb_id(" 29066 ").as_deref(), Some("v29066"));
+        assert_eq!(normalize_vndb_id("v0"), None);
+        assert_eq!(normalize_vndb_id("abc"), None);
+
+        let game = Path::new("C:\\Games\\TestVN");
+        let scan_args: Vec<String> = build_scan_args(game, None, Some("59728"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            scan_args,
+            vec!["scan", "C:\\Games\\TestVN", "--vndb-id", "v59728"]
+        );
+
+        let vfs_args: Vec<String> = build_scan_args(game, Some(1234), Some("V36687"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            vfs_args,
+            vec![
+                "vfs-scan",
+                "C:\\Games\\TestVN",
+                "--pid",
+                "1234",
+                "--vndb-id",
+                "v36687"
+            ]
+        );
+
+        let no_id_args: Vec<String> = build_scan_args(game, None, Some("invalid"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(no_id_args, vec!["scan", "C:\\Games\\TestVN"]);
+
+        // Parse known_db multi-language response (e.g. v59728) and verify cache persistence + switching
+        let scan = parsed(json!({
+            "schema_version": 1,
+            "tool_version": "0.1.6",
+            "engine_id": "unity",
+            "engine_name": "Unity",
+            "status": "Supported",
+            "source": "known_db",
+            "detected_language": "Mixed",
+            "total_chars_no_punct": 419809,
+            "unique_chars_no_punct": 368245,
+            "jp_chars_no_punct": 419809,
+            "cn_chars_no_punct": 325672,
+            "unique_jp_chars_no_punct": 368245,
+            "unique_cn_chars_no_punct": 285169,
+            "notes": [
+                "Reference count from known_wordcounts.json (v59728): local scan returned EncryptedUnsupported",
+                "ja (primary): 419809 chars, 368245 unique, 19779 lines",
+                "zh-Hans: 325672 chars, 285169 unique, 20024 lines",
+                "zh-Hant: 325677 chars, 285174 unique, 20032 lines",
+                "en: 913287 chars, 797921 unique, 19177 lines"
+            ]
+        }));
+        assert_eq!(scan.source, "known_db");
+        assert_eq!(
+            scan.language_counts
+                .iter()
+                .map(|c| (c.code.as_str(), c.chars_no_punct))
+                .collect::<Vec<_>>(),
+            vec![
+                ("jp", 419809),
+                ("zh_cn", 325672),
+                ("zh_tw", 325677),
+                ("en", 913287),
+            ]
+        );
+        let tmp = fixture();
+        let dir = tmp.path();
+        let gdir = dir.join("known_game");
+        cache_result(dir, &gdir, &scan).unwrap();
+        let reloaded = cached(dir, &gdir).unwrap();
+        assert_eq!(reloaded.source, "known_db");
+        assert_eq!(reloaded.language_counts, scan.language_counts);
+        assert_eq!(
+            select_count(&reloaded.language_counts, Some("zh_tw"), 932)
+                .unwrap()
+                .chars_no_punct,
+            325677
+        );
+        assert_eq!(
+            select_count(&reloaded.language_counts, Some("en"), 932)
+                .unwrap()
+                .chars_no_punct,
+            913287
+        );
+    }
+
+    #[test]
+    fn archive_accepts_optional_known_wordcounts_json_and_rejects_invalid_json() {
+        let tmp = fixture();
+        let dir = tmp.path();
+        let stage = tempfile::tempdir_in(dir).unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in FILES {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"MZstub").unwrap();
+        }
+        let db_json = br#"{"schema_version":1,"updated_at":"2026-12-18","games":{}}"#;
+        zip.start_file(
+            "known_wordcounts.json",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(db_json).unwrap();
+        extract(&zip.finish().unwrap().into_inner(), stage.path()).unwrap();
+        fs::write(stage.path().join("manifest.json"), manifest()).unwrap();
+        publish(dir, stage.path()).unwrap();
+        assert!(status(dir).installed);
+        assert_eq!(fs::read(dir.join("known_wordcounts.json")).unwrap(), db_json);
+
+        // Corrupt JSON in known_wordcounts.json must be rejected
+        let bad_stage = tempfile::tempdir_in(dir).unwrap();
+        let mut bad_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in FILES {
+            bad_zip
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            bad_zip.write_all(b"MZstub").unwrap();
+        }
+        bad_zip
+            .start_file(
+                "known_wordcounts.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        bad_zip.write_all(b"{not valid json").unwrap();
+        assert!(extract(&bad_zip.finish().unwrap().into_inner(), bad_stage.path()).is_err());
+    }
+
+    #[test]
     fn independent_handles_exclude_updates_during_scan() {
         let tmp = fixture();
         let scan_lock = runtime_lock(tmp.path()).unwrap();
@@ -1460,7 +1723,7 @@ mod tests {
         let content = "\u{feff}*start\r\nこんにちは、世界！[p]\r\nテストです。[p]\r\n";
         fs::write(&script, content).unwrap();
         let path = game_path(game.path()).unwrap();
-        let result = scan(&dir, &path, None).unwrap();
+        let result = scan(&dir, &path, None, None).unwrap();
         println!("scan: {result:?}");
         assert_eq!(result.chars_no_punct, 12);
         assert_eq!(result.engine_id, "kirikiri");
@@ -1493,7 +1756,7 @@ mod tests {
             .prefix("empty game ")
             .tempdir_in(&dir)
             .unwrap();
-        let result = scan(&dir, game.path(), None).unwrap();
+        let result = scan(&dir, game.path(), None, None).unwrap();
         println!("scan: {result:?}");
         assert_eq!(fs::read_dir(game.path()).unwrap().count(), 0);
         let path = game_path(game.path()).unwrap();

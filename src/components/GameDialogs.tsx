@@ -702,7 +702,11 @@ export function GameEditorDialog({
         </div>
 
         {!emuKey && draft.exe?.trim() && (
-          <GameWordcount key={draft.exe} exe={draft.exe.trim()} />
+          <GameWordcount
+            key={draft.exe}
+            exe={draft.exe.trim()}
+            vndbId={draft.vndb_id?.trim() || undefined}
+          />
         )}
 
         {/* Game Details Form */}

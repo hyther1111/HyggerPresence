@@ -1170,5 +1170,7 @@
   "Update deferred while a word count scan is running.": "正在扫描游戏字数，已推迟更新。",
   "Automatic installation unavailable. Update manually.": "无法自动安装，请手动更新。",
   "Start date": "开始日期",
-  "Finish date": "完成日期"
+  "Finish date": "完成日期",
+  "Known DB": "参考数据库",
+  "Local scripts are encrypted or unsupported. Showing a verified count from the reference database.": "本地脚本已加密或不受支持，当前显示参考数据库中已验证的字数。"
 }
