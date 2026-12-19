@@ -132,6 +132,9 @@ pub trait SystemEnv: Send + Sync {
     fn effective_idle_seconds(&self) -> f64;
     fn pid_exists(&self, pid: u32) -> bool;
     fn resolve_path(&self, raw: &str) -> Option<PathBuf>;
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
 }
 
 /// Live Windows OS implementation backed by `crate::winapi` and `crate::emulators`.
@@ -430,8 +433,26 @@ impl Detector {
         }
     }
 
+    /// True when a game's configured `exe` path points to an existing directory
+    /// (a folder-only backlog/shelf entry without an executable selected yet).
+    pub fn is_folder_only_entry(&self, game: &Value) -> bool {
+        let raw = Self::game_exe(game);
+        if raw.is_empty() {
+            return false;
+        }
+        if let Some(resolved) = self.resolved(raw) {
+            if self.env.is_dir(&resolved) {
+                return true;
+            }
+        }
+        self.env.is_dir(Path::new(raw))
+    }
+
     pub fn game_folder(&self, game: &Value) -> Option<PathBuf> {
         let path = self.resolved(Self::game_exe(game))?;
+        if self.env.is_dir(&path) {
+            return Some(path);
+        }
         path.parent().map(Path::to_path_buf)
     }
 
@@ -461,6 +482,9 @@ impl Detector {
         let Some(game) = games.get(game_idx) else {
             return false;
         };
+        if self.is_folder_only_entry(game) {
+            return false;
+        }
         let Some(folder) = self.game_folder(game) else {
             return false;
         };
@@ -526,6 +550,19 @@ impl Detector {
 
         let raw_exe = Self::game_exe(game);
         let extra_names = Self::game_extra_names(game);
+        let folder_only = self.is_folder_only_entry(game);
+        if folder_only {
+            if extra_names.is_empty() {
+                return HashSet::new();
+            }
+            let mut pids = HashSet::new();
+            for entry in procs.iter() {
+                if !entry.name_lower.is_empty() && extra_names.contains(&entry.name_lower) {
+                    pids.insert(entry.pid);
+                }
+            }
+            return pids;
+        }
         if raw_exe.is_empty() && extra_names.is_empty() {
             return HashSet::new();
         }
@@ -623,6 +660,9 @@ impl Detector {
             }
         }
         for g in games {
+            if self.is_folder_only_entry(g) {
+                continue;
+            }
             let n = path_basename_lower(Self::game_exe(g));
             if !n.is_empty() {
                 *name_counts.entry(n).or_insert(0) += 1;
@@ -694,10 +734,18 @@ impl Detector {
             }
             let raw_exe = Self::game_exe(g);
             let extra_names = Self::game_extra_names(g);
+            let folder_only = self.is_folder_only_entry(g);
+            if folder_only && extra_names.is_empty() {
+                continue;
+            }
             if raw_exe.is_empty() && extra_names.is_empty() {
                 continue;
             }
-            let target_name = path_basename_lower(raw_exe);
+            let target_name = if folder_only {
+                String::new()
+            } else {
+                path_basename_lower(raw_exe)
+            };
             let same_name = name_counts.get(&target_name).copied().unwrap_or(0);
 
             let mut candidate_pids: HashSet<u32> = HashSet::new();
@@ -715,7 +763,11 @@ impl Detector {
             if candidate_pids.is_empty() {
                 continue;
             }
-            let target_path = self.resolved(raw_exe);
+            let target_path = if folder_only {
+                None
+            } else {
+                self.resolved(raw_exe)
+            };
             let target_parent = target_path.as_deref().and_then(Path::parent);
             let mut score = 0;
             let mut pids = HashSet::new();
@@ -775,7 +827,13 @@ impl Detector {
                 if is_emulator_entry(g) || Self::is_blocked_emulator_exe(g) {
                     continue;
                 }
-                let Some(folder) = paths[idx].as_deref().and_then(Path::parent) else {
+                let Some(path) = paths[idx].as_deref() else {
+                    continue;
+                };
+                if self.env.is_dir(path) {
+                    continue;
+                }
+                let Some(folder) = path.parent() else {
                     continue;
                 };
                 let base = norm_path_key(folder);
@@ -844,6 +902,12 @@ impl Detector {
         }
         let mut names = HashSet::new();
         for g in games {
+            if self.is_folder_only_entry(g) {
+                for extra in Self::game_extra_names(g) {
+                    names.insert(extra);
+                }
+                continue;
+            }
             let n = path_basename_lower(Self::game_exe(g));
             if !n.is_empty() {
                 names.insert(n);
@@ -890,9 +954,12 @@ impl Detector {
         }
 
         let raw_exe = Self::game_exe(game);
+        let extra_names = Self::game_extra_names(game);
+        if self.is_folder_only_entry(game) {
+            return !pname.is_empty() && extra_names.contains(&pname);
+        }
         let target_path = self.resolved(raw_exe);
         let target_name = path_basename_lower(raw_exe);
-        let extra_names = Self::game_extra_names(game);
 
         if let (Some(ref tp), Some(ref pe)) = (&target_path, &pexe) {
             if paths_equal(pe, tp) {

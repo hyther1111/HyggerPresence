@@ -1483,3 +1483,107 @@ fn native_exit_waiter_commits_before_the_next_poll() {
     eprintln!("Native waiter to SQLite + JSON persistence after child wait: {elapsed:?}");
     assert!(elapsed < Duration::from_millis(800));
 }
+
+#[test]
+fn test_detector_folder_only_entry_never_matches_parent_siblings_and_preserves_5_tier() {
+    let tmp = test_tempdir();
+    let parent_lib = tmp.path().join("LibraryRoot");
+    let backlog_dir = parent_lib.join("BacklogVN");
+    let sibling_dir = parent_lib.join("SiblingVN");
+    fs::create_dir_all(&backlog_dir).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+
+    let backlog_exe = backlog_dir.join("backlog_game.exe");
+    let sibling_exe = sibling_dir.join("sibling_game.exe");
+    let root_sibling_exe = parent_lib.join("other_in_root.exe");
+    fs::write(&backlog_exe, b"MZ").unwrap();
+    fs::write(&sibling_exe, b"MZ").unwrap();
+    fs::write(&root_sibling_exe, b"MZ").unwrap();
+
+    let env = MockEnv::new();
+    {
+        let mut st = env.state.lock().unwrap();
+        // Populate folder hints for both parent_lib and backlog_dir to ensure folder-only NEVER triggers tier 60
+        st.folder_exes.insert(
+            parent_lib.to_string_lossy().to_lowercase(),
+            HashSet::from([
+                "other_in_root.exe".to_string(),
+                "sibling_game.exe".to_string(),
+                "backlog_game.exe".to_string(),
+            ]),
+        );
+        st.folder_exes.insert(
+            backlog_dir.to_string_lossy().to_lowercase(),
+            HashSet::from(["backlog_game.exe".to_string()]),
+        );
+        st.folder_exes.insert(
+            sibling_dir.to_string_lossy().to_lowercase(),
+            HashSet::from(["sibling_game.exe".to_string(), "sibling_helper.exe".to_string()]),
+        );
+    }
+
+    let mut det = Detector::new(env.clone());
+    let games = vec![
+        // Folder-only shelf entry (no .exe chosen yet)
+        json!({
+            "title": "Backlog VN",
+            "exe": backlog_dir.to_string_lossy(),
+            "vndb_id": "v9001",
+            "manual": true
+        }),
+        // Normal .exe sibling entry in the same parent library folder
+        json!({
+            "title": "Sibling VN",
+            "exe": sibling_exe.to_string_lossy(),
+            "vndb_id": "v9002",
+            "manual": true
+        }),
+    ];
+
+    // 1. game_folder() resolves folder-only path to the directory itself (NOT parent_lib!)
+    assert_eq!(det.game_folder(&games[0]), Some(backlog_dir.clone()));
+    assert_eq!(det.game_folder(&games[1]), Some(sibling_dir.clone()));
+
+    // 2. Running an unrelated sibling .exe in parent_lib must NEVER match the folder-only entry!
+    env.set_proc(
+        501,
+        1,
+        "other_in_root.exe",
+        Some(&root_sibling_exe.to_string_lossy()),
+    );
+    assert!(det.find_active_game(&games).is_none());
+    assert!(det.get_game_pids(&games, 0).is_empty());
+    assert!(!det.pid_matches_game(&games, 501, 0));
+
+    // 3. Running an .exe inside the folder-only entry's own dir also stays idle until user selects an .exe
+    env.clear_procs();
+    env.set_proc(
+        502,
+        1,
+        "backlog_game.exe",
+        Some(&backlog_exe.to_string_lossy()),
+    );
+    assert!(det.find_active_game(&games).is_none());
+    assert!(det.get_game_pids(&games, 0).is_empty());
+
+    // 4. Existing 5-tier .exe matching on the sibling game works untouched (tier 100 exact + tier 60 folder)
+    env.clear_procs();
+    env.set_proc(
+        503,
+        1,
+        "sibling_game.exe",
+        Some(&sibling_exe.to_string_lossy()),
+    );
+    assert_eq!(det.find_active_game(&games), Some((1, HashSet::from([503]))));
+
+    // Tier 60 exclusive folder fallback on sibling game still works (not broken by folder-only sibling!)
+    env.clear_procs();
+    let sibling_helper = sibling_dir.join("sibling_helper.exe");
+    env.set_proc(
+        504,
+        1,
+        "sibling_helper.exe",
+        Some(&sibling_helper.to_string_lossy()),
+    );
+    assert_eq!(det.find_active_game(&games), Some((1, HashSet::from([504]))));
+}

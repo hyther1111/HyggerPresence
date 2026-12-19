@@ -18,6 +18,7 @@ import {
   type MessageDialogState,
 } from "../components/Dialogs";
 import { AddGameDialog, GameEditorDialog } from "../components/GameDialogs";
+import { FolderImportDialog } from "../components/FolderImportDialog";
 import { ReloadIcon, ViewModeIcon } from "../components/Icons";
 import { useI18n } from "../i18n";
 import {
@@ -704,6 +705,8 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   } | null>(null);
   const [dialog, setDialog] = useState<MessageDialogState | null>(null);
   const [showAddDialog, setShowAddDialog] = useState(false);
+  const [addPrefill, setAddPrefill] = useState<{ exe: string; searchQuery: string } | null>(null);
+  const [showFolderImport, setShowFolderImport] = useState(false);
   const [editingGame, setEditingGame] = useState<GameEntry | null>(null);
   const [coverPickerGame, setCoverPickerGame] = useState<GameEntry | null>(null);
 
@@ -1273,6 +1276,15 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
         const msg = String(err);
         if (msg.includes("NO_EXE")) {
           setEditingGame(game);
+        } else if (msg.includes("DIR_ONLY")) {
+          setDialog({
+            title: tr("Start"),
+            message: tr(
+              "This game is linked to a folder only \u2014 no executable (.exe) is selected yet.\n\nOpen Game Details to pick its .exe now?",
+            ),
+            kind: "confirm",
+            onConfirm: () => setEditingGame(game),
+          });
         } else {
           setDialog({ title: tr("Start"), message: msg, kind: "warning" });
         }
@@ -2188,9 +2200,20 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
         <button
           type="button"
           className="btn library-tb-btn"
-          onClick={() => setShowAddDialog(true)}
+          onClick={() => {
+            setAddPrefill(null);
+            setShowAddDialog(true);
+          }}
         >
           {tr("Add game")}
+        </button>
+        <button
+          type="button"
+          className="btn library-tb-btn"
+          title={tr("Import visual novels by scanning subfolder titles against VNDB")}
+          onClick={() => setShowFolderImport(true)}
+        >
+          {tr("Import folder\u2026")}
         </button>
         <button
           type="button"
@@ -2265,11 +2288,30 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
       {showAddDialog && (
         <AddGameDialog
           config={config}
+          initialExe={addPrefill?.exe}
+          initialSearchQuery={addPrefill?.searchQuery}
           onAdd={(newGame) => {
             const next = [...gamesRef.current, newGame];
             void onSaveGames(next).then(() => onRefreshEngine());
           }}
-          onClose={() => setShowAddDialog(false)}
+          onClose={() => {
+            setShowAddDialog(false);
+            setAddPrefill(null);
+          }}
+        />
+      )}
+
+      {showFolderImport && (
+        <FolderImportDialog
+          onImported={async () => {
+            await onRefreshEngine();
+          }}
+          onAddManually={(folderPath, cleanedTitle) => {
+            setShowFolderImport(false);
+            setAddPrefill({ exe: folderPath, searchQuery: cleanedTitle });
+            setShowAddDialog(true);
+          }}
+          onClose={() => setShowFolderImport(false)}
         />
       )}
 

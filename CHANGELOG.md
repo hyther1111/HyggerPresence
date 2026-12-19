@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.4.9 - 2026-12-20
+
+**In short:** Major **Library & Visual Backlog Shelf** upgrade across two steps — customizable responsive cover grid width, visual-only multi-mode sorting with drag-to-reorder protection, and expanded Library filters (Step 1), plus clean folder-only (`is_dir()`) entry support and a strictly read-only **Folder-Title VN Auto-Import** workflow with high-confidence VNDB matching (Step 2).
+
+### Added
+- **Customizable Cover Grid Width, Visual-Only Sorting & Expanded Filters (Step 1):**
+  - Added a live **Cover width** slider (`110px–300px`, default `168px`, double-click or click readout to reset) persisted in `config.json` (`ui.cover_width`), driving a responsive `auto-fill` cover grid that preserves the `168:262` portrait aspect ratio with compact overlay typography at narrow widths.
+  - Added visual-only **Sort by** (`Default (Add order)`, `Title`, `Release year`, `Playtime`, `Last read`, `VNDB rating`, `Bangumi rating`, `ErogameScape rating`) with an **Ascending / Descending** (`↑` / `↓`) toggle persisted in `config.json` (`ui.sort_by`, `ui.sort_dir`) without mutating `games.json`. Missing sort values always stay at the bottom, and manual drag-to-reorder is cleanly guarded outside `Default (Add order)` ascending view.
+  - Expanded the Library filter dropdown with **Played**, **Never played**, **Missing cover**, **Has custom cover**, **Missing VNDB ID**, and **Missing ratings** alongside all existing filters.
+- **Folder-Title VN Auto-Import (Visual Backlog Shelf) (Step 2):**
+  - Added an **Import folder…** button in the Library toolbar opening a dedicated read-only scanner (`src-tauri/src/folder_import.rs` + `FolderImportDialog`) that inspects immediate subfolders (ignoring hidden/system folders), cleans release/archive tags (`[date]`, `[JP]`, `(CHS)`, `【汉化】`, `+全CG`, `+OST`, `v1.0`, `硬盘版`, `免安装`, etc.), and performs strict high-confidence VNDB matching (using `title`, `alttitle`, official `titles`, and `aliases` with exact-match + high Dice/token similarity and clear #2 margin guards).
+  - Added an optional **"Auto-select `.exe` when folder contains only 1 game `.exe`"** toggle (checked by default, filtering out obvious helper/redist/uninstaller executables); folders with multiple or no `.exe` files are still imported cleanly as **Folder only** shelf entries so you can browse covers/ratings now and pick the `.exe` when ready to play.
+  - Added live cancellable progress (`Scanning X / Y…` + **Stop**), zero-duplicate prevention (by both normalized folder path and `vndb_id`), safe append-only batch saving preserving existing playtime and add order, and a tabbed **Imported / Unsure / Already in Library** results summary with one-click **Add manually…** pre-filling `Add game`.
+- **Clean Folder-Only (`is_dir()`) Path Support (Step 2):**
+  - **Open in folder** opens directly inside the directory when a game's path is a folder (preserving `/select` for `.exe` files).
+  - **Word Count Scan** resolves `game_dir` to the directory itself instead of `.parent()`, preventing accidental scans of the parent library folder.
+  - **Game Details `Browse…`** defaults the native Windows file picker directly into the game's directory and shows a clear **Folder only** hint with an **Open in folder** shortcut.
+  - **Detector & Start Safety**: `Detector` never calls `.parent()` on folder-only entries (so they stay safely idle as backlog items and never match sibling `.exe`s, while leaving existing 5-tier `.exe` scoring untouched), and **Start** returns a friendly localized prompt offering to open Game Details to pick the `.exe`.
+- **Translations:** Added full `en`, `zh_TW`, and `zh_CN` translations across all Step 1 and Step 2 features (100% key and format-argument parity, 1,285 keys per locale).
+
 ## 2.4.8 - 2026-12-19
 
 **In short:** Full non-translation **LunaTranslator HOOK parity** across two milestones — multi-thread selection with isolated buffers & all 7 LunaTranslator host settings (Step 1), plus an ordered, toggleable 18-filter Rust text-processing chain covering all 5 HOOK deduplicators and all 13 general text filters (Step 2), with global defaults + per-game overrides and 100% `en` / `zh_TW` / `zh_CN` i18n parity.

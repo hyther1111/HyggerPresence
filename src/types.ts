@@ -510,4 +510,40 @@ export interface BackupStatus {
   auto_backup_count: number;
 }
 
+export interface ImportedFolderItem {
+  folder_name: string;
+  folder_path: string;
+  assigned_path: string;
+  path_kind: "auto_exe" | "folder_only" | string;
+  vndb_id: string;
+  title: string;
+  exe_count: number;
+}
+
+export interface UnsureFolderItem {
+  folder_name: string;
+  folder_path: string;
+  cleaned_query: string;
+  reason_code: "no_results" | "low_confidence" | "ambiguous" | "empty_title" | "network_error" | string;
+  reason_detail: string;
+}
+
+export interface DuplicateFolderItem {
+  folder_name: string;
+  folder_path: string;
+  existing_title: string;
+  vndb_id: string;
+  matched_by: "folder_path" | "vndb_id" | string;
+}
+
+export interface FolderImportReport {
+  root_dir: string;
+  scanned: number;
+  total_folders: number;
+  cancelled: boolean;
+  imported: ImportedFolderItem[];
+  unsure: UnsureFolderItem[];
+  already_in_library: DuplicateFolderItem[];
+}
+
 export type NavIndex = 0 | 1 | 2 | 3 | 4 | 5;

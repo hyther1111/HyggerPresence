@@ -6,6 +6,7 @@ pub mod discord_rpc;
 pub mod egs_webview;
 pub mod emulators;
 pub mod engine;
+pub mod folder_import;
 pub mod hotkey;
 pub mod i18n;
 pub mod img_protocol;
@@ -73,6 +74,7 @@ pub struct AppState {
     pub window_tracker: Arc<WindowStateTracker>,
     pub bulk_ratings_cancel: Arc<AtomicBool>,
     pub user_list_cancel: Arc<AtomicBool>,
+    pub folder_import_cancel: Arc<AtomicBool>,
     pub _instance_guard: Option<InstanceGuard>,
 }
 
@@ -1456,6 +1458,108 @@ fn ratings_format_summary_cmd(game: Value) -> String {
     ratings::format_ratings_summary(&game)
 }
 
+#[tauri::command]
+async fn folder_import_scan_cmd(
+    root_dir: String,
+    auto_select_single_exe: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<folder_import::FolderImportReport, String> {
+    let cancel = Arc::clone(&state.folder_import_cancel);
+    cancel.store(false, Ordering::SeqCst);
+
+    let (existing_snapshot, token) = {
+        let eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tok = eng
+            .config
+            .pointer("/vndb/api_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        (eng.games.clone(), tok)
+    };
+
+    let auto_exe = auto_select_single_exe.unwrap_or(true);
+    let root_path = PathBuf::from(root_dir.trim());
+    let emit_app = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        folder_import::run_folder_import_live(
+            &root_path,
+            &existing_snapshot,
+            token.as_deref(),
+            auto_exe,
+            Some(&cancel),
+            |current, total, folder_name| {
+                let _ = emit_app.emit(
+                    "folder-import://progress",
+                    json!({
+                        "current": current,
+                        "total": total,
+                        "folder_name": folder_name,
+                    }),
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Safely append newly imported games at the end of `eng.games` under the engine lock,
+    // leaving all existing games, playtime, and default add order 100% untouched.
+    if !outcome.new_games.is_empty() {
+        let mut eng = state
+            .engine_service
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut live_index = folder_import::ExistingLibraryIndex::from_games(&eng.games);
+        let mut appended = false;
+        for entry in outcome.new_games {
+            let vid = entry
+                .get("vndb_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let exe = entry
+                .get("exe")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !vid.is_empty() && live_index.find_by_vndb_id(vid).is_some() {
+                continue;
+            }
+            if !exe.is_empty() && live_index.find_by_folder(std::path::Path::new(exe)).is_some() {
+                continue;
+            }
+            let title = entry
+                .get("original")
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("title").and_then(Value::as_str))
+                .unwrap_or("");
+            live_index.insert_imported(std::path::Path::new(exe), title, vid);
+            eng.games.push(entry);
+            appended = true;
+        }
+        if appended {
+            store::save_games(&eng.games)?;
+            eng.sync_session_bounds();
+            eng.sample_clock(None);
+            eng.invalidate_scan_cache();
+            eng.refresh_active_preview();
+        }
+    }
+
+    Ok(outcome.report)
+}
+
+#[tauri::command]
+fn folder_import_cancel_cmd(state: State<'_, AppState>) {
+    state.folder_import_cancel.store(true, Ordering::SeqCst);
+}
+
 // ====================== SCREENSHOT & HOTKEY COMMANDS ======================
 
 fn current_shot_store(state: &State<'_, AppState>) -> ScreenshotStore {
@@ -2354,6 +2458,7 @@ pub fn run() {
         window_tracker,
         bulk_ratings_cancel: Arc::new(AtomicBool::new(false)),
         user_list_cancel: Arc::new(AtomicBool::new(false)),
+        folder_import_cancel: Arc::new(AtomicBool::new(false)),
         _instance_guard: instance_guard,
     };
 
@@ -2759,6 +2864,8 @@ pub fn run() {
             ratings_fetch_bulk_cmd,
             ratings_cancel_bulk_cmd,
             ratings_format_summary_cmd,
+            folder_import_scan_cmd,
+            folder_import_cancel_cmd,
             screenshot_default_dir_cmd,
             screenshot_games_cmd,
             screenshot_list_cmd,

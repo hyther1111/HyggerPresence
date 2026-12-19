@@ -642,6 +642,16 @@ fn game_path(path: &Path) -> Result<PathBuf, String> {
         .map_err(err)
 }
 
+/// Resolve the game directory from a game's configured `path` (which may be either
+/// an executable file or a game directory for folder-only shelf entries).
+pub(crate) fn resolve_game_dir_from_path(raw: &Path) -> Result<PathBuf, String> {
+    if raw.is_dir() {
+        return game_path(raw);
+    }
+    let parent = raw.parent().ok_or("Missing game directory")?;
+    game_path(parent)
+}
+
 fn matches_game(pid: u32, game: &Path) -> bool {
     winapi::process_exe(pid)
         .and_then(|exe| game_path(exe.parent()?).ok())
@@ -924,7 +934,7 @@ impl ReadingSource {
     pub(crate) fn load(exe: &str) -> Option<Self> {
         let dir = root().ok()?;
         let exe = Path::new(exe);
-        let path = game_path(exe.parent()?).ok()?;
+        let path = resolve_game_dir_from_path(exe).ok()?;
         let scan = cached(&dir, &path)?;
         if !status(&dir).installed {
             return None;
@@ -1030,7 +1040,7 @@ pub(crate) async fn wordcount_game_context(
 ) -> Result<GameContext, String> {
     let service = state.engine_service.clone();
     worker(move |dir| {
-        let game_dir = game_path(Path::new(&exe).parent().ok_or("Missing game directory")?)?;
+        let game_dir = resolve_game_dir_from_path(Path::new(&exe))?;
         let result = cached(dir, &game_dir);
         let needs_vfs = result.as_ref().is_some_and(Scan::needs_vfs);
         let pid = if needs_vfs {
@@ -1084,8 +1094,7 @@ fn lookup_game_vndb_id(state: &State<'_, AppState>, game_dir: &str) -> Option<St
         .unwrap_or_else(|e| e.into_inner());
     eng.games.iter().find_map(|g| {
         let exe = pc_exe(g)?;
-        let parent = Path::new(exe).parent()?;
-        let dir = game_path(parent).ok()?;
+        let dir = resolve_game_dir_from_path(Path::new(exe)).ok()?;
         if paths_equal(&dir, &target) {
             normalize_vndb_id(crate::engine::game_str(g, "vndb_id"))
         } else {
@@ -1690,6 +1699,25 @@ mod tests {
         ));
         drop(scan_lock);
         update.try_lock().unwrap();
+    }
+
+    #[test]
+    fn resolve_game_dir_from_path_supports_folder_only_and_exe() {
+        let root = fixture();
+        let game_dir = root.path().join("MyFolderOnlyVN");
+        fs::create_dir(&game_dir).unwrap();
+        let exe_path = game_dir.join("game.exe");
+        fs::write(&exe_path, b"MZ").unwrap();
+
+        let expected = game_path(&game_dir).unwrap();
+        // Directory path must resolve to the directory itself, NOT its parent!
+        let resolved_from_dir = resolve_game_dir_from_path(&game_dir).unwrap();
+        assert!(paths_equal(&resolved_from_dir, &expected));
+        assert!(!paths_equal(&resolved_from_dir, root.path()));
+
+        // Executable path must resolve to its parent game directory
+        let resolved_from_exe = resolve_game_dir_from_path(&exe_path).unwrap();
+        assert!(paths_equal(&resolved_from_exe, &expected));
     }
 
     #[test]

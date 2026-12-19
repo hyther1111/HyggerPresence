@@ -41,6 +41,9 @@ pub fn launch_game(game: &Value, launcher: Option<&Value>) -> Result<(), String>
     if !exe.exists() {
         return Err(format!("Executable not found:\n{}", exe.display()));
     }
+    if exe.is_dir() {
+        return Err("DIR_ONLY".to_string());
+    }
     let cwd = exe.parent().unwrap_or_else(|| Path::new("."));
 
     if let Some(l) = launcher {
@@ -189,32 +192,74 @@ pub fn open_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reveal an executable in Explorer, or open its parent directory if the file is gone.
-/// Exact 1:1 port of `hp2/ui.py:LibraryPage.open_in_folder_of()`.
-pub fn open_in_folder(raw_path: &str) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenFolderTarget {
+    RevealFile(PathBuf),
+    OpenDir(PathBuf),
+}
+
+/// Resolve how Explorer should be opened for a game path:
+/// - Existing directory (`is_dir()`) -> open directly **inside** that directory
+/// - Existing file (`is_file()`) -> reveal the file with `/select`
+/// - Missing file whose parent directory exists -> open the parent directory
+pub fn resolve_open_in_folder_target(raw_path: &str) -> Result<OpenFolderTarget, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("NO_EXE".to_string());
     }
     let target = PathBuf::from(trimmed);
+    if target.is_dir() {
+        return Ok(OpenFolderTarget::OpenDir(target));
+    }
     if target.is_file() {
-        if screenshot::reveal_in_explorer(&target) {
-            return Ok(());
-        }
-        if let Some(parent) = target.parent() {
-            if screenshot::open_folder(parent) {
-                return Ok(());
-            }
-        }
-        return Err(format!("Could not open folder for {}", target.display()));
+        return Ok(OpenFolderTarget::RevealFile(target));
     }
     if let Some(parent) = target.parent() {
         if parent.is_dir() {
-            screenshot::open_folder(parent);
-            return Ok(());
+            return Ok(OpenFolderTarget::OpenDir(parent.to_path_buf()));
         }
     }
     Err(format!("MISSING:{}", target.display()))
+}
+
+/// Resolve the initial directory for a native file/folder dialog from a configured path.
+/// Directories open inside themselves; files open inside their parent directory.
+pub fn resolve_dialog_initial_dir(initial_dir: Option<&str>) -> Option<PathBuf> {
+    let dir = initial_dir?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let path = Path::new(dir);
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
+/// Reveal an executable in Explorer, open a directory directly when `raw_path` is a folder,
+/// or open the parent directory if the file is gone.
+/// Exact 1:1 port of `hp2/ui.py:LibraryPage.open_in_folder_of()` with clean `is_dir()` support.
+pub fn open_in_folder(raw_path: &str) -> Result<(), String> {
+    match resolve_open_in_folder_target(raw_path)? {
+        OpenFolderTarget::OpenDir(dir) => {
+            if screenshot::open_folder(&dir) {
+                Ok(())
+            } else {
+                Err(format!("Could not open folder for {}", dir.display()))
+            }
+        }
+        OpenFolderTarget::RevealFile(target) => {
+            if screenshot::reveal_in_explorer(&target) {
+                return Ok(());
+            }
+            if let Some(parent) = target.parent() {
+                if screenshot::open_folder(parent) {
+                    return Ok(());
+                }
+            }
+            Err(format!("Could not open folder for {}", target.display()))
+        }
+    }
 }
 
 static RE_PROFILE_TAG: LazyLock<Regex> =
@@ -321,20 +366,12 @@ fn run_com_file_dialog(
                 let _ = dialog.SetTitle(PCWSTR(w_title.as_ptr()));
             }
 
-            if let Some(dir) = initial_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let path = Path::new(dir);
-                let folder = if path.is_dir() {
-                    Some(path)
-                } else {
-                    path.parent().filter(|p| p.is_dir())
-                };
-                if let Some(f) = folder {
-                    let w_dir = to_wide(&f.to_string_lossy());
-                    if let Ok(item) =
-                        SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w_dir.as_ptr()), None)
-                    {
-                        let _ = dialog.SetFolder(&item);
-                    }
+            if let Some(f) = resolve_dialog_initial_dir(initial_dir.as_deref()) {
+                let w_dir = to_wide(&f.to_string_lossy());
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w_dir.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&item);
                 }
             }
 
@@ -459,6 +496,50 @@ mod tests {
         assert_eq!(profiles[0].name, "Run in Japanese");
         assert_eq!(profiles[0].guid, "11111111-2222-3333-4444-555555555555");
         assert_eq!(profiles[1].name, "Run in Japanese & Admin");
+    }
+
+    #[test]
+    fn test_folder_only_open_in_folder_initial_dir_and_launch_safety() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let game_dir = tmp.path().join("MyVN");
+        fs::create_dir(&game_dir).unwrap();
+        let exe_file = game_dir.join("game.exe");
+        fs::write(&exe_file, b"MZ").unwrap();
+
+        // 1. Existing directory -> OpenDir(game_dir), NOT parent!
+        assert_eq!(
+            resolve_open_in_folder_target(&game_dir.to_string_lossy()).unwrap(),
+            OpenFolderTarget::OpenDir(game_dir.clone())
+        );
+
+        // 2. Existing file -> RevealFile(exe_file)
+        assert_eq!(
+            resolve_open_in_folder_target(&exe_file.to_string_lossy()).unwrap(),
+            OpenFolderTarget::RevealFile(exe_file.clone())
+        );
+
+        // 3. Missing file inside existing directory -> falls back to OpenDir(game_dir)
+        let missing_exe = game_dir.join("removed.exe");
+        assert_eq!(
+            resolve_open_in_folder_target(&missing_exe.to_string_lossy()).unwrap(),
+            OpenFolderTarget::OpenDir(game_dir.clone())
+        );
+
+        // 4. Dialog initial_dir for directory -> directory itself; for file -> parent directory
+        assert_eq!(
+            resolve_dialog_initial_dir(Some(&game_dir.to_string_lossy())),
+            Some(game_dir.clone())
+        );
+        assert_eq!(
+            resolve_dialog_initial_dir(Some(&exe_file.to_string_lossy())),
+            Some(game_dir.clone())
+        );
+
+        // 5. launch_game on a directory returns clean DIR_ONLY signal instead of spawning Explorer/error
+        let folder_game = serde_json::json!({ "exe": game_dir.to_string_lossy() });
+        assert_eq!(launch_game(&folder_game, None).unwrap_err(), "DIR_ONLY");
     }
 }
 

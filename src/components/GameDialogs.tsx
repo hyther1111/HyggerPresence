@@ -51,19 +51,23 @@ interface VndbSearchHit {
 
 export function AddGameDialog({
   config,
+  initialExe,
+  initialSearchQuery,
   onAdd,
   onClose,
 }: {
   config: AppConfig;
+  initialExe?: string;
+  initialSearchQuery?: string;
   onAdd: (game: GameEntry) => void;
   onClose: () => void;
 }) {
   const { tr } = useI18n();
-  const [exe, setExe] = useState("");
+  const [exe, setExe] = useState(initialExe || "");
   const [emulator, setEmulator] = useState("");
   const [emuTid, setEmuTid] = useState("");
   const [romPath, setRomPath] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
+  const [searchQuery, setSearchQuery] = useState(initialSearchQuery || "");
   const [searchStatus, setSearchStatus] = useState("");
   const [searchResults, setSearchResults] = useState<VndbSearchHit[]>([]);
   const [vndbInput, setVndbInput] = useState("");
@@ -93,7 +97,7 @@ export function AddGameDialog({
   const browseExe = async () => {
     const picked = await invoke<string | null>("pick_file_cmd", {
       title: tr("Select game executable"),
-      initialDir: exe || null,
+      initialDir: exe.trim() || null,
       filters: [{ name: tr("Executable"), pattern: "*.exe" }],
     }).catch(() => null);
     if (picked) onExeChange(picked);
@@ -476,7 +480,7 @@ export function GameEditorDialog({
   const browseExe = async () => {
     const picked = await invoke<string | null>("pick_file_cmd", {
       title: tr("Select game executable"),
-      initialDir: draft.exe || null,
+      initialDir: (draft.exe || "").trim() || null,
       filters: [{ name: tr("Executable"), pattern: "*.exe" }],
     }).catch(() => null);
     if (picked) {
@@ -488,6 +492,11 @@ export function GameEditorDialog({
       }));
     }
   };
+
+  const looksLikeFolderOnly =
+    !emuKey &&
+    Boolean((draft.exe || "").trim()) &&
+    !/\.(exe|bat|cmd|lnk|com)$/i.test((draft.exe || "").trim());
 
   const refreshMetadata = async (site: "all" | "vndb" | "bangumi" | "egs" = "all") => {
     setFetching(true);
@@ -744,6 +753,29 @@ export function GameEditorDialog({
             <button type="button" className="btn" onClick={() => void browseExe()}>
               {tr("Browse\u2026")}
             </button>
+
+            {looksLikeFolderOnly && (
+              <>
+                <div />
+                <div className="help" style={{ gridColumn: "2 / -1", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span>
+                    {tr("Folder only \u2014 click Browse\u2026 to pick the game's .exe when ready to play.")}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "2px 8px", minHeight: 22, fontSize: "8pt" }}
+                    onClick={() =>
+                      void invoke("open_in_folder_cmd", { path: (draft.exe || "").trim() }).catch((e) =>
+                        setFetchMsg(String(e)),
+                      )
+                    }
+                  >
+                    {tr("Open in folder")}
+                  </button>
+                </div>
+              </>
+            )}
 
             <label className="form-label">{tr("Emulator")}</label>
             <select

@@ -6209,6 +6209,131 @@ body.tray-popup-mode #root {
   font-size: 8pt !important;
 }
 
+/* ---------------- Folder-Title VN Auto-Import Modal ---------------- */
+.folder-import-modal {
+  min-width: 0;
+}
+
+.folder-import-current {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.folder-import-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.folder-import-tab {
+  appearance: none;
+  background: var(--surface2);
+  color: var(--subtext);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-family: var(--font-ui);
+  font-size: 8.5pt;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.folder-import-tab[data-active="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+
+[data-expressive="true"] .folder-import-tab {
+  border-radius: 14px;
+  border-color: transparent;
+}
+
+.folder-import-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding: 2px 2px 2px 0;
+}
+
+.folder-import-empty {
+  padding: 18px 12px;
+  text-align: center;
+  border-radius: 8px;
+  background: var(--surface2);
+}
+
+.folder-import-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  min-width: 0;
+}
+
+[data-expressive="true"] .folder-import-row {
+  border-color: transparent;
+  background: var(--surface2);
+  border-radius: 12px;
+}
+
+.folder-import-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.folder-import-folder {
+  font-weight: 600;
+  font-size: 8.8pt;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-import-match {
+  font-size: 8.3pt;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-import-badge {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 7.8pt;
+}
+
+.folder-import-badge[data-kind="auto_exe"] {
+  background: color-mix(in srgb, var(--green) 18%, var(--surface2));
+  color: var(--text);
+}
+
+.folder-import-badge[data-kind="folder_only"] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface2));
+  color: var(--text);
+}
+
+.folder-import-manual-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 4px 10px !important;
+  min-height: 26px !important;
+  font-size: 8.2pt !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .modal-backdrop,
   .modal-dialog,

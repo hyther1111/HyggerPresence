@@ -267,6 +267,97 @@ async function run() {
         unregisterCallback: () => {},
         invoke: async (cmd, args = {}, opts = {}) => {
           if (cmd === "pick_file_cmd") return "C:\\Fixture\\picked.png";
+          if (cmd === "pick_folder_cmd") return "C:\\Fixture\\GalgameShelf";
+          if (cmd === "launch_game_cmd") {
+            const pth = String(args?.game?.exe || "");
+            if (pth && !pth.toLowerCase().endsWith(".exe")) throw "DIR_ONLY";
+            return null;
+          }
+          if (cmd === "folder_import_scan_cmd") {
+            window.emit("folder-import://progress", {
+              current: 1,
+              total: 4,
+              folder_name: "[JP] SingleExeVN",
+            });
+            await new Promise((r) => setTimeout(r, 40));
+            window.emit("folder-import://progress", {
+              current: 4,
+              total: 4,
+              folder_name: "ExistingVN",
+            });
+            const autoExe = args.autoSelectSingleExe !== false;
+            games.push(
+              {
+                title: "SingleExe VN",
+                original: "SingleExe VN",
+                manual: true,
+                exe: autoExe
+                  ? "C:\\Fixture\\GalgameShelf\\[JP] SingleExeVN\\Single.exe"
+                  : "C:\\Fixture\\GalgameShelf\\[JP] SingleExeVN",
+                vndb_id: "v901",
+                year: "2024",
+                total_seconds: 0,
+                image: "https://example.invalid/901.jpg",
+              },
+              {
+                title: "MultiExe VN",
+                original: "MultiExe VN",
+                manual: true,
+                exe: "C:\\Fixture\\GalgameShelf\\MultiExeVN",
+                vndb_id: "v902",
+                year: "2025",
+                total_seconds: 0,
+                image: "https://example.invalid/902.jpg",
+              },
+            );
+            return {
+              root_dir: args.rootDir,
+              scanned: 4,
+              total_folders: 4,
+              cancelled: false,
+              imported: [
+                {
+                  folder_name: "[JP] SingleExeVN",
+                  folder_path: "C:\\Fixture\\GalgameShelf\\[JP] SingleExeVN",
+                  assigned_path: autoExe
+                    ? "C:\\Fixture\\GalgameShelf\\[JP] SingleExeVN\\Single.exe"
+                    : "C:\\Fixture\\GalgameShelf\\[JP] SingleExeVN",
+                  path_kind: autoExe ? "auto_exe" : "folder_only",
+                  vndb_id: "v901",
+                  title: "SingleExe VN",
+                  exe_count: 1,
+                },
+                {
+                  folder_name: "MultiExeVN",
+                  folder_path: "C:\\Fixture\\GalgameShelf\\MultiExeVN",
+                  assigned_path: "C:\\Fixture\\GalgameShelf\\MultiExeVN",
+                  path_kind: "folder_only",
+                  vndb_id: "v902",
+                  title: "MultiExe VN",
+                  exe_count: 2,
+                },
+              ],
+              unsure: [
+                {
+                  folder_name: "[20250418] AmbiguousTitle (CHS)",
+                  folder_path: "C:\\Fixture\\GalgameShelf\\[20250418] AmbiguousTitle (CHS)",
+                  cleaned_query: "AmbiguousTitle",
+                  reason_code: "ambiguous",
+                  reason_detail: "Ambiguous A / Ambiguous B",
+                },
+              ],
+              already_in_library: [
+                {
+                  folder_name: "ExistingVN",
+                  folder_path: "C:\\Fixture\\GalgameShelf\\ExistingVN",
+                  existing_title: "Zeta",
+                  vndb_id: "v10",
+                  matched_by: "vndb_id",
+                },
+              ],
+            };
+          }
+          if (cmd === "folder_import_cancel_cmd") return null;
           if (cmd === "upload_custom_cover_bytes_cmd") {
             logs.push([cmd, Array.from(args.slice(0, 24))]);
             if (logs.filter(([name]) => name === cmd).length === 1) throw "All hosts failed";
@@ -454,8 +545,8 @@ async function run() {
               vndb_verify_token_cmd:{ok:true,permissions:["listread"],username:"Sample"},
               engine_set_record_time_cmd:{record_time:args.enabled,presence_enabled:true},
               engine_set_presence_enabled_cmd:{record_time:true,presence_enabled:args.enabled},
-              load_games_cmd: games,
-              app_info: { app_dir: "Fixture", version: "2.4.8" },
+              load_games_cmd: structuredClone(games),
+              app_info: { app_dir: "Fixture", version: "2.4.9" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -674,7 +765,51 @@ async function run() {
       await filterSel.selectOption("all");
       assert.equal((await calls("save_games_cmd")).length, 0, "filters & sorts never mutate games.json");
 
-      // 4. All 4 themes x 3 locales in Grid view at both 940x640 and 1120x780 -> 0 overflow, 0 errors
+      // 4. Folder-Title VN Auto-Import modal (pick folder, progress, results tabs, Auto .exe + Folder only, Unsure Add manually prefill, Already in Library, DIR_ONLY Start safety)
+      await click("Import folder…");
+      await el(".folder-import-modal").waitFor();
+      await click("Choose folder…");
+      assert.equal(
+        await el(".folder-import-modal input[type=text]").inputValue(),
+        "C:\\Fixture\\GalgameShelf",
+      );
+      await click("Start import");
+      await el(".folder-import-tabs").waitFor();
+      await el(".folder-import-tab").nth(0).filter({ hasText: "Imported (2)" }).waitFor();
+      await el(".folder-import-tab").nth(1).filter({ hasText: "Unsure / Skipped (1)" }).waitFor();
+      await el(".folder-import-tab").nth(2).filter({ hasText: "Already in Library (1)" }).waitFor();
+      await el('.folder-import-badge[data-kind="auto_exe"]').filter({ hasText: "Auto .exe" }).waitFor();
+      await el('.folder-import-badge[data-kind="folder_only"]').filter({ hasText: "Folder only" }).waitFor();
+      // Check Already in Library tab
+      await el(".folder-import-tab").nth(2).click();
+      await el(".folder-import-list").getByText("ExistingVN").waitFor();
+      await el(".folder-import-list").getByText("Matched by VNDB ID").waitFor();
+      // Check Unsure tab + "Add manually…" prefill into AddGameDialog
+      await el(".folder-import-tab").nth(1).click();
+      await el(".folder-import-list").getByText("[20250418] AmbiguousTitle (CHS)").waitFor();
+      await el(".folder-import-manual-btn").first().click();
+      await el(".modal-dialog").getByText("Add game", { exact: true }).waitFor();
+      assert.equal(
+        await el('.modal-dialog input[placeholder*="Path to the game"]').inputValue(),
+        "C:\\Fixture\\GalgameShelf\\[20250418] AmbiguousTitle (CHS)",
+      );
+      assert.equal(
+        await el('.modal-dialog input[placeholder*="Search by title"]').inputValue(),
+        "AmbiguousTitle",
+      );
+      await esc();
+
+      // Verify newly imported MultiExe VN (folder-only) appears in library and triggers friendly DIR_ONLY dialog on Start
+      await el(".library-table tbody tr").filter({ hasText: "MultiExe VN" }).first().click();
+      await el(".library-toolbar .btn-primary").click();
+      await el(".context-menu").getByText("Start (normal)", { exact: true }).click();
+      await el(".modal-dialog").getByText(/linked to a folder only/i).waitFor();
+      await click("Yes");
+      await el(".modal-dialog").getByText("Game Details", { exact: true }).waitFor();
+      await el(".modal-dialog").getByText(/Folder only — click Browse/i).waitFor();
+      await esc();
+
+      // 5. All 4 themes x 3 locales in Grid view at both 940x640 and 1120x780 -> 0 overflow, 0 errors
       await el(".library-icon-btn").first().click();
       await el(".cover-card").first().waitFor();
       for (const vp of [{ width: 940, height: 640 }, { width: 1120, height: 780 }]) {
@@ -691,7 +826,7 @@ async function run() {
           }
         }
       }
-      console.log("PASS cover width auto-fill/aspect-ratio, visual-only 8-mode sorting + drag guard, 16 filters, and 4x3 theme/locale grid checks at 940x640 & 1120x780");
+      console.log("PASS cover width auto-fill/aspect-ratio, visual-only 8-mode sorting + drag guard, 16 filters, folder auto-import modal + DIR_ONLY start safety, and 4x3 theme/locale grid checks at 940x640 & 1120x780");
       return;
     }
     if (process.env.HYGGER_HOOK_PARITY_TEST) {
