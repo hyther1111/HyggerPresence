@@ -5,6 +5,7 @@ interface NumberInputProps {
   value: number;
   onChange: (value: number) => void;
   onBlur?: () => void;
+  onCommit?: () => void;
   min?: number;
   max?: number;
   step?: number;
@@ -23,6 +24,7 @@ export function NumberInput({
   value,
   onChange,
   onBlur,
+  onCommit,
   min,
   max,
   step = 1,
@@ -119,6 +121,13 @@ export function NumberInput({
           focusedRef.current = false;
           setDraft(null);
           onBlur?.();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            setDraft(null);
+            onCommit?.();
+          }
         }}
       />
       {suffix && <span className="number-input-suffix">{suffix}</span>}

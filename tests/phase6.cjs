@@ -662,11 +662,21 @@ async function run() {
         assert.equal(await el("body > .context-menu").count(), 0);
       };
 
-      // Verify single-row Library header (no second controls bar, no cover slider on Library page)
+      // Verify single-row Library header (no second controls bar, no cover slider in List view)
       assert.equal(await el(".library-controls-bar").count(), 0);
+      assert.equal(await el(".library-cover-btn").count(), 0, "cover width button hidden in List view");
       assert.equal(await el(".library-cover-slider").count(), 0);
       assert.equal(await el(".library-sort-select").count(), 0);
       await checkSingleRowHeader("initial 940x640");
+
+      // Verify Settings -> General no longer renders a Cover width control
+      await nav(5);
+      await tab(0);
+      assert.equal(await el(".settings-cover-slider").count(), 0);
+      assert.equal(await el(".settings-cover-width-row").count(), 0);
+      assert.equal(await p.locator(".settings-scroll-body .settings-label", { hasText: /^Cover width$/ }).count(), 0);
+      await nav(0);
+      await el(".library-table tbody tr").first().waitFor();
 
       const defaultOrder = ["Zeta", "Alpha", "Gamma", "Beta", "Delta", "Epsilon"];
       assert.deepEqual(await rowTitles(), defaultOrder);
@@ -753,7 +763,7 @@ async function run() {
       assert.deepEqual(await cardTitles(), defaultOrder);
       assert.equal(await el(".cover-card").first().getAttribute("data-reorder-disabled"), "false");
 
-      // 2. Settings -> General Cover width (step=1 slider, direct typed numeric input, clamping 110..300, Reset 168px) -> updates Library Grid live
+      // 2. Library footer slider-icon popover Cover width (left of Per page:, Grid-only, real-time step=1 drag, typed NumberInput + clamping, Reset 168px)
       const measureGrid = () =>
         p.evaluate(() => {
           const g = document.querySelector(".library-cover-grid");
@@ -769,62 +779,130 @@ async function run() {
             cols,
           };
         });
+      const checkCoverPopoverGeometry = async (label) => {
+        const g = await p.evaluate(() => {
+          const btn = document.querySelector(".library-cover-btn");
+          const pop = document.querySelector(".library-cover-popover");
+          const pager = document.querySelector(".library-pager");
+          const perPage = [...pager.querySelectorAll(".sub")].at(-1);
+          const bRect = btn.getBoundingClientRect();
+          const pRect = pop.getBoundingClientRect();
+          const ppRect = perPage.getBoundingClientRect();
+          return {
+            bRect: { left: bRect.left, right: bRect.right, top: bRect.top, bottom: bRect.bottom },
+            pRect: { left: pRect.left, right: pRect.right, top: pRect.top, bottom: pRect.bottom },
+            ppRect: { left: ppRect.left },
+            vw: window.innerWidth,
+            vh: window.innerHeight,
+          };
+        });
+        assert.ok(g.bRect.right <= g.ppRect.left + 1, `${label}: slider button must be left of Per page:`);
+        assert.ok(g.pRect.bottom <= g.bRect.top + 1, `${label}: popover must sit above slider button`);
+        assert.ok(g.pRect.left >= 0, `${label}: popover clipped left (${g.pRect.left})`);
+        assert.ok(g.pRect.top >= 0, `${label}: popover clipped top (${g.pRect.top})`);
+        assert.ok(g.pRect.right <= g.vw + 1, `${label}: popover clipped right (${g.pRect.right} > ${g.vw})`);
+        assert.ok(g.pRect.bottom <= g.vh + 1, `${label}: popover clipped bottom (${g.pRect.bottom} > ${g.vh})`);
+      };
+
       const expectedRatio = 262 / 168;
       assert.equal((await measureGrid()).cssVar, "168px");
 
-      await nav(5);
-      await tab(0);
-      const coverSlider = el(".settings-cover-slider");
-      const coverNumInput = el(".settings-cover-width-row .number-input-field");
-      const coverResetBtn = el(".settings-cover-reset-btn");
-      await coverSlider.waitFor();
+      const coverBtn = el(".library-cover-btn");
+      await coverBtn.waitFor();
+      assert.equal(await coverBtn.getAttribute("data-active"), "false");
+      assert.equal(await coverBtn.getAttribute("title"), "Cover width: 168px");
+      assert.equal(await el(".library-cover-popover").count(), 0);
+
+      // Open popover -> verify placement above button, left of Per page:, active highlight, no clipping
+      await coverBtn.click();
+      const coverPopover = el(".library-cover-popover");
+      const coverSlider = el(".library-cover-slider");
+      const coverNumInput = el(".library-cover-popover .number-input-field");
+      const coverResetBtn = el(".library-cover-reset-btn");
+      await coverPopover.waitFor();
+      assert.equal(await coverBtn.getAttribute("data-active"), "true");
+      await checkCoverPopoverGeometry("initial 940x640");
+      await check("cover popover open 940x640");
+
       assert.equal(await coverSlider.getAttribute("min"), "110");
       assert.equal(await coverSlider.getAttribute("max"), "300");
       assert.equal(await coverSlider.getAttribute("step"), "1");
       assert.equal(await coverNumInput.getAttribute("step"), "1");
       assert.equal(await coverNumInput.inputValue(), "168");
-      assert.equal(await el(".settings-cover-width-row .number-input-suffix").innerText(), "px");
+      assert.equal(await el(".library-cover-popover .number-input-suffix").innerText(), "px");
       assert.ok(await coverResetBtn.isDisabled());
+
+      // Verify Escape closes popover cleanly
+      await esc();
+      assert.equal(await coverPopover.count(), 0);
+      assert.equal(await coverBtn.getAttribute("data-active"), "false");
+
+      // Re-open & verify outside click closes popover cleanly
+      await coverBtn.click();
+      await coverPopover.waitFor();
+      await el(".library-header .h1").click();
+      assert.equal(await coverPopover.count(), 0);
+
+      // Re-open & test real-time mouse drag on slider (updates --library-cover-w live WITHOUT spamming save_config_cmd, saves once on release)
+      await coverBtn.click();
+      await coverPopover.waitFor();
+      const saveCountBeforeDrag = (await calls("save_config_cmd")).length;
+      const sliderBox = await coverSlider.boundingBox();
+      await p.mouse.move(sliderBox.x + sliderBox.width * 0.3, sliderBox.y + sliderBox.height / 2);
+      await p.mouse.down();
+      await p.mouse.move(sliderBox.x + sliderBox.width * 0.65, sliderBox.y + sliderBox.height / 2, { steps: 6 });
+      const midDragCss = (await measureGrid()).cssVar;
+      const midDragVal = parseInt(midDragCss, 10);
+      assert.ok(midDragVal > 168 && midDragVal <= 300, `expected real-time drag cssVar > 168px, got ${midDragCss}`);
+      assert.equal(
+        (await calls("save_config_cmd")).length,
+        saveCountBeforeDrag,
+        "dragging slider must not spam save_config_cmd before release",
+      );
+      await p.mouse.up();
+      assert.equal((await calls("save_config_cmd")).length, saveCountBeforeDrag + 1, "release persists once");
+      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, midDragVal);
+      assert.equal(await coverBtn.getAttribute("title"), `Cover width: ${midDragVal}px`);
 
       // Test 1px slider step (odd value 169)
       await coverSlider.fill("169");
+      assert.equal((await measureGrid()).cssVar, "169px");
       assert.equal(await coverNumInput.inputValue(), "169");
       assert.ok(await coverResetBtn.isEnabled());
 
-      // Test direct typed clamping on blur (50 -> 110, 999 -> 300, then exact odd 111)
+      // Test direct typed numeric input live update (245) + clamping on blur (50 -> 110) & Enter (999 -> 300) + exact odd 111
+      await coverNumInput.fill("245");
+      assert.equal((await measureGrid()).cssVar, "245px", "typing valid width updates grid live");
+      assert.equal(await coverSlider.inputValue(), "245");
+
       await coverNumInput.fill("50");
       await coverNumInput.blur();
       assert.equal(await coverNumInput.inputValue(), "110");
       assert.equal(await coverSlider.inputValue(), "110");
+      assert.equal((await measureGrid()).cssVar, "110px");
+      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 110);
 
       await coverNumInput.fill("999");
-      await coverNumInput.blur();
+      await coverNumInput.press("Enter");
       assert.equal(await coverNumInput.inputValue(), "300");
       assert.equal(await coverSlider.inputValue(), "300");
+      assert.equal((await measureGrid()).cssVar, "300px");
+      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 300);
 
       await coverNumInput.fill("111");
       await coverNumInput.blur();
       assert.equal(await coverNumInput.inputValue(), "111");
-      await click("Save");
       assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 111);
 
-      // Verify Library Grid immediately reflects 111px with preserved 168:262 ratio
-      await nav(0);
-      await el(".cover-card").first().waitFor();
       const compactM = await measureGrid();
       assert.equal(compactM.cssVar, "111px");
       assert.ok(Math.abs(compactM.ratio - expectedRatio) < 0.06, `compact ratio ${compactM.ratio}`);
       await check("grid 111px 940x640");
 
-      // Set 280px via Settings -> Save -> check 940x640 and 1120x780
-      await nav(5);
+      // Set 280px via numeric input + Enter -> check 940x640 and 1120x780 with popover open
       await coverNumInput.fill("280");
-      await coverNumInput.blur();
-      await click("Save");
+      await coverNumInput.press("Enter");
       assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 280);
-
-      await nav(0);
-      await el(".cover-card").first().waitFor();
       const largeM = await measureGrid();
       assert.equal(largeM.cssVar, "280px");
       assert.ok(largeM.width > compactM.width, "larger width grows cards");
@@ -835,25 +913,26 @@ async function run() {
       await p.setViewportSize({ width: 1120, height: 780 });
       await check("grid 280px 1120x780");
       await checkSingleRowHeader("grid 280px 1120x780");
+      await checkCoverPopoverGeometry("grid 280px 1120x780");
       const largeWide = await measureGrid();
       assert.ok(Math.abs(largeWide.ratio - expectedRatio) < 0.06, `wide ratio ${largeWide.ratio}`);
 
-      // Reset to 168px in Settings -> General & Save -> verify Library Grid resets to 168px
-      await nav(5);
+      // Reset to 168px inside popover -> verify Grid, input, slider, button state & config persistence
       await coverResetBtn.click();
       assert.equal(await coverNumInput.inputValue(), "168");
       assert.equal(await coverSlider.inputValue(), "168");
-      assert.ok(await coverResetBtn.isDisabled());
-      await click("Save");
-      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 168);
-
-      await nav(0);
-      await el(".cover-card").first().waitFor();
       assert.equal((await measureGrid()).cssVar, "168px");
+      assert.ok(await coverResetBtn.isDisabled());
+      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 168);
+      await esc();
+      assert.equal(await coverPopover.count(), 0);
+      assert.equal(await coverBtn.getAttribute("data-active"), "false");
+      assert.equal(await coverBtn.getAttribute("title"), "Cover width: 168px");
 
-      // 3. Expanded + Existing Filters (switch back to list view for fast text checks)
+      // 3. Expanded + Existing Filters (switch back to list view -> slider button hidden)
       await viewBtn.click();
       await el(".library-table tbody tr").first().waitFor();
+      assert.equal(await coverBtn.count(), 0, "cover width button hidden again in List view");
       const filterCases = [
         ["all", defaultOrder],
         ["manual", ["Zeta", "Alpha", "Gamma", "Delta", "Epsilon"]],
@@ -998,13 +1077,18 @@ async function run() {
             await el("select:has(option[value=en])").first().selectOption(lang);
             await nav(0);
             await el(".cover-card").first().waitFor();
+            await coverBtn.click();
+            await coverPopover.waitFor();
             await check(`lib-enhance ${vp.width}x${vp.height} ${theme} ${lang}`);
             await checkSingleRowHeader(`lib-enhance ${vp.width}x${vp.height} ${theme} ${lang}`);
+            await checkCoverPopoverGeometry(`lib-enhance ${vp.width}x${vp.height} ${theme} ${lang}`);
+            await esc();
+            assert.equal(await coverPopover.count(), 0);
             await nav(5);
           }
         }
       }
-      console.log("PASS single-row header + custom sort menu, All/Manual drag-to-reorder, Settings cover width (1px/typed/reset), 16 filters, folder auto-import modal + DIR_ONLY start safety, and 4x3 theme/locale checks at 940x640 & 1120x780");
+      console.log("PASS single-row header + custom sort menu, All/Manual drag-to-reorder, Library footer cover-width popover (1px real-time drag/typed/reset + 4x3 themes/locales), 16 filters, folder auto-import modal + DIR_ONLY start safety at 940x640 & 1120x780");
       return;
     }
     if (process.env.HYGGER_HOOK_PARITY_TEST) {

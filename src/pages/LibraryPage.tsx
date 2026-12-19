@@ -19,7 +19,8 @@ import {
 } from "../components/Dialogs";
 import { AddGameDialog, GameEditorDialog } from "../components/GameDialogs";
 import { FolderImportDialog } from "../components/FolderImportDialog";
-import { ReloadIcon, SortIcon, ViewModeIcon } from "../components/Icons";
+import { ReloadIcon, SlidersIcon, SortIcon, ViewModeIcon } from "../components/Icons";
+import { NumberInput } from "../components/NumberInput";
 import { useI18n } from "../i18n";
 import {
   applyGameCover,
@@ -597,7 +598,10 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   const [sortDir, setSortDir] = useState<LibrarySortDir>(() =>
     normalizeSortDir(config.ui?.sort_dir),
   );
-  const coverWidth = clampCoverWidth(config.ui?.cover_width);
+  const [coverWidth, setCoverWidth] = useState<number>(() =>
+    clampCoverWidth(config.ui?.cover_width),
+  );
+  const [coverPopoverOpen, setCoverPopoverOpen] = useState(false);
   const [pageSize, setPageSize] = useState<number>(() => {
     const raw = config.ui?.library_page_size;
     return typeof raw === "number" && Number.isFinite(raw) ? raw : 50;
@@ -658,8 +662,19 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
       setSortBy(normalizeSortBy(config.ui?.sort_by));
       setSortDir(normalizeSortDir(config.ui?.sort_dir));
       setFilterMode(normalizeFilterMode(config.ui?.library_filter, syncOn));
+      const savedCoverWidth = clampCoverWidth(config.ui?.cover_width);
+      setCoverWidth(savedCoverWidth);
+      lastPersistedCoverWidthRef.current = savedCoverWidth;
     }
   }, [config, syncOn]);
+
+  useEffect(() => {
+    const saved = clampCoverWidth(config.ui?.cover_width);
+    lastPersistedCoverWidthRef.current = saved;
+    if (!coverDragActiveRef.current && coverPendingTypedRef.current === null) {
+      setCoverWidth(saved);
+    }
+  }, [config.ui?.cover_width]);
 
   useEffect(() => {
     if (config.ui?.library_filter !== undefined) {
@@ -696,6 +711,13 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   const fetchBtnRef = useRef<HTMLButtonElement | null>(null);
   const sortBtnRef = useRef<HTMLButtonElement | null>(null);
   const viewOnBtnRef = useRef<HTMLButtonElement | null>(null);
+  const coverAnchorRef = useRef<HTMLDivElement | null>(null);
+  const coverWidthRef = useRef(coverWidth);
+  coverWidthRef.current = coverWidth;
+  const lastPersistedCoverWidthRef = useRef(clampCoverWidth(config.ui?.cover_width));
+  const coverDragActiveRef = useRef(false);
+  const coverPendingTypedRef = useRef<number | null>(null);
+  const coverSaveTimerRef = useRef<number | null>(null);
   const configRef = useRef(config);
   configRef.current = config;
   const gamesRef = useRef(games);
@@ -769,6 +791,149 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
     },
     [onPersistConfig],
   );
+
+  const clearCoverSaveTimer = useCallback(() => {
+    if (coverSaveTimerRef.current !== null) {
+      window.clearTimeout(coverSaveTimerRef.current);
+      coverSaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearCoverSaveTimer, [clearCoverSaveTimer]);
+
+  const commitCoverWidth = useCallback(
+    (rawVal?: number) => {
+      clearCoverSaveTimer();
+      const target = clampCoverWidth(
+        rawVal !== undefined
+          ? rawVal
+          : coverPendingTypedRef.current !== null
+            ? coverPendingTypedRef.current
+            : coverWidthRef.current,
+      );
+      coverPendingTypedRef.current = null;
+      coverWidthRef.current = target;
+      setCoverWidth(target);
+      if (target !== lastPersistedCoverWidthRef.current) {
+        lastPersistedCoverWidthRef.current = target;
+        persistUiPatch({ cover_width: target });
+      }
+    },
+    [clearCoverSaveTimer, persistUiPatch],
+  );
+
+  const scheduleCoverWidthCommit = useCallback(
+    (target: number) => {
+      clearCoverSaveTimer();
+      coverSaveTimerRef.current = window.setTimeout(() => {
+        coverSaveTimerRef.current = null;
+        commitCoverWidth(target);
+      }, 180);
+    },
+    [clearCoverSaveTimer, commitCoverWidth],
+  );
+
+  const closeCoverPopover = useCallback(() => {
+    coverDragActiveRef.current = false;
+    if (coverPendingTypedRef.current !== null || coverSaveTimerRef.current !== null) {
+      commitCoverWidth();
+    }
+    setCoverPopoverOpen(false);
+  }, [commitCoverWidth]);
+
+  useEffect(() => {
+    if (viewMode !== "grid" && coverPopoverOpen) {
+      closeCoverPopover();
+    }
+  }, [viewMode, coverPopoverOpen, closeCoverPopover]);
+
+  useEffect(() => {
+    if (!coverPopoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (coverAnchorRef.current && !coverAnchorRef.current.contains(e.target as Node)) {
+        closeCoverPopover();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeCoverPopover();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [coverPopoverOpen, closeCoverPopover]);
+
+  const handleCoverSliderPointerDown = () => {
+    coverDragActiveRef.current = true;
+    coverPendingTypedRef.current = null;
+    clearCoverSaveTimer();
+    const onWinEnd = () => {
+      window.removeEventListener("pointerup", onWinEnd);
+      window.removeEventListener("pointercancel", onWinEnd);
+      if (coverDragActiveRef.current) {
+        coverDragActiveRef.current = false;
+        commitCoverWidth(coverWidthRef.current);
+      }
+    };
+    window.addEventListener("pointerup", onWinEnd);
+    window.addEventListener("pointercancel", onWinEnd);
+  };
+
+  const handleCoverSliderChange = (rawVal: number) => {
+    const next = clampCoverWidth(rawVal);
+    coverPendingTypedRef.current = null;
+    coverWidthRef.current = next;
+    setCoverWidth(next);
+    if (!coverDragActiveRef.current) {
+      scheduleCoverWidthCommit(next);
+    }
+  };
+
+  const handleCoverSliderKeyUp = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (
+      e.key === "ArrowLeft" ||
+      e.key === "ArrowRight" ||
+      e.key === "ArrowUp" ||
+      e.key === "ArrowDown" ||
+      e.key === "Home" ||
+      e.key === "End" ||
+      e.key === "PageUp" ||
+      e.key === "PageDown"
+    ) {
+      commitCoverWidth(coverWidthRef.current);
+    }
+  };
+
+  const handleCoverNumberChange = (val: number) => {
+    if (!Number.isFinite(val)) return;
+    coverPendingTypedRef.current = val;
+    if (val >= COVER_WIDTH_MIN && val <= COVER_WIDTH_MAX) {
+      const rounded = Math.round(val);
+      coverWidthRef.current = rounded;
+      setCoverWidth(rounded);
+      scheduleCoverWidthCommit(rounded);
+    }
+  };
+
+  const handleCoverNumberCommit = () => {
+    commitCoverWidth(
+      coverPendingTypedRef.current !== null
+        ? coverPendingTypedRef.current
+        : coverWidthRef.current,
+    );
+  };
+
+  const handleResetCoverWidth = () => {
+    coverDragActiveRef.current = false;
+    coverPendingTypedRef.current = null;
+    commitCoverWidth(COVER_WIDTH_DEFAULT);
+  };
 
   // ---- Filtered + Visually Sorted + Paginated games (NEVER mutates `games` / `games.json`) ----
   const filteredGames = useMemo(() => {
@@ -1742,6 +1907,9 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
 
   const toggleViewMode = () => {
     const next = viewMode === "list" ? "grid" : "list";
+    if (next === "list" && coverPopoverOpen) {
+      closeCoverPopover();
+    }
     setViewMode(next);
     persistUiPatch({ library_view: next });
   };
@@ -1830,6 +1998,8 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   );
   const activeSortDirLabel = tr(sortDir === "asc" ? "Ascending" : "Descending");
   const sortButtonTooltip = fmtTr(tr("Sort: %s (%s)"), activeSortLabel, activeSortDirLabel);
+  const coverWidthTooltip = fmtTr(tr("Cover width: %dpx"), coverWidth);
+  const isCoverWidthHighlighted = coverPopoverOpen || coverWidth !== COVER_WIDTH_DEFAULT;
 
   const reorderLockedTooltip = !canManualReorder
     ? tr("Manual drag-to-reorder is available in Default (Add order) view")
@@ -2139,6 +2309,81 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
             {tr("Next") + "  \u203a"}
           </button>
           <div style={{ flex: 1 }} />
+          {viewMode === "grid" && (
+            <div className="library-cover-popover-anchor" ref={coverAnchorRef}>
+              <button
+                type="button"
+                className="btn-flat library-icon-btn library-cover-btn"
+                data-active={isCoverWidthHighlighted ? "true" : "false"}
+                data-open={coverPopoverOpen ? "true" : "false"}
+                data-cover-width={coverWidth}
+                aria-label={coverWidthTooltip}
+                aria-expanded={coverPopoverOpen}
+                aria-haspopup="dialog"
+                title={coverWidthTooltip}
+                onClick={() => {
+                  if (coverPopoverOpen) {
+                    closeCoverPopover();
+                  } else {
+                    setMenuState(null);
+                    setCoverPopoverOpen(true);
+                  }
+                }}
+              >
+                <SlidersIcon
+                  size={16}
+                  color={isCoverWidthHighlighted ? "var(--accent)" : "var(--subtext)"}
+                />
+              </button>
+              {coverPopoverOpen && (
+                <div
+                  className="library-cover-popover"
+                  role="dialog"
+                  aria-label={tr("Cover width")}
+                >
+                  <div className="library-cover-popover-head">
+                    <span className="library-cover-popover-title">{tr("Cover width")}</span>
+                    <button
+                      type="button"
+                      className="btn library-cover-reset-btn"
+                      disabled={coverWidth === COVER_WIDTH_DEFAULT}
+                      title={tr("Reset cover width (168px)")}
+                      onClick={handleResetCoverWidth}
+                    >
+                      {`${tr("Reset")} (${COVER_WIDTH_DEFAULT}px)`}
+                    </button>
+                  </div>
+                  <div className="library-cover-popover-controls">
+                    <input
+                      type="range"
+                      className="library-cover-slider"
+                      min={COVER_WIDTH_MIN}
+                      max={COVER_WIDTH_MAX}
+                      step={1}
+                      value={coverWidth}
+                      aria-label={tr("Cover width")}
+                      onPointerDown={handleCoverSliderPointerDown}
+                      onKeyUp={handleCoverSliderKeyUp}
+                      onBlur={() => commitCoverWidth(coverWidthRef.current)}
+                      onChange={(e) => handleCoverSliderChange(Number(e.target.value))}
+                    />
+                    <NumberInput
+                      value={coverWidth}
+                      min={COVER_WIDTH_MIN}
+                      max={COVER_WIDTH_MAX}
+                      step={1}
+                      suffix="px"
+                      width={106}
+                      ariaLabel={tr("Cover width")}
+                      onChange={handleCoverNumberChange}
+                      onBlur={handleCoverNumberCommit}
+                      onCommit={handleCoverNumberCommit}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           <span className="sub">{tr("Per page:")}</span>
           <select
             className="select library-pagesize-select"

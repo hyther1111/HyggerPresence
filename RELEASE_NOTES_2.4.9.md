@@ -1,7 +1,7 @@
 ## What’s new in 2.4.9
 
 - **Library Cover Width, Visual-Only Sorting & Expanded Filters (Step 1 + UI/UX Polish):**
-  - **Cover width** setting in **Settings → General** (`110px–300px`, default `168px`) with a `1px`-step slider, direct typed numeric input (`px` suffix, clamped `110–300`), and **Reset (168px)** button persisted in `config.json` (`ui.cover_width`), powering a live responsive `auto-fill` grid with preserved `168:262` cover aspect ratio and compact hover overlay styling at narrow widths.
+  - Compact **Sliders icon button** in the Library pagination bar immediately to the left of **Per page:** (Grid view only, with subtle accent highlight while open or customized and localized `Cover width: %dpx` tooltip) opening a floating **Cover width** popover anchored above the footer (`110px–300px`, default `168px`) with a real-time `1px`-step slider (saving cleanly on release), direct typed numeric input (`px` suffix, clamped `110–300` on blur/Enter), and **Reset (168px)** button persisted in `config.json` (`ui.cover_width`), powering a live responsive `auto-fill` grid with preserved `168:262` cover aspect ratio and compact hover overlay styling at narrow widths.
   - Classic single-row Library header with a compact **`⇅` Sort icon button** opening a custom themed menu for all 8 visual-only sort modes (`Default (Add order)`, `Title`, `Release year`, `Playtime`, `Last read`, `VNDB rating`, `Bangumi rating`, `ErogameScape rating`) plus **Ascending (`↑`) / Descending (`↓`)** checkmarks, subtle accent highlight when active, and persistence in `config.json` (`ui.sort_by`, `ui.sort_dir`) without mutating `games.json`. Missing values always sort to the bottom, and manual drag-to-reorder works in both **All** and **Manual** views (leaving non-manual entries undisturbed in `Manual` view) while staying guarded under other filters, non-default sorts, descending order, or active search.
   - Expanded Library filter options adding **Played**, **Never played**, **Missing cover**, **Has custom cover**, **Missing VNDB ID**, and **Missing ratings**.
 - **Folder-Title VN Auto-Import (Visual Backlog Shelf) (Step 2):**
@@ -22,5 +22,5 @@ Download and run the standalone `HyggerPresence.exe`.
 ## SHA-256
 
 ```text
-03C9F72EDA2A0DC22745DA261C4A4920A4389897CF7E90EB42D4E497DC865AC7  HyggerPresence.exe
+EE6F0D53C0C7EF3BB633374E0223623524E84F116EA0A51EA8853542A15B85D7  HyggerPresence.exe
 ```

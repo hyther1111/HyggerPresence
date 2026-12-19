@@ -136,16 +136,6 @@ const SYNC_LABEL_ITEMS: ReadonlyArray<readonly [number, string]> = [
   [5, "Wishlist"],
 ];
 
-const COVER_WIDTH_DEFAULT = 168;
-const COVER_WIDTH_MIN = 110;
-const COVER_WIDTH_MAX = 300;
-
-function clampCoverWidth(val: unknown): number {
-  const num = Number(val);
-  if (!Number.isFinite(num)) return COVER_WIDTH_DEFAULT;
-  return Math.max(COVER_WIDTH_MIN, Math.min(COVER_WIDTH_MAX, Math.round(num)));
-}
-
 function clampIdle(val: unknown): number {
   const num = Number(val);
   if (!Number.isFinite(num) || num <= 0) return IDLE_SECONDS_DEFAULT;
@@ -196,9 +186,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   const [autoFetchVndb, setAutoFetchVndb] = useState(Boolean(config.auto_fetch_vndb));
   const [titleMode, setTitleMode] = useState<"original" | "romanized">(
     config.library_title_mode === "romanized" ? "romanized" : "original",
-  );
-  const [coverWidth, setCoverWidth] = useState<number>(() =>
-    clampCoverWidth(config.ui?.cover_width),
   );
   const [idleSeconds, setIdleSeconds] = useState<number>(clampIdle(config.idle_seconds));
   const [backupStatus, setBackupStatus] = useState<BackupStatus | null>(null);
@@ -307,7 +294,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       setDebugLog(Boolean(cfg.debug_log));
       setAutoFetchVndb(Boolean(cfg.auto_fetch_vndb));
       setTitleMode(cfg.library_title_mode === "romanized" ? "romanized" : "original");
-      setCoverWidth(clampCoverWidth(cfg.ui?.cover_width));
       setIdleSeconds(clampIdle(cfg.idle_seconds));
 
       setTemplates(buildTemplatesDraft(cfg));
@@ -929,9 +915,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       auto_mark_playing: autoMarkPlaying,
     };
 
-    const clampedCoverWidth = clampCoverWidth(coverWidth);
-    setCoverWidth(clampedCoverWidth);
-
     const nextConfig: AppConfig = {
       ...configRef.current,
       client_id: clientId.trim(),
@@ -939,10 +922,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       close_to_tray: closeToTray,
       idle_seconds: clampIdle(idleSeconds),
       auto_fetch_vndb: autoFetchVndb,
-      ui: {
-        ...(configRef.current.ui || {}),
-        cover_width: clampedCoverWidth,
-      },
       vndb: nextVndb,
       ratings: {
         fetch_vndb_rank: rateVndbRank,
@@ -1228,47 +1207,6 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                 <div className="help">
                   {tr(
                     "Choose whether the Library displays original titles (e.g. Japanese) or romanized titles.",
-                  )}
-                </div>
-              </div>
-
-              <div className="settings-field-group" style={{ marginTop: 14 }}>
-                <label className="settings-label">{tr("Cover width")}</label>
-                <div className="row settings-cover-width-row" style={{ gap: 10 }}>
-                  <input
-                    type="range"
-                    className="settings-cover-slider"
-                    min={COVER_WIDTH_MIN}
-                    max={COVER_WIDTH_MAX}
-                    step={1}
-                    value={clampCoverWidth(coverWidth)}
-                    aria-label={tr("Cover width")}
-                    onChange={(e) => setCoverWidth(clampCoverWidth(Number(e.target.value)))}
-                  />
-                  <NumberInput
-                    value={coverWidth}
-                    min={COVER_WIDTH_MIN}
-                    max={COVER_WIDTH_MAX}
-                    step={1}
-                    suffix="px"
-                    width={116}
-                    ariaLabel={tr("Cover width")}
-                    onChange={(v) => setCoverWidth(v)}
-                    onBlur={() => setCoverWidth((v) => clampCoverWidth(v))}
-                  />
-                  <button
-                    type="button"
-                    className="btn settings-cover-reset-btn"
-                    disabled={coverWidth === COVER_WIDTH_DEFAULT}
-                    title={tr("Reset cover width (168px)")}
-                    onClick={() => setCoverWidth(COVER_WIDTH_DEFAULT)}
-                  >
-                    {`${tr("Reset")} (${COVER_WIDTH_DEFAULT}px)`}
-                  </button>
-                </div>
-                <div className="help">
-                  {tr(
-                    "Sets the target card width in Library Grid view (110\u2013300 px, default 168 px). Cards scale proportionally while keeping the 168:262 aspect ratio.",
                   )}
                 </div>
               </div>

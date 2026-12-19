@@ -2195,6 +2195,85 @@ input[type="checkbox"]:checked::after {
   padding-bottom: 3px !important;
 }
 
+.library-cover-popover-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.library-cover-btn[data-active="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.library-cover-btn[data-active="true"]:hover {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.library-cover-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: var(--z-popover);
+  width: 274px;
+  max-width: calc(100vw - 32px);
+  padding: 10px 12px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.38), 0 2px 8px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:root[data-theme-mode="light"] .library-cover-popover {
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+[data-expressive="true"] .library-cover-popover {
+  border-radius: 16px;
+  padding: 11px 13px;
+}
+
+.library-cover-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.library-cover-popover-title {
+  font-size: 8.5pt;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.library-cover-reset-btn {
+  white-space: nowrap;
+  padding: 2px 8px !important;
+  min-height: 24px !important;
+  font-size: 8pt !important;
+}
+
+.library-cover-popover-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.library-cover-slider {
+  flex: 1 1 auto;
+  min-width: 110px;
+  height: 4px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 /* Bottom Toolbar — fits cleanly without ever clipping text */
 .library-toolbar {
   display: flex;
@@ -2910,28 +2989,6 @@ body.is-pointer-reordering * {
 .settings-label {
   color: var(--text);
   font-weight: 500;
-}
-
-.settings-cover-width-row {
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-.settings-cover-slider {
-  flex: 1 1 180px;
-  min-width: 140px;
-  max-width: 260px;
-  height: 4px;
-  margin: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
-.settings-cover-reset-btn {
-  white-space: nowrap;
-  padding: 5px 10px !important;
-  min-height: 28px !important;
-  font-size: 8.5pt !important;
 }
 
 .settings-subtab-pane .settings-field-group {gap: 6px}

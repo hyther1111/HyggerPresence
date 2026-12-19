@@ -295,6 +295,26 @@ export function SortIcon({
   );
 }
 
+/** Compact horizontal sliders icon matching Library icon buttons. */
+export function SlidersIcon({
+  size = 16,
+  color = "currentColor",
+}: {
+  size?: number;
+  color?: string;
+}) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <line x1={2.5} y1={5.5} x2={5.5} y2={5.5} stroke={color} strokeWidth={1.65} strokeLinecap="round" />
+      <line x1={9.5} y1={5.5} x2={15.5} y2={5.5} stroke={color} strokeWidth={1.65} strokeLinecap="round" />
+      <circle cx={7.5} cy={5.5} r={2} stroke={color} strokeWidth={1.65} />
+      <line x1={2.5} y1={12.5} x2={8.5} y2={12.5} stroke={color} strokeWidth={1.65} strokeLinecap="round" />
+      <line x1={12.5} y1={12.5} x2={15.5} y2={12.5} stroke={color} strokeWidth={1.65} strokeLinecap="round" />
+      <circle cx={10.5} cy={12.5} r={2} stroke={color} strokeWidth={1.65} />
+    </svg>
+  );
+}
+
 /** Exact port of `hp2/ui.py:reload_pixmap(size=20, colour)`. */
 export function ReloadIcon({
   size = 18,
