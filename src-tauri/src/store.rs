@@ -118,6 +118,7 @@ pub fn default_config() -> Value {
             "inject_delay_ms": 0,
             "win32_generic_hooks": false,
             "auto_select_matching_contexts": false,
+            "text_filters": [],
         },
     })
 }

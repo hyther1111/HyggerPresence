@@ -53,6 +53,44 @@ export interface HookHostSettings {
   win32_generic_hooks: boolean;
 }
 
+export type FilterKind =
+  | "dedup_char_repeat"
+  | "dedup_line_repeat"
+  | "dedup_sentence_repeat"
+  | "dedup_suffix_shrink"
+  | "dedup_prefix_grow"
+  | "filter_line_breaks"
+  | "remove_spaces"
+  | "filter_control_chars"
+  | "filter_non_shift_jis"
+  | "strip_ruby_braces"
+  | "strip_html_tags"
+  | "unicode_normalize"
+  | "extract_brackets_only"
+  | "filter_ascii_punct"
+  | "filter_digits"
+  | "filter_latin_letters"
+  | "truncate_lines"
+  | "string_replace";
+
+export interface ReplaceRule {
+  enabled: boolean;
+  pattern: string;
+  replacement: string;
+  is_regex: boolean;
+  use_escape: boolean;
+}
+
+export interface TextFilterRule {
+  kind: FilterKind;
+  enabled: boolean;
+  repeat_count?: number;
+  replace_with_space_for_non_cjk?: boolean;
+  line_count?: number;
+  from_end?: boolean;
+  replace_rules?: ReplaceRule[];
+}
+
 export interface SavedThreadMatcher {
   hookname: string;
   hookcode: string;
@@ -66,6 +104,7 @@ export interface GameEntry {
     codepage?: number;
     use_custom_hook_settings?: boolean;
     host_settings?: Partial<HookHostSettings>;
+    text_filters?: TextFilterRule[];
     selected_threads?: SavedThreadMatcher[];
     custom_hook_codes?: string[];
   };
@@ -250,6 +289,7 @@ export interface TextHookConfig {
   inject_delay_ms?: number;
   win32_generic_hooks?: boolean;
   auto_select_matching_contexts?: boolean;
+  text_filters?: TextFilterRule[];
 }
 
 export type CountLanguage = "jp" | "cn" | "zh_cn" | "zh_tw" | "en" | "unknown";
@@ -379,6 +419,7 @@ export interface TextHookSnapshot {
   active_codepage: number;
   use_custom_hook_settings: boolean;
   effective_host_settings: HookHostSettings;
+  effective_text_filters: TextFilterRule[];
   current_session_id: string;
   burst_throttled: boolean;
   history_file_size_bytes: number;

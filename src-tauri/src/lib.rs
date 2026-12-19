@@ -1880,7 +1880,8 @@ fn texthook_update_settings_cmd(
     settings: TextHookSettings,
     state: State<'_, AppState>,
 ) -> Result<TextHookSnapshot, String> {
-    let val = settings.to_value();
+    let snap = state.texthook.update_settings(settings);
+    let val = snap.settings.to_value();
     store::update_config_section("texthook", &val)?;
     {
         let mut eng = state
@@ -1890,7 +1891,6 @@ fn texthook_update_settings_cmd(
             .unwrap_or_else(|e| e.into_inner());
         eng.config["texthook"] = val;
     }
-    let snap = state.texthook.update_settings(settings);
     Ok(snap)
 }
 
@@ -1965,11 +1965,17 @@ fn texthook_select_all_hookcode_cmd(
 fn texthook_update_game_hook_settings_cmd(
     use_custom: bool,
     host_settings: Option<HookHostSettings>,
+    text_filters: Option<Vec<texthook::filters::TextFilterRule>>,
     state: State<'_, AppState>,
 ) -> Result<TextHookSnapshot, String> {
     state
         .texthook
-        .update_game_hook_settings(use_custom, host_settings)
+        .update_game_hook_settings(use_custom, host_settings, text_filters)
+}
+
+#[tauri::command]
+fn texthook_validate_filter_regex_cmd(pattern: String) -> Result<(), String> {
+    texthook::filters::validate_regex_pattern(&pattern)
 }
 
 #[tauri::command]
@@ -2798,6 +2804,7 @@ pub fn run() {
             texthook_toggle_thread_cmd,
             texthook_select_all_hookcode_cmd,
             texthook_update_game_hook_settings_cmd,
+            texthook_validate_filter_regex_cmd,
             texthook_reset_game_hook_settings_cmd,
             texthook_insert_hook_code_cmd,
             texthook_remove_hook_code_cmd,

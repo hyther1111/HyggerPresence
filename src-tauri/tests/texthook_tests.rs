@@ -10,6 +10,14 @@ use hygger_presence_lib::texthook::config::{
     HookHostSettings, ProcessArch, SavedThreadMatcher, TextHookSettings, CODEPAGE_BIG5,
     CODEPAGE_GBK, CODEPAGE_LATIN1, CODEPAGE_SHIFT_JIS, CODEPAGE_UTF8,
 };
+use hygger_presence_lib::texthook::filters::{
+    apply_filter_chain, dedup_char_repeat, dedup_line_repeat, dedup_prefix_grow,
+    dedup_sentence_repeat, dedup_suffix_shrink, default_text_filters, extract_brackets_only,
+    filter_ascii_punct, filter_control_chars, filter_digits, filter_enabled, filter_latin_letters,
+    filter_line_breaks, filter_non_shift_jis, filter_remove_spaces, normalize_filter_chain,
+    strip_html_tags, strip_ruby_braces, string_replace, truncate_lines, unicode_normalize,
+    validate_regex_pattern, FilterKind, ReplaceRule, TextFilterRule, ALL_FILTER_KINDS,
+};
 use hygger_presence_lib::texthook::history::{
     append_history_line, clear_history_file, export_history_to_txt, extend_history_line,
     format_last_n_from_file,
@@ -1836,4 +1844,315 @@ fn test_per_game_override_vs_global_default_resolution() {
     // Toggle override off -> immediately falls back to global defaults!
     profile.use_custom_hook_settings = false;
     assert_eq!(profile.effective_host_settings(&global), global.host_settings());
+}
+
+#[test]
+fn test_all_5_hook_deduplicators_and_false_positive_guards() {
+    // 1. dedup_char_repeat: Auto (0/1) preserves v2.4.6 EmbedKrkrZ Case A & B + guards;
+    //    Explicit N >= 2 collapses by exact repeat factor.
+    let case_a = "「それとも、プレレゼゼンントトをを無無下下ににすすするるっってていいううのの？？」」";
+    let case_a_clean = "「それとも、プレゼントを無下にするっていうの？」";
+    let case_b = "「そういうわわけけ、、どどううししてててもも納納得得ででききなないいなならら、、こここれれががアアタタシシかかららののククリリススママススププレレゼゼンントトっっててこここととににししてて♪♪」」";
+    let case_b_clean = "「そういうわけ、どうしても納得できないなら、これがアタシからのクリスマスプレゼントってことにして♪」";
+    assert_eq!(dedup_char_repeat(case_a, 0), case_a_clean);
+    assert_eq!(dedup_char_repeat(case_a, 1), case_a_clean);
+    assert_eq!(dedup_char_repeat(case_b, 0), case_b_clean);
+    assert_eq!(dedup_char_repeat(case_b, 1), case_b_clean);
+
+    // Explicit N=3 (LunaTranslator doc example) & N=2.
+    assert_eq!(dedup_char_repeat("恵恵恵麻麻麻さささんんん", 3), "恵麻さん");
+    assert_eq!(
+        dedup_char_repeat("恵恵恵麻麻麻さささんんんははは再再再びびび", 3),
+        "恵麻さんは再び"
+    );
+    assert_eq!(dedup_char_repeat("いいいいいいこここととと", 3), "いいこと");
+    assert_eq!(dedup_char_repeat("ここんんににちちはは", 2), "こんにちは");
+    assert_eq!(dedup_char_repeat("HHeelllloo", 2), "Hello");
+    assert_eq!(dedup_char_repeat("「恵恵恵麻麻麻」", 3), "「恵麻」");
+
+    // 2. dedup_line_repeat: Auto & explicit N (concatenated & newline-separated).
+    let emasan = "恵麻さんは再び液タブへ視線を落とす。";
+    assert_eq!(dedup_line_repeat(&emasan.repeat(3), 0), emasan);
+    assert_eq!(
+        dedup_line_repeat(&format!("{emasan}\n{emasan}\n{emasan}"), 0),
+        emasan
+    );
+    assert_eq!(dedup_line_repeat("ABCDABCDABCD", 0), "ABCD");
+    assert_eq!(dedup_line_repeat("ABCDABCDABCD", 3), "ABCD");
+    assert_eq!(dedup_line_repeat("ABCDABCD", 2), "ABCD");
+    // Explicit N=3 does NOT touch 2-copy string.
+    assert_eq!(dedup_line_repeat("ABCDABCD", 3), "ABCDABCD");
+    assert_eq!(dedup_line_repeat("ABCD\nABCD\nABCD", 3), "ABCD");
+
+    // 3. dedup_sentence_repeat: mixed per-sentence repeat counts (`S1×3 + S2×1 + S3×2 -> S1S2S3`).
+    let s1 = "恵麻さん……";
+    let s2 = "本当に";
+    let s3 = "大丈夫ですか？";
+    let mixed = format!("{s1}{s1}{s1}{s2}{s3}{s3}");
+    assert_eq!(dedup_sentence_repeat(&mixed), format!("{s1}{s2}{s3}"));
+    let mixed_nl = format!("{s1}\n{s1}\n{s1}\n{s2}\n{s3}\n{s3}");
+    assert_eq!(
+        dedup_sentence_repeat(&mixed_nl),
+        format!("{s1}\n{s2}\n{s3}")
+    );
+
+    // 4. dedup_suffix_shrink (`ABCDBCDCDD -> ABCD`).
+    assert_eq!(dedup_suffix_shrink("ABCDBCDCDD"), "ABCD");
+    assert_eq!(dedup_suffix_shrink("ABCD\nBCD\nCD\nD"), "ABCD");
+    assert_eq!(dedup_suffix_shrink("恵麻さん麻さんさんん"), "恵麻さん");
+    assert_eq!(dedup_suffix_shrink("こんにちは"), "こんにちは");
+
+    // 5. dedup_prefix_grow (`AABABCABCD -> ABCD`).
+    assert_eq!(dedup_prefix_grow("AABABCABCD"), "ABCD");
+    assert_eq!(dedup_prefix_grow("A\nAB\nABC\nABCD"), "ABCD");
+    assert_eq!(
+        dedup_prefix_grow("AABABCABCD\n恵恵麻恵麻さ恵麻さん"),
+        "ABCD\n恵麻さん"
+    );
+    assert_eq!(dedup_prefix_grow("こんにちは"), "こんにちは");
+
+    // Strict false-positive guards across ALL 5 deduplicators in Auto mode!
+    let protected_samples = [
+        "いいこと",
+        "ここにある",
+        "おおきい",
+        "ドキドキ",
+        "まだまだ",
+        "いろいろ",
+        "それぞれ",
+        "だんだん",
+        "……そうか",
+        "ああああああ",
+        "bookkeeper",
+        "committee",
+        "balloon",
+        "mississippi",
+    ];
+    for sample in protected_samples {
+        assert_eq!(dedup_char_repeat(sample, 0), sample, "char_repeat: {sample}");
+        assert_eq!(dedup_line_repeat(sample, 0), sample, "line_repeat: {sample}");
+        assert_eq!(dedup_sentence_repeat(sample), sample, "sentence_repeat: {sample}");
+        assert_eq!(dedup_suffix_shrink(sample), sample, "suffix_shrink: {sample}");
+        assert_eq!(dedup_prefix_grow(sample), sample, "prefix_grow: {sample}");
+    }
+}
+
+#[test]
+fn test_all_13_general_text_filters() {
+    // 6. filter_line_breaks (default vs non-CJK space mode).
+    assert_eq!(filter_line_breaks("おかし\nいこと", false), "おかしいこと");
+    assert_eq!(filter_line_breaks("おかし\nいこと", true), "おかしいこと");
+    assert_eq!(filter_line_breaks("Hello,\r\nworld!\nHow are you?", false), "Hello,world!How are you?");
+    assert_eq!(filter_line_breaks("Hello,\r\nworld!\nHow are you?", true), "Hello, world! How are you?");
+
+    // 7. remove_spaces.
+    assert_eq!(filter_remove_spaces("　こんにちは \t 世界　"), "こんにちは世界");
+    assert_eq!(filter_remove_spaces("俺の HP は 50"), "俺のHPは50");
+
+    // 8. filter_control_chars (strips 0x00..=0x1F and 0x7F, preserving \n).
+    assert_eq!(
+        filter_control_chars("\x00\x01Hello\x07\tWorld\x1B\nLine2\x7F"),
+        "HelloWorld\nLine2"
+    );
+
+    // 9. filter_non_shift_jis (exact LunaTranslator doc example + ASCII/newline preservation).
+    assert_eq!(
+        filter_non_shift_jis("エマさんԟのイԠラストは全部大好き！"),
+        "エマさんのイラストは全部大好き！"
+    );
+    assert_eq!(
+        filter_non_shift_jis("ABC 123\nエマさん🌸テスト"),
+        "ABC 123\nエマさんテスト"
+    );
+
+    // 10. strip_ruby_braces (exact LunaTranslator doc example + remaining `{...}` non-greedy strip).
+    assert_eq!(
+        strip_ruby_braces("「{恵麻/えま}さん、まだ{起き:おき}てる？」"),
+        "「恵麻さん、まだ起きてる？」"
+    );
+    assert_eq!(
+        strip_ruby_braces("{color=red}「{漢字/かんじ}」{wait}終わり"),
+        "「漢字」終わり"
+    );
+
+    // 11. strip_html_tags.
+    assert_eq!(
+        strip_html_tags("<div id=\"dsds\">こんにちは</div><br/><span>世界</span>"),
+        "こんにちは世界"
+    );
+    assert_eq!(strip_html_tags("a < b and c > d"), "a  d");
+    assert_eq!(strip_html_tags("a < b"), "a < b");
+
+    // 12. unicode_normalize (NFKC).
+    assert_eq!(
+        unicode_normalize("？？？（Ｉ ｇｕｅｓｓ...）"),
+        "???(I guess...)"
+    );
+
+    // 13. extract_brackets_only (dialogue extraction + narration preservation).
+    assert_eq!(
+        extract_brackets_only("こなみ「ひとめぼれってやつだよね……」"),
+        "「ひとめぼれってやつだよね……」"
+    );
+    assert_eq!(
+        extract_brackets_only("Ａ「おはよう」地の文Ｂ「こんにちは」"),
+        "「おはよう」「こんにちは」"
+    );
+    assert_eq!(
+        extract_brackets_only("春の風が優しく吹いていた。"),
+        "春の風が優しく吹いていた。"
+    );
+
+    // 14. filter_ascii_punct.
+    assert_eq!(
+        filter_ascii_punct("Hello, [world]! (a/b) 「日本語！」"),
+        "Hello world ab 「日本語！」"
+    );
+
+    // 15. filter_digits.
+    assert_eq!(filter_digits("第12話: Score 980点"), "第話: Score 点");
+
+    // 16. filter_latin_letters.
+    assert_eq!(filter_latin_letters("HP500 こんにちはWorld!"), "500 こんにちは!");
+
+    // 17. truncate_lines (from start and from end).
+    let three = "line1\nline2\nline3";
+    assert_eq!(truncate_lines(three, 1, false), "line1");
+    assert_eq!(truncate_lines(three, 2, false), "line1\nline2");
+    assert_eq!(truncate_lines(three, 1, true), "line3");
+    assert_eq!(truncate_lines(three, 2, true), "line2\nline3");
+    assert_eq!(truncate_lines(three, 10, false), three);
+
+    // 18. string_replace (literal, escape, regex, invalid regex non-panic, disabled skipped).
+    let rules = vec![
+        ReplaceRule {
+            enabled: true,
+            pattern: "foo".into(),
+            replacement: "bar".into(),
+            is_regex: false,
+            use_escape: false,
+        },
+        ReplaceRule {
+            enabled: false,
+            pattern: "bar".into(),
+            replacement: "DISABLED".into(),
+            is_regex: false,
+            use_escape: false,
+        },
+        ReplaceRule {
+            enabled: true,
+            pattern: r"\t".into(),
+            replacement: " ".into(),
+            is_regex: false,
+            use_escape: true,
+        },
+        ReplaceRule {
+            enabled: true,
+            pattern: r"\[invalid_regex(".into(), // invalid regex must NEVER panic!
+            replacement: "X".into(),
+            is_regex: true,
+            use_escape: false,
+        },
+        ReplaceRule {
+            enabled: true,
+            pattern: r"\[([^\]]+)\]".into(),
+            replacement: "「$1」".into(),
+            is_regex: true,
+            use_escape: false,
+        },
+    ];
+    assert_eq!(string_replace("foo\t[恵麻]", &rules), "bar 「恵麻」");
+    assert!(validate_regex_pattern(r"\[([^\]]+)\]").is_ok());
+    assert!(validate_regex_pattern(r"[unclosed").is_err());
+}
+
+#[test]
+fn test_filter_order_dependence_legacy_migration_and_utf8_stress() {
+    // 1. Filter-order dependence: NFKC before ASCII punct strips fullwidth `？（...）`
+    //    after normalizing them to ASCII, whereas ASCII punct before NFKC keeps `？（）`!
+    let mut nfkc = TextFilterRule::default_for(FilterKind::UnicodeNormalize);
+    nfkc.enabled = true;
+    let mut punct = TextFilterRule::default_for(FilterKind::FilterAsciiPunct);
+    punct.enabled = true;
+
+    let sample = "？？？（Ｉ ｇｕｅｓｓ...）";
+    assert_eq!(
+        apply_filter_chain(sample, &[nfkc.clone(), punct.clone()]),
+        "I guess"
+    );
+    assert_eq!(
+        apply_filter_chain(sample, &[punct, nfkc]),
+        "???(I guess)"
+    );
+
+    // 2. Order dependence: strip_ruby_braces vs filter_ascii_punct on `{恵麻/えま}`.
+    let mut ruby = TextFilterRule::default_for(FilterKind::StripRubyBraces);
+    ruby.enabled = true;
+    let mut ascii_p = TextFilterRule::default_for(FilterKind::FilterAsciiPunct);
+    ascii_p.enabled = true;
+    assert_eq!(
+        apply_filter_chain("「{恵麻/えま}さん」", &[ruby.clone(), ascii_p.clone()]),
+        "「恵麻さん」"
+    );
+    assert_eq!(
+        apply_filter_chain("「{恵麻/えま}さん」", &[ascii_p, ruby]),
+        "「恵麻えまさん」"
+    );
+
+    // 3. Normalization guarantees all 18 filters are present and deduplicated.
+    let partial = vec![TextFilterRule {
+        kind: FilterKind::StripHtmlTags,
+        enabled: true,
+        ..TextFilterRule::default_for(FilterKind::StripHtmlTags)
+    }];
+    let normalized = normalize_filter_chain(partial);
+    assert_eq!(normalized.len(), ALL_FILTER_KINDS.len());
+    assert_eq!(normalized[0].kind, FilterKind::StripHtmlTags);
+    assert!(normalized[0].enabled);
+
+    // 4. Legacy v2.4.7 config migration (no `text_filters` key) maps flags into default order.
+    let legacy_v247 = json!({
+        "texthook": {
+            "enabled": true,
+            "dedup_repeated_chars": false,
+            "merge_line_breaks": true,
+            "remove_spaces": true
+        }
+    });
+    let settings = TextHookSettings::from_config(&legacy_v247);
+    let resolved = settings.resolved_text_filters();
+    assert_eq!(resolved.len(), 18);
+    assert!(!filter_enabled(&resolved, FilterKind::DedupCharRepeat));
+    assert!(filter_enabled(&resolved, FilterKind::FilterLineBreaks));
+    assert!(filter_enabled(&resolved, FilterKind::RemoveSpaces));
+    let pipe_cfg = settings.pipeline_config();
+    assert_eq!(clean_text_line("ここんん\n テスト", &pipe_cfg), "ここんんテスト");
+
+    // 5. UTF-8 / multibyte / emoji / stress safety: zero panics on extreme inputs.
+    let mut all_enabled = default_text_filters();
+    for rule in &mut all_enabled {
+        rule.enabled = true;
+        if rule.kind == FilterKind::StringReplace {
+            rule.replace_rules = vec![
+                ReplaceRule {
+                    enabled: true,
+                    pattern: "(((".into(), // invalid regex
+                    replacement: "\\".into(),
+                    is_regex: true,
+                    use_escape: true,
+                },
+                ReplaceRule {
+                    enabled: true,
+                    pattern: "🌸".into(),
+                    replacement: "★".into(),
+                    is_regex: false,
+                    use_escape: false,
+                },
+            ];
+        }
+    }
+    let tricky = "🌸\u{FEFF}\x00\x1F<div>こなみ「{恵麻/えま}さんԟ123ABC！」</div>\r\n🌸テスト";
+    let _ = apply_filter_chain(tricky, &all_enabled);
+    let huge = "あいうえお🌸".repeat(500);
+    let _ = apply_filter_chain(&huge, &all_enabled);
 }

@@ -15,6 +15,7 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod filters;
 pub mod history;
 pub mod host_worker;
 pub mod installer;
@@ -31,6 +32,7 @@ use crate::texthook::config::{
     profiles_file, save_profiles_to, GameHookProfile, HookHostSettings, ProcessArch,
     SavedThreadMatcher, TextHookSettings,
 };
+use crate::texthook::filters::{normalize_filter_chain, TextFilterRule};
 use crate::texthook::history::{
     append_history_line, clear_history_file, default_history_dir, export_history_to_txt,
     extend_history_line, format_last_n_from_file, history_file_in, new_session_id,
@@ -166,6 +168,7 @@ pub struct TextHookSnapshot {
     pub active_codepage: u32,
     pub use_custom_hook_settings: bool,
     pub effective_host_settings: HookHostSettings,
+    pub effective_text_filters: Vec<TextFilterRule>,
     pub current_session_id: String,
     pub burst_throttled: bool,
     pub history_file_size_bytes: u64,
@@ -300,7 +303,8 @@ struct InnerState {
 
 impl InnerState {
     fn new(hook_dir: &PathBuf, settings: TextHookSettings) -> Self {
-        let settings = settings.normalized();
+        let mut settings = settings.normalized();
+        settings.sync_flags_from_filters();
         let now = Instant::now();
         let default_cp = settings.codepage;
         Self {
@@ -370,6 +374,10 @@ impl InnerState {
 
     fn effective_host_settings(&self) -> HookHostSettings {
         self.saved_profile.effective_host_settings(&self.settings)
+    }
+
+    fn effective_text_filters(&self) -> Vec<TextFilterRule> {
+        self.saved_profile.effective_text_filters(&self.settings)
     }
 
     fn effective_codepage(&self) -> u32 {
@@ -554,6 +562,7 @@ impl InnerState {
             .or_else(|| self.saved_profile.selected_thread_sig.clone());
 
         let effective_host = self.effective_host_settings();
+        let effective_filters = self.effective_text_filters();
         let now_ms = self.now_ms();
         TextHookSnapshot {
             install_status: self.install_status.clone(),
@@ -580,6 +589,7 @@ impl InnerState {
             active_codepage: effective_host.codepage,
             use_custom_hook_settings: self.saved_profile.use_custom_hook_settings,
             effective_host_settings: effective_host,
+            effective_text_filters: effective_filters,
             current_session_id: self.current_session_id.clone(),
             burst_throttled: self.burst_guard.is_throttled(now_ms),
             history_file_size_bytes: self.history_file_size_bytes,
@@ -1117,7 +1127,7 @@ impl TextHookService {
     }
 
     pub fn update_settings(&self, next: TextHookSettings) -> TextHookSnapshot {
-        let next = next.normalized();
+        let mut next = next.normalized();
 
         let should_detach;
         let worker_update: Option<HookHostSettings>;
@@ -1125,14 +1135,22 @@ impl TextHookService {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_host = st.effective_host_settings();
+            let prev_filters = st.effective_text_filters();
             should_detach = !next.enabled && st.attached_pid.is_some();
-            let reformat = st.settings.dedup_repeated_chars != next.dedup_repeated_chars
-                || st.settings.merge_line_breaks != next.merge_line_breaks
-                || st.settings.remove_spaces != next.remove_spaces;
+
+            // Seamless bidirectional sync between ordered filter chain and legacy quick toggles.
+            if next.text_filters != st.settings.text_filters && !next.text_filters.is_empty() {
+                next.sync_flags_from_filters();
+            } else if !next.text_filters.is_empty() {
+                next.sync_filters_from_flags();
+            }
+
             let auto_select_turned_on =
                 !st.settings.auto_select_matching_contexts && next.auto_select_matching_contexts;
             st.settings = next.clone();
             let next_host = st.effective_host_settings();
+            let next_filters = st.effective_text_filters();
+            let reformat = prev_filters != next_filters;
 
             if auto_select_turned_on {
                 let keys: Vec<(ThreadKey, String, String)> = st
@@ -1152,7 +1170,9 @@ impl TextHookService {
             if next_host.codepage != prev_host.codepage {
                 st.clear_thread_previews();
             } else if reformat {
-                let cfg = st.settings.pipeline_config_with_host(next_host);
+                let cfg = st
+                    .settings
+                    .pipeline_config_with_effective(next_host, next_filters);
                 let selected = st.selected_threads.clone();
                 let mut current = None;
                 for (key, info) in &mut st.threads {
@@ -1272,12 +1292,29 @@ impl TextHookService {
         (self.snapshot(), updated_global)
     }
 
-    /// Update per-game custom HOOK host settings (all 7 LunaTranslator host settings)
-    /// for the currently active/targeted game, or toggle per-game override on/off.
+    /// Update per-game custom HOOK host settings (all 7 LunaTranslator host settings) and/or
+    /// per-game ordered text filter chain for the currently active/targeted game, or toggle
+    /// per-game override on/off.
     pub fn update_game_hook_settings(
         &self,
         use_custom: bool,
         host_settings: Option<HookHostSettings>,
+        text_filters: Option<Vec<TextFilterRule>>,
+    ) -> Result<TextHookSnapshot, String> {
+        self.apply_game_hook_settings(use_custom, host_settings, text_filters, false)
+    }
+
+    /// Clear per-game HOOK host setting and text filter overrides and revert to global defaults.
+    pub fn reset_game_hook_settings(&self) -> Result<TextHookSnapshot, String> {
+        self.apply_game_hook_settings(false, None, None, true)
+    }
+
+    fn apply_game_hook_settings(
+        &self,
+        use_custom: bool,
+        host_settings: Option<HookHostSettings>,
+        text_filters: Option<Vec<TextFilterRule>>,
+        clear_saved: bool,
     ) -> Result<TextHookSnapshot, String> {
         let (save_args, worker_update, insert_pc_hooks_pid, prev_cp, next_cp) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1285,6 +1322,12 @@ impl TextHookService {
                 return Err("No active game selected for per-game HOOK settings.".to_string());
             }
             let prev_host = st.effective_host_settings();
+            let prev_filters = st.effective_text_filters();
+            if clear_saved {
+                st.saved_profile.host_settings = None;
+                st.saved_profile.text_filters = None;
+                st.saved_profile.codepage = None;
+            }
             st.saved_profile.use_custom_hook_settings = use_custom;
             if use_custom {
                 let next_hs = host_settings
@@ -1295,17 +1338,43 @@ impl TextHookService {
                     })
                     .normalized();
                 st.saved_profile.host_settings = Some(next_hs);
+                let next_tf = text_filters
+                    .map(normalize_filter_chain)
+                    .unwrap_or_else(|| {
+                        st.saved_profile
+                            .text_filters
+                            .clone()
+                            .unwrap_or_else(|| prev_filters.clone())
+                    });
+                st.saved_profile.text_filters = Some(next_tf);
                 st.saved_profile.codepage = None;
             } else {
                 // Turning off per-game override reverts immediately to global defaults.
                 st.saved_profile.codepage = None;
             }
             let next_host = st.effective_host_settings();
+            let next_filters = st.effective_text_filters();
             if next_host.codepage != prev_host.codepage {
                 st.clear_thread_previews();
                 if st.analytics.row.progress_mode_explicit == Some(false) {
                     st.analytics.row.progress_mode =
                         ProgressMode::default_for_codepage(next_host.codepage);
+                }
+            } else if next_filters != prev_filters {
+                let cfg = st
+                    .settings
+                    .pipeline_config_with_effective(next_host, next_filters);
+                let selected = st.selected_threads.clone();
+                let mut current = None;
+                for (key, info) in &mut st.threads {
+                    let text = clean_text_line(&info.raw_preview, &cfg);
+                    info.last_text = truncate_tail_chars(&text, next_host.max_cache_len);
+                    if selected.contains(key) {
+                        current = Some(text);
+                    }
+                }
+                if let Some(text) = current {
+                    st.deduplicator.reformat_preview(text);
                 }
             } else if next_host.max_cache_len < prev_host.max_cache_len {
                 st.retruncate_thread_previews(next_host.max_cache_len);
@@ -1355,19 +1424,6 @@ impl TextHookService {
         }
         self.notify_state();
         Ok(self.snapshot())
-    }
-
-    /// Clear per-game HOOK host setting overrides and revert to global defaults.
-    pub fn reset_game_hook_settings(&self) -> Result<TextHookSnapshot, String> {
-        {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st.target_game_key.is_empty() {
-                return Err("No active game selected for per-game HOOK settings.".to_string());
-            }
-            st.saved_profile.host_settings = None;
-            st.saved_profile.codepage = None;
-        }
-        self.update_game_hook_settings(false, None)
     }
 
     pub fn toggle_copy_paused(&self) -> bool {
@@ -1995,7 +2051,8 @@ impl TextHookService {
             if !due.is_empty() {
                 let now_ms = st.now_ms();
                 let host = st.effective_host_settings();
-                let pipe_cfg = st.settings.pipeline_config_with_host(host);
+                let filters = st.effective_text_filters();
+                let pipe_cfg = st.settings.pipeline_config_with_effective(host, filters);
                 let pre_cap = pre_cleanup_hard_cap(host.max_buffer_size, host.max_output_len);
 
                 for (key, raw_chunk) in due {
@@ -3127,7 +3184,7 @@ mod tests {
             inject_delay_ms: 1500,
             win32_generic_hooks: true,
         };
-        let snap = svc.update_game_hook_settings(true, Some(custom)).unwrap();
+        let snap = svc.update_game_hook_settings(true, Some(custom), None).unwrap();
         assert!(snap.use_custom_hook_settings);
         assert_eq!(snap.effective_host_settings, custom);
         assert_eq!(snap.active_codepage, 936);
@@ -3140,6 +3197,79 @@ mod tests {
         assert!(!reset.use_custom_hook_settings);
         assert_eq!(reset.effective_host_settings, reset.settings.host_settings());
         assert_eq!(reset.active_codepage, 932);
+    }
+
+    #[test]
+    fn ordered_filter_chain_drives_preview_history_clipboard_stats_and_per_game_override() {
+        use crate::texthook::filters::{default_text_filters, set_filter_enabled, FilterKind};
+
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let mut custom_filters = default_text_filters();
+        set_filter_enabled(&mut custom_filters, FilterKind::DedupLineRepeat, true);
+        set_filter_enabled(&mut custom_filters, FilterKind::StripRubyBraces, true);
+        set_filter_enabled(&mut custom_filters, FilterKind::FilterNonShiftJis, true);
+
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"),
+            dir.path().to_owned(),
+            TextHookSettings {
+                enabled: true,
+                auto_copy: true,
+                max_output_len: 120,
+                text_filters: custom_filters.clone(),
+                ..Default::default()
+            },
+        );
+        let key = ThreadKey { pid: 10, addr: 0x500, ctx: 1, ctx2: 0 };
+        svc.handle_worker_event(HostEvent::ThreadCreated {
+            pid: key.pid,
+            addr: key.addr,
+            ctx: key.ctx,
+            ctx2: key.ctx2,
+            hook_code: "HSN@500".into(),
+            hook_name: "Hook".into(),
+        });
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "step2_game".into();
+            st.selected_threads.insert(key);
+        }
+
+        // 3x repeated ~60-char line (~180 raw > max_output_len 120) with ruby & non-SJIS noise:
+        // Must collapse & clean FIRST (<= 120), then pass `max_output_len` and drive preview,
+        // history, clipboard, and reading stats identically!
+        let unit = "「{恵麻/えま}さんԟ、まだ{起き:おき}てる？今日は本当にありがとうね！」";
+        let raw_3x = unit.repeat(3);
+        let mut copied = Vec::new();
+        svc.process_flushed_items(vec![(key, raw_3x)], |t| {
+            copied.push(t.to_string());
+            Ok(())
+        });
+
+        let expected = "「恵麻さん、まだ起きてる？今日は本当にありがとうね！」";
+        let snap = svc.snapshot();
+        assert_eq!(copied, vec![expected]);
+        assert_eq!(snap.threads[0].last_text, expected);
+        assert_eq!(snap.analytics.total_chars_read, stats::count_jiten_chars(expected));
+        let hist = svc.history_page(Some("step2_game"), None, None).unwrap();
+        assert_eq!(hist.entries.len(), 1);
+        assert_eq!(hist.entries[0].text, expected);
+
+        // Per-game custom filter chain override (turn OFF StripRubyBraces for this game only)
+        let mut per_game_filters = custom_filters;
+        set_filter_enabled(&mut per_game_filters, FilterKind::StripRubyBraces, false);
+        let game_snap = svc
+            .update_game_hook_settings(true, None, Some(per_game_filters))
+            .unwrap();
+        assert!(game_snap.use_custom_hook_settings);
+        assert_eq!(
+            game_snap.threads[0].last_text,
+            "「{恵麻/えま}さん、まだ{起き:おき}てる？今日は本当にありがとうね！」"
+        );
+        // Resetting restores global StripRubyBraces immediately!
+        let reset = svc.reset_game_hook_settings().unwrap();
+        assert!(!reset.use_custom_hook_settings);
+        assert_eq!(reset.threads[0].last_text, expected);
     }
 }
 

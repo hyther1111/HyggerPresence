@@ -250,6 +250,14 @@ async function run() {
             if (cmd === "texthook_history_page_cmd") {
               return { game_key: "v1", entries: [], file_size_bytes: 0, total_lines: 0, total_lines_exact: true, has_more: false, next_before_offset: 0 };
             }
+            if (cmd === "texthook_validate_filter_regex_cmd") {
+              try {
+                new RegExp(args.pattern);
+                return null;
+              } catch (e) {
+                throw e instanceof Error ? e.message : String(e);
+              }
+            }
             if (cmd === "texthook_update_settings_cmd") {
               hook.settings = { ...hook.settings, ...args.settings };
               if (!hook.use_custom_hook_settings) {
@@ -262,6 +270,9 @@ async function run() {
                   inject_delay_ms: hook.settings.inject_delay_ms,
                   win32_generic_hooks: hook.settings.win32_generic_hooks,
                 };
+                if (Array.isArray(hook.settings.text_filters) && hook.settings.text_filters.length > 0) {
+                  hook.effective_text_filters = structuredClone(hook.settings.text_filters);
+                }
                 hook.active_codepage = hook.settings.codepage;
               }
               return structuredClone(hook);
@@ -287,10 +298,15 @@ async function run() {
             }
             if (cmd === "texthook_update_game_hook_settings_cmd") {
               hook.use_custom_hook_settings = Boolean(args.useCustom);
-              if (args.useCustom && args.hostSettings) {
-                hook.effective_host_settings = { ...hook.effective_host_settings, ...args.hostSettings };
-                hook.active_codepage = hook.effective_host_settings.codepage;
-              } else if (!args.useCustom) {
+              if (args.useCustom) {
+                if (args.hostSettings) {
+                  hook.effective_host_settings = { ...hook.effective_host_settings, ...args.hostSettings };
+                  hook.active_codepage = hook.effective_host_settings.codepage;
+                }
+                if (Array.isArray(args.textFilters) && args.textFilters.length > 0) {
+                  hook.effective_text_filters = structuredClone(args.textFilters);
+                }
+              } else {
                 hook.effective_host_settings = {
                   codepage: hook.settings.codepage,
                   flush_delay_ms: hook.settings.flush_delay_ms,
@@ -300,6 +316,9 @@ async function run() {
                   inject_delay_ms: hook.settings.inject_delay_ms,
                   win32_generic_hooks: hook.settings.win32_generic_hooks,
                 };
+                hook.effective_text_filters = Array.isArray(hook.settings.text_filters)
+                  ? structuredClone(hook.settings.text_filters)
+                  : [];
                 hook.active_codepage = hook.settings.codepage;
               }
               return structuredClone(hook);
@@ -315,6 +334,9 @@ async function run() {
                 inject_delay_ms: hook.settings.inject_delay_ms,
                 win32_generic_hooks: hook.settings.win32_generic_hooks,
               };
+              hook.effective_text_filters = Array.isArray(hook.settings.text_filters)
+                ? structuredClone(hook.settings.text_filters)
+                : [];
               hook.active_codepage = hook.settings.codepage;
               return structuredClone(hook);
             }
@@ -391,7 +413,7 @@ async function run() {
               engine_set_record_time_cmd:{record_time:args.enabled,presence_enabled:true},
               engine_set_presence_enabled_cmd:{record_time:true,presence_enabled:args.enabled},
               load_games_cmd: games,
-              app_info: { app_dir: "Fixture", version: "2.4.7" },
+              app_info: { app_dir: "Fixture", version: "2.4.8" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -494,14 +516,19 @@ async function run() {
       assert.equal((await calls("texthook_update_settings_cmd")).at(-1).settings.auto_select_matching_contexts, true);
 
       // Advanced HOOK Settings MUST be collapsed by default
-      const advToggle = el(".th-advanced-toggle");
+      const advToggle = el(".th-advanced-toggle:not(.th-filters-toggle)");
       assert.equal(await advToggle.getAttribute("aria-expanded"), "false");
-      assert.equal(await el(".th-advanced-body").count(), 0);
+      assert.equal(await el(".th-advanced-body:not(.th-filters-body)").count(), 0);
+
+      // Text Processing Filter Chain MUST also be collapsed by default
+      const filterToggle = el(".th-filters-toggle");
+      assert.equal(await filterToggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await el(".th-filters-body").count(), 0);
 
       // Expand Advanced HOOK Settings and test per-game override + Win32 generic hooks + Reset
       await advToggle.click();
       assert.equal(await advToggle.getAttribute("aria-expanded"), "true");
-      await el(".th-advanced-body").waitFor();
+      await el(".th-advanced-body:not(.th-filters-body)").waitFor();
 
       const customToggle = p.getByRole("checkbox", { name: "Use custom HOOK settings for this game" });
       assert.ok(!(await customToggle.isChecked()));
@@ -519,8 +546,44 @@ async function run() {
       assert.ok(!(await customToggle.isChecked()));
       assert.equal(await advToggle.getByText("Per-game", { exact: true }).count(), 0);
 
+      // Expand Text Processing Filter Chain and test all 18 filters, toggling, reordering & string_replace validation
+      await filterToggle.click();
+      assert.equal(await filterToggle.getAttribute("aria-expanded"), "true");
+      await el(".th-filters-body").waitFor();
+      const filterRows = el(".th-filter-row");
+      assert.equal(await filterRows.count(), 18);
+      assert.equal(await filterRows.nth(0).getAttribute("data-kind"), "dedup_char_repeat");
+      assert.equal(await filterRows.nth(1).getAttribute("data-kind"), "dedup_line_repeat");
+
+      // Move filter #1 down -> dedup_line_repeat becomes #1, dedup_char_repeat becomes #2
+      await filterRows.nth(0).locator(".th-filter-move-btn").nth(1).click();
+      assert.equal(await filterRows.nth(0).getAttribute("data-kind"), "dedup_line_repeat");
+      assert.equal(await filterRows.nth(1).getAttribute("data-kind"), "dedup_char_repeat");
+
+      // Toggle filter_line_breaks in the chain -> quick top toggle "Merge Line Breaks" syncs automatically
+      const lbRow = el('.th-filter-row[data-kind="filter_line_breaks"]');
+      await lbRow.locator('.th-filter-check input[type="checkbox"]').check();
+      assert.ok(await p.getByRole("checkbox", { name: "Merge Line Breaks", exact: true }).isChecked());
+
+      // Reset Default Order restores dedup_char_repeat to #1 while preserving enabled filter flags
+      await el(".th-reset-filters-btn").click();
+      assert.equal(await filterRows.nth(0).getAttribute("data-kind"), "dedup_char_repeat");
+      assert.ok(await p.getByRole("checkbox", { name: "Merge Line Breaks", exact: true }).isChecked());
+
+      // Edit string_replace rules & test inline invalid regex error feedback
+      const srRow = el('.th-filter-row[data-kind="string_replace"]');
+      await srRow.locator('.th-filter-check input[type="checkbox"]').check();
+      await srRow.locator(".th-add-replace-btn").click();
+      await srRow.locator(".th-replace-rule-item").first().waitFor();
+      await srRow.getByRole("checkbox", { name: "Regex", exact: true }).check();
+      const patInput = srRow.locator(".th-replace-input").nth(0);
+      await patInput.fill("[unclosed");
+      await srRow.locator(".th-regex-error").waitFor();
+      await patInput.fill("foo+");
+      await srRow.locator(".th-regex-error").waitFor({ state: "detached" });
+
       await check("hook parity");
-      console.log("PASS multi-thread selection, hex/Embed badges, saved codes, and per-game Advanced HOOK Settings");
+      console.log("PASS multi-thread selection, hex/Embed badges, saved codes, per-game Advanced HOOK Settings, and 18-filter chain UI");
       return;
     }
     if (process.env.HYGGER_TOOLS_TEST) {

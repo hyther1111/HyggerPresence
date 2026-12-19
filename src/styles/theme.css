@@ -5909,6 +5909,173 @@ body.tray-popup-mode #root {
   min-height: 0 !important;
 }
 
+.th-filters-box {
+  margin-top: 6px;
+}
+
+.th-filter-scope-pill {
+  font-size: 7.8pt;
+  font-weight: 600;
+  color: var(--subtext);
+}
+
+.th-filter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.th-filter-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+}
+
+.th-filter-row[data-enabled="true"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface2));
+}
+
+.th-filter-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.th-filter-idx {
+  flex: 0 0 18px;
+  font-size: 7.4pt;
+  font-weight: 600;
+  color: var(--subtext);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.th-filter-check {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.th-filter-check span {
+  overflow-wrap: anywhere;
+}
+
+.th-filter-order-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.th-filter-move-btn {
+  padding: 1px 6px !important;
+  min-height: 0 !important;
+  font-size: 7.8pt !important;
+  line-height: 1.3 !important;
+}
+
+.th-filter-params {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-left: 24px;
+  font-size: 8pt;
+}
+
+.th-filter-param-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--subtext);
+}
+
+.th-filter-mini-select {
+  width: 82px !important;
+  padding: 2px 6px !important;
+  font-size: 8pt !important;
+}
+
+.th-filter-mini-num {
+  width: 60px !important;
+  padding: 2px 6px !important;
+  font-size: 8pt !important;
+}
+
+.th-replace-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 24px;
+}
+
+.th-replace-empty {
+  font-size: 7.8pt;
+  color: var(--subtext);
+}
+
+.th-replace-rule-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.th-replace-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.th-replace-input {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 3px 6px !important;
+  font-size: 8pt !important;
+  font-family: var(--font-mono);
+}
+
+.th-replace-remove-btn {
+  flex-shrink: 0;
+  padding: 2px 7px !important;
+  min-height: 0 !important;
+  font-size: 8.5pt !important;
+}
+
+.th-replace-rule-flags {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-left: 22px;
+  font-size: 7.8pt;
+}
+
+.th-regex-error {
+  padding-left: 22px;
+  font-size: 7.6pt;
+  color: var(--red);
+  word-break: break-word;
+}
+
+.th-add-replace-btn {
+  align-self: flex-start;
+  padding: 3px 9px !important;
+  min-height: 0 !important;
+  font-size: 8pt !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .modal-backdrop,
   .modal-dialog,

@@ -3,6 +3,10 @@
 
 use crate::core::APP_DIR;
 use crate::store::write_json_atomic;
+use crate::texthook::filters::{
+    default_text_filters_from_flags, filter_enabled, normalize_filter_chain,
+    set_filter_enabled, FilterKind, TextFilterRule,
+};
 use crate::texthook::pipeline::{
     PipelineConfig, DEFAULT_FLUSH_DELAY_MS, DEFAULT_MAX_HISTORY_LINES, MAX_FLUSH_DELAY_MS,
     MIN_FLUSH_DELAY_MS,
@@ -170,8 +174,53 @@ impl HookHostSettings {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct TextHookSettingsWire {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_auto_attach")]
+    auto_attach: bool,
+    #[serde(default)]
+    auto_copy: bool,
+    #[serde(default = "default_auto_copy_lines")]
+    auto_copy_lines: usize,
+    #[serde(default)]
+    copy_paused: bool,
+    #[serde(default = "default_pause_hotkey")]
+    pause_hotkey: String,
+    #[serde(default = "default_flush_delay_ms")]
+    flush_delay_ms: u64,
+    #[serde(default = "default_dedup_repeated_chars")]
+    dedup_repeated_chars: bool,
+    #[serde(default)]
+    merge_line_breaks: bool,
+    #[serde(default)]
+    remove_spaces: bool,
+    #[serde(default = "default_drop_consecutive_duplicates")]
+    drop_consecutive_duplicates: bool,
+    #[serde(default = "default_codepage")]
+    codepage: u32,
+    #[serde(default)]
+    count_skipped_in_progress: bool,
+    #[serde(default = "default_max_buffer_size")]
+    max_buffer_size: usize,
+    #[serde(default = "default_max_cache_len")]
+    max_cache_len: usize,
+    #[serde(default = "default_max_output_len")]
+    max_output_len: usize,
+    #[serde(default = "default_inject_delay_ms")]
+    inject_delay_ms: u64,
+    #[serde(default)]
+    win32_generic_hooks: bool,
+    #[serde(default)]
+    auto_select_matching_contexts: bool,
+    #[serde(default)]
+    text_filters: Option<Vec<TextFilterRule>>,
+}
+
 /// User settings persisted under `config.json["texthook"]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "TextHookSettingsWire")]
 pub struct TextHookSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -211,6 +260,43 @@ pub struct TextHookSettings {
     pub win32_generic_hooks: bool,
     #[serde(default)]
     pub auto_select_matching_contexts: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_filters: Vec<TextFilterRule>,
+}
+
+impl From<TextHookSettingsWire> for TextHookSettings {
+    fn from(wire: TextHookSettingsWire) -> Self {
+        let mut out = Self {
+            enabled: wire.enabled,
+            auto_attach: wire.auto_attach,
+            auto_copy: wire.auto_copy,
+            auto_copy_lines: wire.auto_copy_lines,
+            copy_paused: wire.copy_paused,
+            pause_hotkey: wire.pause_hotkey,
+            flush_delay_ms: wire.flush_delay_ms,
+            dedup_repeated_chars: wire.dedup_repeated_chars,
+            merge_line_breaks: wire.merge_line_breaks,
+            remove_spaces: wire.remove_spaces,
+            drop_consecutive_duplicates: wire.drop_consecutive_duplicates,
+            codepage: wire.codepage,
+            count_skipped_in_progress: wire.count_skipped_in_progress,
+            max_buffer_size: wire.max_buffer_size,
+            max_cache_len: wire.max_cache_len,
+            max_output_len: wire.max_output_len,
+            inject_delay_ms: wire.inject_delay_ms,
+            win32_generic_hooks: wire.win32_generic_hooks,
+            auto_select_matching_contexts: wire.auto_select_matching_contexts,
+            text_filters: wire
+                .text_filters
+                .filter(|v| !v.is_empty())
+                .map(normalize_filter_chain)
+                .unwrap_or_default(),
+        };
+        if !out.text_filters.is_empty() {
+            out.sync_flags_from_filters();
+        }
+        out.normalized()
+    }
 }
 
 fn default_auto_copy_lines() -> usize {
@@ -239,11 +325,58 @@ impl Default for TextHookSettings {
             inject_delay_ms: DEFAULT_INJECT_DELAY_MS,
             win32_generic_hooks: false,
             auto_select_matching_contexts: false,
+            text_filters: Vec::new(),
         }
     }
 }
 
 impl TextHookSettings {
+    /// Return the full normalized 18-filter chain for this settings object,
+    /// seeding from legacy boolean flags if `text_filters` is empty.
+    pub fn resolved_text_filters(&self) -> Vec<TextFilterRule> {
+        if self.text_filters.is_empty() {
+            default_text_filters_from_flags(
+                self.dedup_repeated_chars,
+                self.merge_line_breaks,
+                self.remove_spaces,
+            )
+        } else {
+            normalize_filter_chain(self.text_filters.clone())
+        }
+    }
+
+    pub fn sync_flags_from_filters(&mut self) {
+        if self.text_filters.is_empty() {
+            return;
+        }
+        self.text_filters = normalize_filter_chain(std::mem::take(&mut self.text_filters));
+        self.dedup_repeated_chars = filter_enabled(&self.text_filters, FilterKind::DedupCharRepeat);
+        self.merge_line_breaks = filter_enabled(&self.text_filters, FilterKind::FilterLineBreaks);
+        self.remove_spaces = filter_enabled(&self.text_filters, FilterKind::RemoveSpaces);
+    }
+
+    pub fn sync_filters_from_flags(&mut self) {
+        if self.text_filters.is_empty() {
+            return;
+        }
+        self.text_filters = normalize_filter_chain(std::mem::take(&mut self.text_filters));
+        set_filter_enabled(
+            &mut self.text_filters,
+            FilterKind::DedupCharRepeat,
+            self.dedup_repeated_chars,
+        );
+        set_filter_enabled(
+            &mut self.text_filters,
+            FilterKind::FilterLineBreaks,
+            self.merge_line_breaks,
+        );
+        set_filter_enabled(
+            &mut self.text_filters,
+            FilterKind::RemoveSpaces,
+            self.remove_spaces,
+        );
+    }
+
     pub fn normalized(mut self) -> Self {
         self.auto_copy_lines = normalize_auto_copy_lines(self.auto_copy_lines);
         self.pause_hotkey = self.pause_hotkey.trim().to_string();
@@ -253,6 +386,9 @@ impl TextHookSettings {
         self.max_cache_len = clamp_max_cache_len(self.max_cache_len);
         self.max_output_len = clamp_max_output_len(self.max_output_len);
         self.inject_delay_ms = clamp_inject_delay_ms(self.inject_delay_ms);
+        if !self.text_filters.is_empty() {
+            self.text_filters = normalize_filter_chain(self.text_filters);
+        }
         self
     }
 
@@ -327,6 +463,14 @@ impl TextHookSettings {
         if let Some(v) = obj.get("auto_select_matching_contexts").and_then(Value::as_bool) {
             out.auto_select_matching_contexts = v;
         }
+        if let Some(raw_filters) = obj.get("text_filters") {
+            if let Ok(parsed) = serde_json::from_value::<Vec<TextFilterRule>>(raw_filters.clone()) {
+                if !parsed.is_empty() {
+                    out.text_filters = normalize_filter_chain(parsed);
+                    out.sync_flags_from_filters();
+                }
+            }
+        }
         out
     }
 
@@ -352,23 +496,34 @@ impl TextHookSettings {
             "inject_delay_ms": s.inject_delay_ms,
             "win32_generic_hooks": s.win32_generic_hooks,
             "auto_select_matching_contexts": s.auto_select_matching_contexts,
+            "text_filters": s.text_filters,
         })
     }
 
     pub fn pipeline_config(&self) -> PipelineConfig {
-        self.pipeline_config_with_host(self.host_settings())
+        self.pipeline_config_with_effective(self.host_settings(), self.resolved_text_filters())
     }
 
     pub fn pipeline_config_with_host(&self, host: HookHostSettings) -> PipelineConfig {
+        self.pipeline_config_with_effective(host, self.resolved_text_filters())
+    }
+
+    pub fn pipeline_config_with_effective(
+        &self,
+        host: HookHostSettings,
+        text_filters: Vec<TextFilterRule>,
+    ) -> PipelineConfig {
         let host = host.normalized();
+        let filters = normalize_filter_chain(text_filters);
         PipelineConfig {
             flush_delay_ms: host.flush_delay_ms,
-            dedup_repeated_chars: self.dedup_repeated_chars,
-            merge_line_breaks: self.merge_line_breaks,
-            remove_spaces: self.remove_spaces,
+            dedup_repeated_chars: filter_enabled(&filters, FilterKind::DedupCharRepeat),
+            merge_line_breaks: filter_enabled(&filters, FilterKind::FilterLineBreaks),
+            remove_spaces: filter_enabled(&filters, FilterKind::RemoveSpaces),
             drop_consecutive_duplicates: self.drop_consecutive_duplicates,
-            strip_control_chars: true,
+            strip_control_chars: filter_enabled(&filters, FilterKind::FilterControlChars),
             max_history_lines: DEFAULT_MAX_HISTORY_LINES,
+            text_filters: Some(filters),
         }
     }
 }
@@ -499,6 +654,8 @@ struct GameHookProfileWire {
     use_custom_hook_settings: bool,
     #[serde(default)]
     host_settings: Option<HookHostSettings>,
+    #[serde(default)]
+    text_filters: Option<Vec<TextFilterRule>>,
 }
 
 /// Per-game remembered text-hook configuration stored directly inside `games.json`
@@ -519,6 +676,8 @@ pub struct GameHookProfile {
     pub use_custom_hook_settings: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_settings: Option<HookHostSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_filters: Option<Vec<TextFilterRule>>,
 }
 
 impl From<GameHookProfileWire> for GameHookProfile {
@@ -533,6 +692,10 @@ impl From<GameHookProfileWire> for GameHookProfile {
             codepage: wire.codepage.filter(|&cp| cp > 0),
             use_custom_hook_settings: wire.use_custom_hook_settings,
             host_settings: wire.host_settings.map(HookHostSettings::normalized),
+            text_filters: wire
+                .text_filters
+                .filter(|v| !v.is_empty())
+                .map(normalize_filter_chain),
         };
         for m in wire.selected_threads {
             out.add_selected_thread(m);
@@ -603,6 +766,7 @@ impl GameHookProfile {
             && self.codepage.is_none()
             && !self.use_custom_hook_settings
             && self.host_settings.is_none()
+            && self.text_filters.is_none()
     }
 
     pub fn add_selected_thread(&mut self, mut matcher: SavedThreadMatcher) -> bool {
@@ -679,6 +843,16 @@ impl GameHookProfile {
             base.codepage = normalize_codepage(cp);
         }
         base.normalized()
+    }
+
+    /// Resolve effective ordered text-processing filter chain for this game against global defaults.
+    pub fn effective_text_filters(&self, global: &TextHookSettings) -> Vec<TextFilterRule> {
+        if self.use_custom_hook_settings {
+            if let Some(ref custom) = self.text_filters {
+                return normalize_filter_chain(custom.clone());
+            }
+        }
+        global.resolved_text_filters()
     }
 
     pub fn add_hook_code(&mut self, code: &str) -> bool {

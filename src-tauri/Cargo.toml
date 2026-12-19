@@ -1,6 +1,6 @@
 [package]
 name = "hygger-presence"
-version = "2.4.7"
+version = "2.4.8"
 license = "GPL-3.0-or-later"
 description = "Hygger Presence - Visual Novel Playtime Tracker & Discord Rich Presence"
 authors = ["Hygger Presence"]
@@ -28,6 +28,7 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 md5 = "0.7"
 unicode-normalization = "0.1"
+encoding_rs = "0.8"
 html-escape = "0.2"
 urlencoding = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "webp", "gif", "bmp"] }

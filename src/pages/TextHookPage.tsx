@@ -8,10 +8,13 @@ import { fmtTr } from "../lib/format";
 import { MessageDialog } from "../components/Dialogs";
 import type {
   EngineStateSnapshot,
+  FilterKind,
   HookAnalyticsSnapshot,
   HookHostSettings,
   HookLogEntry,
   ProgressMode,
+  ReplaceRule,
+  TextFilterRule,
   TextHookConfig,
   TextHookHistoryAppendEvent,
   TextHookHistoryEntry,
@@ -51,6 +54,96 @@ const DEFAULT_HOST_SETTINGS: HookHostSettings = {
   win32_generic_hooks: false,
 };
 
+const ALL_FILTER_KINDS: ReadonlyArray<FilterKind> = [
+  "dedup_char_repeat",
+  "dedup_line_repeat",
+  "dedup_sentence_repeat",
+  "dedup_suffix_shrink",
+  "dedup_prefix_grow",
+  "filter_line_breaks",
+  "remove_spaces",
+  "filter_control_chars",
+  "filter_non_shift_jis",
+  "strip_ruby_braces",
+  "strip_html_tags",
+  "unicode_normalize",
+  "extract_brackets_only",
+  "filter_ascii_punct",
+  "filter_digits",
+  "filter_latin_letters",
+  "truncate_lines",
+  "string_replace",
+];
+
+const FILTER_LABELS: Record<FilterKind, string> = {
+  dedup_char_repeat: "HOOK: Dedup repeated characters (AAAABBBB -> AB)",
+  dedup_line_repeat: "HOOK: Dedup repeated lines (ABCDABCD -> ABCD)",
+  dedup_sentence_repeat: "HOOK: Dedup repeated sentences (S1S1S2S2 -> S1S2)",
+  dedup_suffix_shrink: "HOOK: Dedup shrinking suffixes (ABCDBCDCDD -> ABCD)",
+  dedup_prefix_grow: "HOOK: Dedup growing prefixes (AABABCABCD -> ABCD)",
+  filter_line_breaks: "Remove line breaks",
+  remove_spaces: "Remove whitespace & full-width spaces",
+  filter_control_chars: "Strip ASCII control characters",
+  filter_non_shift_jis: "Filter non-Shift-JIS characters",
+  strip_ruby_braces: "Strip ruby / furigana braces ({漢字/よみ})",
+  strip_html_tags: "Strip HTML tags (<...>)",
+  unicode_normalize: "Unicode NFKC normalization",
+  extract_brackets_only: "Extract dialogue inside 「」 brackets only",
+  filter_ascii_punct: "Strip ASCII punctuation",
+  filter_digits: "Strip ASCII digits (0-9)",
+  filter_latin_letters: "Strip ASCII letters (A-Za-z)",
+  truncate_lines: "Truncate line count",
+  string_replace: "String replacement rules",
+};
+
+const REPEAT_COUNT_CHOICES: ReadonlyArray<number> = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+function defaultFilterRule(kind: FilterKind): TextFilterRule {
+  return {
+    kind,
+    enabled: kind === "dedup_char_repeat",
+    repeat_count: 0,
+    replace_with_space_for_non_cjk: false,
+    line_count: 1,
+    from_end: false,
+    replace_rules: [],
+  };
+}
+
+function normalizeFilterChainClient(
+  rules: TextFilterRule[] | undefined,
+  fallbackFlags: { dedup_repeated_chars: boolean; merge_line_breaks: boolean; remove_spaces: boolean },
+): TextFilterRule[] {
+  const seen = new Set<FilterKind>();
+  const out: TextFilterRule[] = [];
+  if (Array.isArray(rules) && rules.length > 0) {
+    for (const r of rules) {
+      if (!r || !ALL_FILTER_KINDS.includes(r.kind) || seen.has(r.kind)) continue;
+      seen.add(r.kind);
+      out.push({
+        ...defaultFilterRule(r.kind),
+        ...r,
+        repeat_count: r.repeat_count && r.repeat_count >= 2 ? Math.min(10, Math.round(r.repeat_count)) : 0,
+        line_count: Math.max(1, Math.min(100, Math.round(r.line_count || 1))),
+        replace_rules: Array.isArray(r.replace_rules) ? r.replace_rules : [],
+      });
+    }
+  }
+  const hadExplicit = out.length > 0;
+  for (const kind of ALL_FILTER_KINDS) {
+    if (!seen.has(kind)) {
+      const def = defaultFilterRule(kind);
+      if (!hadExplicit) {
+        if (kind === "dedup_char_repeat") def.enabled = fallbackFlags.dedup_repeated_chars;
+        if (kind === "filter_line_breaks") def.enabled = fallbackFlags.merge_line_breaks;
+        if (kind === "remove_spaces") def.enabled = fallbackFlags.remove_spaces;
+      }
+      out.push(def);
+    }
+  }
+  return out;
+}
+
 const DEFAULT_SETTINGS: Required<TextHookConfig> = {
   enabled: false,
   auto_attach: true,
@@ -71,6 +164,7 @@ const DEFAULT_SETTINGS: Required<TextHookConfig> = {
   inject_delay_ms: 0,
   win32_generic_hooks: false,
   auto_select_matching_contexts: false,
+  text_filters: [],
 };
 
 const PROGRESS_MODES: ReadonlyArray<{ value: ProgressMode; key: string }> = [
@@ -142,6 +236,8 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   const [rememberCode, setRememberCode] = useState<boolean>(true);
   const [hotkeyDraft, setHotkeyDraft] = useState<string>(DEFAULT_SETTINGS.pause_hotkey);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [filtersOpen, setFiltersOpen] = useState<boolean>(false);
+  const [regexErrors, setRegexErrors] = useState<Record<number, string>>({});
   const [codepageDraft, setCodepageDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.codepage));
   const [delayDraft, setDelayDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.flush_delay_ms));
   const [maxBufDraft, setMaxBufDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.max_buffer_size));
@@ -430,6 +526,42 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
     };
   }, [snap?.effective_host_settings, activeCodepage, settings]);
 
+  const effectiveFilters: TextFilterRule[] = useMemo(() => {
+    const source =
+      Array.isArray(snap?.effective_text_filters) && snap.effective_text_filters.length > 0
+        ? snap.effective_text_filters
+        : settings.text_filters;
+    return normalizeFilterChainClient(source, {
+      dedup_repeated_chars: settings.dedup_repeated_chars,
+      merge_line_breaks: settings.merge_line_breaks,
+      remove_spaces: settings.remove_spaces,
+    });
+  }, [
+    snap?.effective_text_filters,
+    settings.text_filters,
+    settings.dedup_repeated_chars,
+    settings.merge_line_breaks,
+    settings.remove_spaces,
+  ]);
+
+  const enabledFilterCount = useMemo(
+    () => effectiveFilters.filter((r) => r.enabled).length,
+    [effectiveFilters],
+  );
+
+  const quickMergeLineBreaks = useMemo(
+    () => effectiveFilters.find((r) => r.kind === "filter_line_breaks")?.enabled ?? settings.merge_line_breaks,
+    [effectiveFilters, settings.merge_line_breaks],
+  );
+  const quickRemoveSpaces = useMemo(
+    () => effectiveFilters.find((r) => r.kind === "remove_spaces")?.enabled ?? settings.remove_spaces,
+    [effectiveFilters, settings.remove_spaces],
+  );
+  const quickDedupChars = useMemo(
+    () => effectiveFilters.find((r) => r.kind === "dedup_char_repeat")?.enabled ?? settings.dedup_repeated_chars,
+    [effectiveFilters, settings.dedup_repeated_chars],
+  );
+
   useEffect(() => {
     setCodepageDraft(String(effectiveHost.codepage));
     setDelayDraft(String(effectiveHost.flush_delay_ms));
@@ -644,19 +776,21 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
         const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
           useCustom,
           hostSettings: useCustom ? effectiveHost : null,
+          textFilters: useCustom ? effectiveFilters : null,
         });
         setSnap(updated);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [effectiveHost, flash],
+    [effectiveHost, effectiveFilters, flash],
   );
 
   const handleResetGameHookSettings = useCallback(async () => {
     try {
       const updated = await invoke<TextHookSnapshot>("texthook_reset_game_hook_settings_cmd");
       setSnap(updated);
+      setRegexErrors({});
       flash(tr("Reset per-game HOOK settings to global defaults"), 2.2);
     } catch (err) {
       flash(String(err), 3.0);
@@ -671,6 +805,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
           const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
             useCustom: true,
             hostSettings: nextHost,
+            textFilters: effectiveFilters,
           });
           setSnap(updated);
           if (patch.codepage !== undefined && patch.codepage !== effectiveHost.codepage) {
@@ -686,7 +821,156 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
         flash(tr("Encoding updated — advance dialogue to refresh"), 2.2);
       }
     },
-    [effectiveHost, useCustomGameSettings, snap?.target_game_key, saveSettings, flash, tr],
+    [effectiveHost, effectiveFilters, useCustomGameSettings, snap?.target_game_key, saveSettings, flash, tr],
+  );
+
+  const applyFilterChainUpdate = useCallback(
+    async (nextFilters: TextFilterRule[]) => {
+      const normalized = normalizeFilterChainClient(nextFilters, {
+        dedup_repeated_chars: settings.dedup_repeated_chars,
+        merge_line_breaks: settings.merge_line_breaks,
+        remove_spaces: settings.remove_spaces,
+      });
+      if (useCustomGameSettings && snap?.target_game_key) {
+        try {
+          const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
+            useCustom: true,
+            hostSettings: effectiveHost,
+            textFilters: normalized,
+          });
+          setSnap(updated);
+        } catch (err) {
+          flash(String(err), 3.0);
+        }
+        return;
+      }
+      const dedup = normalized.find((r) => r.kind === "dedup_char_repeat")?.enabled ?? true;
+      const merge = normalized.find((r) => r.kind === "filter_line_breaks")?.enabled ?? false;
+      const spaces = normalized.find((r) => r.kind === "remove_spaces")?.enabled ?? false;
+      await saveSettings({
+        text_filters: normalized,
+        dedup_repeated_chars: dedup,
+        merge_line_breaks: merge,
+        remove_spaces: spaces,
+      });
+    },
+    [
+      settings.dedup_repeated_chars,
+      settings.merge_line_breaks,
+      settings.remove_spaces,
+      useCustomGameSettings,
+      snap?.target_game_key,
+      effectiveHost,
+      saveSettings,
+      flash,
+    ],
+  );
+
+  const handleToggleQuickFilter = useCallback(
+    async (
+      field: "merge_line_breaks" | "remove_spaces" | "dedup_repeated_chars",
+      checked: boolean,
+    ) => {
+      const kind: FilterKind =
+        field === "merge_line_breaks"
+          ? "filter_line_breaks"
+          : field === "remove_spaces"
+            ? "remove_spaces"
+            : "dedup_char_repeat";
+      if (useCustomGameSettings && snap?.target_game_key) {
+        const nextFilters = effectiveFilters.map((r) =>
+          r.kind === kind ? { ...r, enabled: checked } : r,
+        );
+        await applyFilterChainUpdate(nextFilters);
+        return;
+      }
+      const patch: Partial<Required<TextHookConfig>> = { [field]: checked };
+      if (settings.text_filters && settings.text_filters.length > 0) {
+        patch.text_filters = effectiveFilters.map((r) =>
+          r.kind === kind ? { ...r, enabled: checked } : r,
+        );
+      }
+      await saveSettings(patch);
+    },
+    [
+      useCustomGameSettings,
+      snap?.target_game_key,
+      effectiveFilters,
+      settings.text_filters,
+      applyFilterChainUpdate,
+      saveSettings,
+    ],
+  );
+
+  const handleMoveFilter = useCallback(
+    (index: number, delta: -1 | 1) => {
+      const target = index + delta;
+      if (target < 0 || target >= effectiveFilters.length) return;
+      const next = [...effectiveFilters];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      void applyFilterChainUpdate(next);
+    },
+    [effectiveFilters, applyFilterChainUpdate],
+  );
+
+  const handleUpdateFilterRule = useCallback(
+    (kind: FilterKind, patch: Partial<TextFilterRule>) => {
+      const next = effectiveFilters.map((r) => (r.kind === kind ? { ...r, ...patch } : r));
+      void applyFilterChainUpdate(next);
+    },
+    [effectiveFilters, applyFilterChainUpdate],
+  );
+
+  const handleResetFilterOrder = useCallback(() => {
+    const byKind = new Map<FilterKind, TextFilterRule>();
+    for (const r of effectiveFilters) byKind.set(r.kind, r);
+    const reordered = ALL_FILTER_KINDS.map((k) => byKind.get(k) ?? defaultFilterRule(k));
+    void applyFilterChainUpdate(reordered);
+    flash(tr("Reset filter chain to default order"), 2.0);
+  }, [effectiveFilters, applyFilterChainUpdate, flash, tr]);
+
+  const validateReplaceRuleRegex = useCallback((ruleIdx: number, rule: ReplaceRule) => {
+    if (!rule.is_regex || !rule.pattern) {
+      setRegexErrors((prev) => {
+        if (!(ruleIdx in prev)) return prev;
+        const next = { ...prev };
+        delete next[ruleIdx];
+        return next;
+      });
+      return;
+    }
+    let clientErr = "";
+    try {
+      new RegExp(rule.pattern);
+    } catch (e) {
+      clientErr = e instanceof Error ? e.message : String(e);
+    }
+    if (clientErr) {
+      setRegexErrors((prev) => ({ ...prev, [ruleIdx]: clientErr }));
+    }
+    void invoke("texthook_validate_filter_regex_cmd", { pattern: rule.pattern })
+      .then(() => {
+        if (!clientErr) {
+          setRegexErrors((prev) => {
+            if (!(ruleIdx in prev)) return prev;
+            const next = { ...prev };
+            delete next[ruleIdx];
+            return next;
+          });
+        }
+      })
+      .catch((err) => {
+        const msg = String(err || clientErr || "Invalid regex");
+        setRegexErrors((prev) => ({ ...prev, [ruleIdx]: msg }));
+      });
+  }, []);
+
+  const handleUpdateReplaceRules = useCallback(
+    (nextRules: ReplaceRule[]) => {
+      handleUpdateFilterRule("string_replace", { replace_rules: nextRules });
+    },
+    [handleUpdateFilterRule],
   );
 
   const handleInsertHookCode = useCallback(async () => {
@@ -1548,8 +1832,8 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                   <label key={field} className="th-check-row">
                     <input
                       type="checkbox"
-                      checked={settings[field] ?? false}
-                      onChange={(e) => void saveSettings({ [field]: e.target.checked })}
+                      checked={field === "merge_line_breaks" ? quickMergeLineBreaks : quickRemoveSpaces}
+                      onChange={(e) => void handleToggleQuickFilter(field, e.target.checked)}
                     />
                     <span>{tr(field === "merge_line_breaks" ? "Merge Line Breaks" : "Remove Spaces")}</span>
                   </label>
@@ -1592,9 +1876,9 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                 <label className="th-check-row">
                   <input
                     type="checkbox"
-                    checked={settings.dedup_repeated_chars}
+                    checked={quickDedupChars}
                     onChange={(e) =>
-                      void saveSettings({ dedup_repeated_chars: e.target.checked })
+                      void handleToggleQuickFilter("dedup_repeated_chars", e.target.checked)
                     }
                   />
                   <span>{tr("Collapse repeated-character artifacts")}</span>
@@ -1830,6 +2114,299 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                       />
                       <span>{tr("Win32 generic hooks (GDI / D3DX / String)")}</span>
                     </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible Ordered Text Processing Filter Chain (collapsed by default) */}
+              <div className="th-advanced-box th-filters-box">
+                <button
+                  type="button"
+                  className="th-advanced-toggle th-filters-toggle"
+                  aria-expanded={filtersOpen}
+                  onClick={() => setFiltersOpen((v) => !v)}
+                >
+                  <span className="th-advanced-chevron" data-open={filtersOpen ? "true" : "false"}>
+                    ▸
+                  </span>
+                  <span className="th-advanced-title">{tr("Text Processing Filter Chain")}</span>
+                  <span className="th-count-pill">
+                    {enabledFilterCount}/{effectiveFilters.length}
+                  </span>
+                  {useCustomGameSettings && (
+                    <span className="th-count-pill th-count-pill-accent">{tr("Per-game")}</span>
+                  )}
+                </button>
+
+                {filtersOpen && (
+                  <div className="th-advanced-body th-filters-body">
+                    <div className="th-advanced-scope-row">
+                      <span className="th-filter-scope-pill">
+                        {useCustomGameSettings ? tr("Per-game") : tr("Global Defaults")}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn th-reset-host-btn th-reset-filters-btn"
+                        onClick={handleResetFilterOrder}
+                      >
+                        {tr("Reset Default Order")}
+                      </button>
+                    </div>
+
+                    <div className="th-filter-list" role="list">
+                      {effectiveFilters.map((rule, idx) => {
+                        const isRepeatFilter =
+                          rule.kind === "dedup_char_repeat" || rule.kind === "dedup_line_repeat";
+                        const replaceRules = rule.replace_rules ?? [];
+                        return (
+                          <div
+                            key={rule.kind}
+                            role="listitem"
+                            className="th-filter-row"
+                            data-kind={rule.kind}
+                            data-enabled={rule.enabled ? "true" : "false"}
+                          >
+                            <div className="th-filter-row-head">
+                              <span className="th-filter-idx">{idx + 1}</span>
+                              <label className="th-check-row th-filter-check">
+                                <input
+                                  type="checkbox"
+                                  checked={rule.enabled}
+                                  onChange={(e) =>
+                                    handleUpdateFilterRule(rule.kind, { enabled: e.target.checked })
+                                  }
+                                />
+                                <span>{tr(FILTER_LABELS[rule.kind])}</span>
+                              </label>
+                              <div className="th-filter-order-btns">
+                                <button
+                                  type="button"
+                                  className="btn th-filter-move-btn"
+                                  disabled={idx === 0}
+                                  title={tr("Move filter up")}
+                                  aria-label={tr("Move filter up")}
+                                  onClick={() => handleMoveFilter(idx, -1)}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn th-filter-move-btn"
+                                  disabled={idx === effectiveFilters.length - 1}
+                                  title={tr("Move filter down")}
+                                  aria-label={tr("Move filter down")}
+                                  onClick={() => handleMoveFilter(idx, 1)}
+                                >
+                                  ↓
+                                </button>
+                              </div>
+                            </div>
+
+                            {isRepeatFilter && (
+                              <div className="th-filter-params">
+                                <label className="th-filter-param-label">
+                                  <span>{tr("Repeat count (0 = Auto, 2–10)")}</span>
+                                  <select
+                                    className="input th-filter-mini-select"
+                                    value={rule.repeat_count && rule.repeat_count >= 2 ? rule.repeat_count : 0}
+                                    onChange={(e) =>
+                                      handleUpdateFilterRule(rule.kind, {
+                                        repeat_count: Number(e.target.value),
+                                      })
+                                    }
+                                  >
+                                    {REPEAT_COUNT_CHOICES.map((n) => (
+                                      <option key={n} value={n}>
+                                        {n === 0 ? tr("Auto") : `${n}×`}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              </div>
+                            )}
+
+                            {rule.kind === "filter_line_breaks" && (
+                              <div className="th-filter-params">
+                                <label className="th-check-row">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(rule.replace_with_space_for_non_cjk)}
+                                    onChange={(e) =>
+                                      handleUpdateFilterRule("filter_line_breaks", {
+                                        replace_with_space_for_non_cjk: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  <span>{tr("Replace with space for non-CJK text")}</span>
+                                </label>
+                              </div>
+                            )}
+
+                            {rule.kind === "truncate_lines" && (
+                              <div className="th-filter-params">
+                                <label className="th-filter-param-label">
+                                  <span>{tr("Keep lines")}</span>
+                                  <input
+                                    type="number"
+                                    className="input th-filter-mini-num"
+                                    min={1}
+                                    max={100}
+                                    value={rule.line_count ?? 1}
+                                    onChange={(e) => {
+                                      const v = Math.max(
+                                        1,
+                                        Math.min(100, Math.round(Number(e.target.value) || 1)),
+                                      );
+                                      handleUpdateFilterRule("truncate_lines", { line_count: v });
+                                    }}
+                                  />
+                                </label>
+                                <label className="th-check-row">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(rule.from_end)}
+                                    onChange={(e) =>
+                                      handleUpdateFilterRule("truncate_lines", {
+                                        from_end: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  <span>{tr("From end")}</span>
+                                </label>
+                              </div>
+                            )}
+
+                            {rule.kind === "string_replace" && (
+                              <div className="th-replace-rules">
+                                {replaceRules.length === 0 ? (
+                                  <div className="th-replace-empty">
+                                    {tr("No replacement rules yet. Click Add rule to create one.")}
+                                  </div>
+                                ) : (
+                                  replaceRules.map((rr, rIdx) => (
+                                    <div key={rIdx} className="th-replace-rule-item">
+                                      <div className="th-replace-rule-row">
+                                        <input
+                                          type="checkbox"
+                                          checked={rr.enabled}
+                                          onChange={(e) => {
+                                            const next = replaceRules.map((item, i) =>
+                                              i === rIdx
+                                                ? { ...item, enabled: e.target.checked }
+                                                : item,
+                                            );
+                                            handleUpdateReplaceRules(next);
+                                          }}
+                                        />
+                                        <input
+                                          type="text"
+                                          className="input th-replace-input"
+                                          placeholder={tr("Pattern")}
+                                          value={rr.pattern}
+                                          onChange={(e) => {
+                                            const updatedRule = { ...rr, pattern: e.target.value };
+                                            const next = replaceRules.map((item, i) =>
+                                              i === rIdx ? updatedRule : item,
+                                            );
+                                            handleUpdateReplaceRules(next);
+                                            validateReplaceRuleRegex(rIdx, updatedRule);
+                                          }}
+                                        />
+                                        <input
+                                          type="text"
+                                          className="input th-replace-input"
+                                          placeholder={tr("Replacement")}
+                                          value={rr.replacement}
+                                          onChange={(e) => {
+                                            const next = replaceRules.map((item, i) =>
+                                              i === rIdx
+                                                ? { ...item, replacement: e.target.value }
+                                                : item,
+                                            );
+                                            handleUpdateReplaceRules(next);
+                                          }}
+                                        />
+                                        <button
+                                          type="button"
+                                          className="btn th-replace-remove-btn"
+                                          title={tr("Remove rule")}
+                                          aria-label={tr("Remove rule")}
+                                          onClick={() => {
+                                            const next = replaceRules.filter((_, i) => i !== rIdx);
+                                            setRegexErrors({});
+                                            handleUpdateReplaceRules(next);
+                                          }}
+                                        >
+                                          ×
+                                        </button>
+                                      </div>
+                                      <div className="th-replace-rule-flags">
+                                        <label className="th-check-row">
+                                          <input
+                                            type="checkbox"
+                                            checked={rr.is_regex}
+                                            onChange={(e) => {
+                                              const updatedRule = {
+                                                ...rr,
+                                                is_regex: e.target.checked,
+                                              };
+                                              const next = replaceRules.map((item, i) =>
+                                                i === rIdx ? updatedRule : item,
+                                              );
+                                              handleUpdateReplaceRules(next);
+                                              validateReplaceRuleRegex(rIdx, updatedRule);
+                                            }}
+                                          />
+                                          <span>{tr("Regex")}</span>
+                                        </label>
+                                        <label className="th-check-row">
+                                          <input
+                                            type="checkbox"
+                                            checked={rr.use_escape}
+                                            onChange={(e) => {
+                                              const next = replaceRules.map((item, i) =>
+                                                i === rIdx
+                                                  ? { ...item, use_escape: e.target.checked }
+                                                  : item,
+                                              );
+                                              handleUpdateReplaceRules(next);
+                                            }}
+                                          />
+                                          <span>{tr("Escape")}</span>
+                                        </label>
+                                      </div>
+                                      {regexErrors[rIdx] && (
+                                        <div className="th-regex-error">
+                                          {fmtTr(tr("Invalid regex: %s"), regexErrors[rIdx])}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ))
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn th-add-replace-btn"
+                                  onClick={() =>
+                                    handleUpdateReplaceRules([
+                                      ...replaceRules,
+                                      {
+                                        enabled: true,
+                                        pattern: "",
+                                        replacement: "",
+                                        is_regex: false,
+                                        use_escape: false,
+                                      },
+                                    ])
+                                  }
+                                >
+                                  + {tr("Add rule")}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>

@@ -1,6 +1,7 @@
 //! Lightweight Rust text-cleaning pipeline, per-thread debounce coalescer,
 //! repeated-character / duplicate-line deduplicator, and rolling AI context history.
 
+use super::filters::{apply_filter_chain, filter_enabled, FilterKind, TextFilterRule};
 use super::stats::{is_jiten_countable_char, normalize_for_counting};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -64,6 +65,10 @@ pub struct PipelineConfig {
     pub drop_consecutive_duplicates: bool,
     pub strip_control_chars: bool,
     pub max_history_lines: usize,
+    /// Optional ordered LunaTranslator-parity filter chain. When `None`, falls back to the
+    /// legacy boolean flags (`dedup_repeated_chars`, `merge_line_breaks`, `remove_spaces`).
+    #[serde(default)]
+    pub text_filters: Option<Vec<TextFilterRule>>,
 }
 
 impl Default for PipelineConfig {
@@ -76,6 +81,7 @@ impl Default for PipelineConfig {
             drop_consecutive_duplicates: true,
             strip_control_chars: true,
             max_history_lines: DEFAULT_MAX_HISTORY_LINES,
+            text_filters: None,
         }
     }
 }
@@ -84,6 +90,13 @@ impl PipelineConfig {
     pub fn clamped_flush_delay_ms(&self) -> u64 {
         self.flush_delay_ms
             .clamp(MIN_FLUSH_DELAY_MS, MAX_FLUSH_DELAY_MS)
+    }
+
+    pub fn dedup_char_repeat_enabled(&self) -> bool {
+        match &self.text_filters {
+            Some(rules) => filter_enabled(rules, FilterKind::DedupCharRepeat),
+            None => self.dedup_repeated_chars,
+        }
     }
 }
 
@@ -665,9 +678,52 @@ pub fn cleanup_whitespace(text: &str, merge_line_breaks: bool, remove_spaces: bo
 }
 
 /// Strip stray control characters, normalize newlines, collapse excess blank lines,
-/// and optionally collapse repeated-character artifacts.
+/// and apply either the ordered LunaTranslator-parity filter chain (`text_filters`) or
+/// legacy repeated-character / whitespace cleanup.
 pub fn clean_text_line(raw: &str, cfg: &PipelineConfig) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+
+    if let Some(ref rules) = cfg.text_filters {
+        // Strip zero-width invisible characters up front; ASCII control characters (`0x00..=0x1F`,
+        // `0x7F`) are governed cleanly by the ordered `filter_control_chars` rule.
+        let base: String = normalized
+            .chars()
+            .filter(|&ch| !matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+            .collect();
+
+        // Trim trailing horizontal spaces per line and collapse >2 consecutive newlines,
+        // preserving ASCII control chars until the ordered chain decides what to strip.
+        let mut cleaned_lines: Vec<String> = Vec::new();
+        let mut prev_empty = false;
+        for part in base.split('\n') {
+            let trimmed = part.trim_end_matches([' ', '\u{3000}', '\u{00A0}']);
+            if trimmed.trim_matches([' ', '\t', '\u{3000}', '\u{00A0}']).is_empty() {
+                if !cleaned_lines.is_empty() && !prev_empty {
+                    cleaned_lines.push(String::new());
+                    prev_empty = true;
+                }
+            } else {
+                cleaned_lines.push(trimmed.to_string());
+                prev_empty = false;
+            }
+        }
+        while cleaned_lines.last().is_some_and(|l| l.is_empty()) {
+            cleaned_lines.pop();
+        }
+        let joined = cleaned_lines
+            .join("\n")
+            .trim_matches([' ', '\u{3000}', '\u{00A0}', '\n'])
+            .to_string();
+        if joined.is_empty() {
+            return String::new();
+        }
+        let filtered = apply_filter_chain(&joined, rules);
+        if filtered.trim().is_empty() {
+            return String::new();
+        }
+        return filtered;
+    }
+
     let stripped: String = if cfg.strip_control_chars {
         normalized
             .chars()
@@ -788,7 +844,7 @@ impl LineDeduplicator {
             return LineAction::Duplicate;
         }
         let previous = self.last_emitted.as_deref();
-        let extending = cfg.dedup_repeated_chars && previous.is_some_and(|last| {
+        let extending = cfg.dedup_char_repeat_enabled() && previous.is_some_and(|last| {
             cleaned.len() > last.len() && cleaned.starts_with(last)
         });
         let normalized = normalize_for_counting(cleaned);

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.4.8 - 2026-12-19
+
+**In short:** Full non-translation **LunaTranslator HOOK parity** across two milestones — multi-thread selection with isolated buffers & all 7 LunaTranslator host settings (Step 1), plus an ordered, toggleable 18-filter Rust text-processing chain covering all 5 HOOK deduplicators and all 13 general text filters (Step 2), with global defaults + per-game overrides and 100% `en` / `zh_TW` / `zh_CN` i18n parity.
+
+### Added
+- **Multi-thread HOOK selection & ASLR-resilient persistence (Step 1):**
+  - Replaced single-thread selection with checkbox multi-thread selection, hex `ctx` / `ctx2` and `Embed` badges, a one-click **Select all with same hookcode** action (`match_any_ctx`), and an **Auto-select new contexts matching saved hookcodes** toggle.
+  - Added ASLR-resilient `SavedThreadMatcher` (low-16-bit `ctx`/`ctx2` matching across restarts), per-thread isolated debounce buffers (no chunk interleaving across selected threads), and multiple remembered custom hook codes (`H/B`, `E`, `R`, `:JIT:`) per game with seamless migration of legacy `v2.4.7` profiles.
+- **All 7 LunaTranslator HOOK host settings with per-game overrides (Step 1):**
+  - Added collapsible **Advanced HOOK Settings** (collapsed by default) exposing **Codepage** (presets + custom numeric), **Flush delay (ms)**, **Max buffer size (chars)**, **Max cache length (chars)**, **Max output length (chars, 0 = unlimited)** (enforced after cleanup/dedup with a pre-cleanup OOM cap), cancellable **Inject delay (ms)**, and **Win32 generic hooks (`Luna_InsertPCHooks`)**, wired through verified `Luna_Settings` ABI propagation with global defaults + per-game custom overrides and **Reset to Global Defaults**.
+- **Ordered 18-filter Rust text-processing pipeline (Step 2):**
+  - **All 5 HOOK deduplicators**: `dedup_char_repeat` (Auto preserving `v2.4.6` `EmbedKrkrZ` partial-line 2×/3× jitter collapsing & all JP/EN false-positive guards + explicit `2×–10×`), `dedup_line_repeat` (`ABCDABCDABCD -> ABCD`, Auto & explicit `N`), `dedup_sentence_repeat` (`S1×3 + S2×1 + S3×2 -> S1S2S3` with short Japanese reduplication guards), `dedup_suffix_shrink` (`ABCDBCDCDD -> ABCD`), and `dedup_prefix_grow` (`AABABCABCD -> ABCD`).
+  - **All 13 general text filters**: `filter_line_breaks` (with optional non-CJK space replacement), `remove_spaces`, `filter_control_chars`, `filter_non_shift_jis` (`encoding_rs::SHIFT_JIS` round-trip), `strip_ruby_braces` (`{漢字/注音}` & `{漢字:注音}` + remaining `{...}`), `strip_html_tags`, `unicode_normalize` (NFKC), `extract_brackets_only` (preserves narration without `「...」`), `filter_ascii_punct`, `filter_digits`, `filter_latin_letters`, `truncate_lines` (from start or end), and `string_replace` (literal, `\n`/`\r`/`\t`/`\\` escape, and linear-time `regex` with zero-panic runtime safety + live UI validation).
+  - Added a collapsible **Text Processing Filter Chain** UI (collapsed by default) with per-filter enable toggles, Move Up (`↑`) / Move Down (`↓`) reordering, **Reset Default Order**, inline parameter editors, seamless bidirectional sync with the quick top toggles, and full global vs per-game override integration.
+- **Translations:** Added full `en`, `zh_TW`, and `zh_CN` translations for all Step 1 and Step 2 HOOK parity controls and filter names (100% key and format-argument parity).
+
 ## 2.4.7 - 2026-12-18
 
 - Wired `--vndb-id <ID>` into `vn-wordcount` `scan` and `vfs-scan` invocations (with automatic fallback for older `vn-wordcount` binaries) so encrypted or unsupported visual novels can use verified multi-language counts from `known_wordcounts.json`.
