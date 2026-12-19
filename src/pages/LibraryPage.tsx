@@ -39,6 +39,8 @@ import type {
   AppConfig,
   GameEntry,
   LauncherEntry,
+  LibrarySortBy,
+  LibrarySortDir,
 } from "../types";
 
 export interface LibraryPageHandle {
@@ -64,20 +66,186 @@ const COLUMN_DEFS = [
   { id: 3, key: "exe", label: "Executable", defaultWidth: 170 },
 ] as const;
 
-const FILTER_OPTIONS: ReadonlyArray<readonly [string, string]> = [
-  ["All", "all"],
-  ["Manual", "manual"],
-  ["VNDB List", "vndb_list"],
-  ["Manual + VNDB", "both"],
-  ["VNDB only (synced)", "vndb_only"],
-  ["Linked (.exe)", "linked"],
-  ["Not linked", "unlinked"],
-  ["Playing", "Playing"],
-  ["Finished", "Finished"],
-  ["Stalled", "Stalled"],
-  ["Dropped", "Dropped"],
-  ["Wishlist", "Wishlist"],
+const COVER_WIDTH_DEFAULT = 168;
+const COVER_WIDTH_MIN = 110;
+const COVER_WIDTH_MAX = 300;
+
+function clampCoverWidth(val: unknown): number {
+  const n = typeof val === "number" ? val : typeof val === "string" ? Number(val) : NaN;
+  if (!Number.isFinite(n)) return COVER_WIDTH_DEFAULT;
+  return Math.max(COVER_WIDTH_MIN, Math.min(COVER_WIDTH_MAX, Math.round(n)));
+}
+
+const SORT_OPTIONS: ReadonlyArray<readonly [string, LibrarySortBy]> = [
+  ["Default (Add order)", "default"],
+  ["Title", "title"],
+  ["Release year", "year"],
+  ["Playtime", "playtime"],
+  ["Last read", "last_read"],
+  ["VNDB rating", "vndb_rating"],
+  ["Bangumi rating", "bangumi_rating"],
+  ["ErogameScape rating", "egs_rating"],
 ];
+
+const VALID_SORT_BY = new Set<string>(SORT_OPTIONS.map(([, key]) => key));
+
+function normalizeSortBy(val: unknown): LibrarySortBy {
+  return typeof val === "string" && VALID_SORT_BY.has(val)
+    ? (val as LibrarySortBy)
+    : "default";
+}
+
+function normalizeSortDir(val: unknown): LibrarySortDir {
+  return val === "desc" ? "desc" : "asc";
+}
+
+const SYNC_ONLY_FILTERS = new Set<string>([
+  "manual",
+  "vndb_list",
+  "both",
+  "vndb_only",
+  "Playing",
+  "Finished",
+  "Stalled",
+  "Dropped",
+  "Wishlist",
+]);
+
+interface FilterOptionDef {
+  label: string;
+  key: string;
+  syncOnly?: boolean;
+}
+
+const FILTER_OPTIONS: ReadonlyArray<FilterOptionDef> = [
+  { label: "All", key: "all" },
+  { label: "Manual", key: "manual", syncOnly: true },
+  { label: "VNDB List", key: "vndb_list", syncOnly: true },
+  { label: "Manual + VNDB", key: "both", syncOnly: true },
+  { label: "VNDB only (synced)", key: "vndb_only", syncOnly: true },
+  { label: "Linked (.exe)", key: "linked" },
+  { label: "Not linked", key: "unlinked" },
+  { label: "Played", key: "played" },
+  { label: "Never played", key: "never_played" },
+  { label: "Missing cover", key: "missing_cover" },
+  { label: "Has custom cover", key: "custom_cover" },
+  { label: "Missing VNDB ID", key: "missing_vndb_id" },
+  { label: "Missing ratings", key: "missing_ratings" },
+  { label: "Playing", key: "Playing", syncOnly: true },
+  { label: "Finished", key: "Finished", syncOnly: true },
+  { label: "Stalled", key: "Stalled", syncOnly: true },
+  { label: "Dropped", key: "Dropped", syncOnly: true },
+  { label: "Wishlist", key: "Wishlist", syncOnly: true },
+];
+
+const VALID_FILTERS = new Set<string>(FILTER_OPTIONS.map((o) => o.key));
+
+function normalizeFilterMode(raw: string | undefined, syncOn: boolean): string {
+  const val = raw || "all";
+  if (!VALID_FILTERS.has(val)) return "all";
+  if (!syncOn && SYNC_ONLY_FILTERS.has(val)) return "all";
+  return val;
+}
+
+function isHttpUrl(val: string | undefined | null): boolean {
+  return /^https?:\/\//i.test((val || "").trim());
+}
+
+function hasCustomCover(game: GameEntry): boolean {
+  if ((game.custom_cover_url || "").trim()) return true;
+  const img = (game.image || "").trim();
+  if (!img) return false;
+  return !isHttpUrl(img);
+}
+
+function parseRatingNumber(val: unknown): number | null {
+  const s = String(val ?? "").trim();
+  if (!s || s === "N/A" || s === "null" || s === "undefined" || s === "????") return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isMissingAnyRating(game: GameEntry): boolean {
+  const hasVndb =
+    parseRatingNumber(game.rating_weighted) !== null ||
+    parseRatingNumber(game.rating_average) !== null;
+  const hasBangumi = parseRatingNumber(game.bangumi_rating) !== null;
+  const hasEgs =
+    parseRatingNumber(game.egs_median) !== null ||
+    parseRatingNumber(game.egs_average) !== null;
+  return !(hasVndb && hasBangumi && hasEgs);
+}
+
+function parseDateKey(raw: unknown): number | null {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const full = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s);
+  if (full) {
+    const y = Number(full[1]);
+    const m = Number(full[2]);
+    const d = Number(full[3]);
+    if (y >= 1900 && y <= 2200 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return y * 10000 + m * 100 + d;
+    }
+  }
+  const ym = /^(\d{4})[-/](\d{1,2})$/.exec(s);
+  if (ym) {
+    const y = Number(ym[1]);
+    const m = Number(ym[2]);
+    if (y >= 1900 && y <= 2200 && m >= 1 && m <= 12) {
+      return y * 10000 + m * 100;
+    }
+  }
+  const yOnly = /^(\d{4})$/.exec(s);
+  if (yOnly) {
+    const y = Number(yOnly[1]);
+    if (y >= 1900 && y <= 2200) {
+      return y * 10000;
+    }
+  }
+  return null;
+}
+
+function parseReleaseSortKey(game: GameEntry): number | null {
+  return parseDateKey(game.released) ?? parseDateKey(game.year);
+}
+
+function parseLastReadKey(
+  game: GameEntry,
+  lastReadMap: Record<string, string>,
+): number | null {
+  const text = getLastReadText(game, lastReadMap);
+  if (!text || text === "\u2014") return null;
+  if (text.length > 10) {
+    const ms = Date.parse(text.replace(" ", "T"));
+    if (Number.isFinite(ms)) return ms;
+  }
+  const dateKey = parseDateKey(text);
+  if (dateKey !== null) {
+    const y = Math.floor(dateKey / 10000);
+    const m = Math.floor((dateKey % 10000) / 100);
+    const d = dateKey % 100;
+    return Date.UTC(y, Math.max(0, m - 1), Math.max(1, d));
+  }
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function compareNullableNumber(
+  aVal: number | null,
+  bVal: number | null,
+  dirMul: 1 | -1,
+  aOrig: number,
+  bOrig: number,
+): number {
+  const aMissing = aVal === null || !Number.isFinite(aVal);
+  const bMissing = bVal === null || !Number.isFinite(bVal);
+  if (aMissing && bMissing) return aOrig - bOrig;
+  if (aMissing) return 1;
+  if (bMissing) return -1;
+  if (aVal !== bVal) return (aVal - bVal) * dirMul;
+  return aOrig - bOrig;
+}
 
 const PAGE_SIZE_OPTIONS: ReadonlyArray<readonly [string, number]> = [
   ["25", 25],
@@ -204,12 +372,14 @@ interface CoverCardProps {
   game: GameEntry;
   reorderIdx: number;
   title: string;
+  cardTooltip: string;
   totalSeconds: number | null;
   lastRead: string;
   exeText: string;
   selected: boolean;
   dragging: boolean;
   settled: boolean;
+  reorderDisabled: boolean;
   shiftStyle?: React.CSSProperties;
   tr: (s: string) => string;
   onSelect: (game: GameEntry) => void;
@@ -222,12 +392,14 @@ const CoverCard = memo(function CoverCard({
   game,
   reorderIdx,
   title,
+  cardTooltip,
   totalSeconds,
   lastRead,
   exeText,
   selected,
   dragging,
   settled,
+  reorderDisabled,
   shiftStyle,
   tr,
   onSelect,
@@ -247,11 +419,12 @@ const CoverCard = memo(function CoverCard({
     <div
       className="cover-card"
       data-reorder-idx={reorderIdx}
+      data-reorder-disabled={reorderDisabled ? "true" : "false"}
       data-selected={selected ? "true" : "false"}
       data-dragging={dragging ? "true" : "false"}
       data-settled={settled ? "true" : undefined}
       style={shiftStyle}
-      title={title}
+      title={cardTooltip}
       onClick={() => onSelect(game)}
       onDoubleClick={() => onEdit(game)}
       onContextMenu={(e) => {
@@ -259,7 +432,9 @@ const CoverCard = memo(function CoverCard({
         onSelect(game);
         onContextMenu(game, e.clientX, e.clientY);
       }}
-      onPointerDown={(e) => onPointerDragStart(reorderIdx, e)}
+      onPointerDown={(e) => {
+        if (!reorderDisabled) onPointerDragStart(reorderIdx, e);
+      }}
     >
       {src && !imgFailed ? (
         <img
@@ -308,6 +483,8 @@ interface LibraryRowProps {
   selected: boolean;
   dragging: boolean;
   settled: boolean;
+  reorderDisabled: boolean;
+  reorderDisabledTip?: string;
   shiftStyle?: React.CSSProperties;
   onSelect: (game: GameEntry) => void;
   onEdit: (game: GameEntry) => void;
@@ -327,6 +504,8 @@ const LibraryRow = memo(function LibraryRow({
   selected,
   dragging,
   settled,
+  reorderDisabled,
+  reorderDisabledTip,
   shiftStyle,
   onSelect,
   onEdit,
@@ -351,10 +530,12 @@ const LibraryRow = memo(function LibraryRow({
     <tr
       className="draggable-row"
       data-reorder-idx={reorderIdx}
+      data-reorder-disabled={reorderDisabled ? "true" : "false"}
       data-selected={selected ? "true" : "false"}
       data-dragging={dragging ? "true" : "false"}
       data-settled={settled ? "true" : undefined}
       style={shiftStyle}
+      title={reorderDisabledTip}
       onClick={() => onSelect(game)}
       onDoubleClick={() => onEdit(game)}
       onContextMenu={(e) => {
@@ -362,7 +543,9 @@ const LibraryRow = memo(function LibraryRow({
         onSelect(game);
         onContextMenu(game, e.clientX, e.clientY);
       }}
-      onPointerDown={(e) => onPointerDragStart(reorderIdx, e)}
+      onPointerDown={(e) => {
+        if (!reorderDisabled) onPointerDragStart(reorderIdx, e);
+      }}
     >
       {visibleColumns.map((colId) => (
         <td
@@ -398,15 +581,28 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   const syncOn = Boolean(config.vndb?.enable_list_sync);
   const titleMode = config.library_title_mode || "original";
 
-  // View mode, filter, pagination, search
+  // View mode, filter, sort, cover width, pagination, search
   const storedView = (config.ui?.library_view ||
     (config.library_view as string | undefined)) === "grid"
     ? "grid"
     : "list";
   const [viewMode, setViewMode] = useState<"list" | "grid">(storedView);
-  const [filterMode, setFilterMode] = useState<string>(
-    syncOn ? config.ui?.library_filter || "all" : "all",
+  const [filterMode, setFilterMode] = useState<string>(() =>
+    normalizeFilterMode(config.ui?.library_filter, syncOn),
   );
+  const [sortBy, setSortBy] = useState<LibrarySortBy>(() =>
+    normalizeSortBy(config.ui?.sort_by),
+  );
+  const [sortDir, setSortDir] = useState<LibrarySortDir>(() =>
+    normalizeSortDir(config.ui?.sort_dir),
+  );
+  const [coverWidth, setCoverWidth] = useState<number>(() =>
+    clampCoverWidth(config.ui?.cover_width),
+  );
+  const coverWidthRef = useRef<number>(coverWidth);
+  coverWidthRef.current = coverWidth;
+  const lastPersistedCoverWidthRef = useRef<number>(coverWidth);
+  const coverWidthTimerRef = useRef<number | null>(null);
   const [pageSize, setPageSize] = useState<number>(() => {
     const raw = config.ui?.library_page_size;
     return typeof raw === "number" && Number.isFinite(raw) ? raw : 50;
@@ -464,16 +660,31 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
       if (Array.isArray(config.ui?.library_header?.hidden)) {
         setHiddenCols(config.ui!.library_header!.hidden!);
       }
+      const savedWidth = clampCoverWidth(config.ui?.cover_width);
+      setCoverWidth(savedWidth);
+      coverWidthRef.current = savedWidth;
+      lastPersistedCoverWidthRef.current = savedWidth;
+      setSortBy(normalizeSortBy(config.ui?.sort_by));
+      setSortDir(normalizeSortDir(config.ui?.sort_dir));
+      setFilterMode(normalizeFilterMode(config.ui?.library_filter, syncOn));
     }
-  }, [config]);
+  }, [config, syncOn]);
 
   useEffect(() => {
-    if (!syncOn) {
-      setFilterMode("all");
-    } else if (config.ui?.library_filter) {
-      setFilterMode(config.ui.library_filter);
+    if (config.ui?.library_filter !== undefined) {
+      setFilterMode(normalizeFilterMode(config.ui.library_filter, syncOn));
+    } else if (!syncOn) {
+      setFilterMode((prev) => (SYNC_ONLY_FILTERS.has(prev) ? "all" : prev));
     }
   }, [syncOn, config.ui?.library_filter]);
+
+  useEffect(() => {
+    return () => {
+      if (coverWidthTimerRef.current !== null) {
+        window.clearTimeout(coverWidthTimerRef.current);
+      }
+    };
+  }, []);
 
   // Background job state (VNDB Sync & Bulk Ratings Fetch)
   const [syncRunning, setSyncRunning] = useState(false);
@@ -569,22 +780,30 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
     [onPersistConfig],
   );
 
-  // ---- Filtered + Paginated games ----
+  // ---- Filtered + Visually Sorted + Paginated games (NEVER mutates `games` / `games.json`) ----
   const filteredGames = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    const out: GameEntry[] = [];
-    for (const game of games) {
+    const out: Array<{ game: GameEntry; origIndex: number }> = [];
+    for (let origIndex = 0; origIndex < games.length; origIndex++) {
+      const game = games[origIndex];
       const isManual = game.manual !== false;
       const isSynced = Boolean(game.vndb_synced);
       if (!syncOn && !isManual) continue;
 
       const hasExe = Boolean((game.exe || "").trim());
+      const totalSec = Number(game.total_seconds) || 0;
       if (filterMode === "manual" && !isManual) continue;
       if (filterMode === "vndb_list" && !isSynced) continue;
       if (filterMode === "both" && !(isManual && isSynced)) continue;
       if (filterMode === "vndb_only" && !(isSynced && !isManual)) continue;
       if (filterMode === "linked" && !hasExe) continue;
       if (filterMode === "unlinked" && hasExe) continue;
+      if (filterMode === "played" && totalSec <= 0) continue;
+      if (filterMode === "never_played" && totalSec > 0) continue;
+      if (filterMode === "missing_cover" && Boolean((game.image || "").trim())) continue;
+      if (filterMode === "custom_cover" && !hasCustomCover(game)) continue;
+      if (filterMode === "missing_vndb_id" && Boolean((game.vndb_id || "").trim())) continue;
+      if (filterMode === "missing_ratings" && !isMissingAnyRating(game)) continue;
       if (
         filterMode === "Playing" ||
         filterMode === "Finished" ||
@@ -613,22 +832,104 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
           .toLowerCase();
         if (!blob.includes(needle)) continue;
       }
-      out.push(game);
+      out.push({ game, origIndex });
     }
     return out;
   }, [games, syncOn, filterMode, search]);
 
-  const totalGames = filteredGames.length;
+  const sortedGames = useMemo(() => {
+    const copy = filteredGames.slice();
+    const dirMul: 1 | -1 = sortDir === "asc" ? 1 : -1;
+    if (sortBy === "default") {
+      if (sortDir === "desc") {
+        copy.reverse();
+      }
+      return copy.map((item) => item.game);
+    }
+    copy.sort((a, b) => {
+      switch (sortBy) {
+        case "title": {
+          const ta = displayGameTitle(a.game, titleMode);
+          const tb = displayGameTitle(b.game, titleMode);
+          const cmp = ta.localeCompare(tb, undefined, { sensitivity: "base" });
+          if (cmp !== 0) return cmp * dirMul;
+          return a.origIndex - b.origIndex;
+        }
+        case "year": {
+          return compareNullableNumber(
+            parseReleaseSortKey(a.game),
+            parseReleaseSortKey(b.game),
+            dirMul,
+            a.origIndex,
+            b.origIndex,
+          );
+        }
+        case "playtime": {
+          const pa = Math.max(0, Number(a.game.total_seconds) || 0);
+          const pb = Math.max(0, Number(b.game.total_seconds) || 0);
+          if (pa !== pb) return (pa - pb) * dirMul;
+          return a.origIndex - b.origIndex;
+        }
+        case "last_read": {
+          return compareNullableNumber(
+            parseLastReadKey(a.game, lastReadMap),
+            parseLastReadKey(b.game, lastReadMap),
+            dirMul,
+            a.origIndex,
+            b.origIndex,
+          );
+        }
+        case "vndb_rating": {
+          const va =
+            parseRatingNumber(a.game.rating_weighted) ??
+            parseRatingNumber(a.game.rating_average);
+          const vb =
+            parseRatingNumber(b.game.rating_weighted) ??
+            parseRatingNumber(b.game.rating_average);
+          return compareNullableNumber(va, vb, dirMul, a.origIndex, b.origIndex);
+        }
+        case "bangumi_rating": {
+          return compareNullableNumber(
+            parseRatingNumber(a.game.bangumi_rating),
+            parseRatingNumber(b.game.bangumi_rating),
+            dirMul,
+            a.origIndex,
+            b.origIndex,
+          );
+        }
+        case "egs_rating": {
+          return compareNullableNumber(
+            parseRatingNumber(a.game.egs_median),
+            parseRatingNumber(b.game.egs_median),
+            dirMul,
+            a.origIndex,
+            b.origIndex,
+          );
+        }
+        default:
+          return a.origIndex - b.origIndex;
+      }
+    });
+    return copy.map((item) => item.game);
+  }, [filteredGames, sortBy, sortDir, titleMode, lastReadMap]);
+
+  const isDefaultSortOrder = sortBy === "default" && sortDir === "asc";
+  const canManualReorder =
+    isDefaultSortOrder && filterMode === "all" && search.trim().length === 0;
+  const canManualReorderRef = useRef(canManualReorder);
+  canManualReorderRef.current = canManualReorder;
+
+  const totalGames = sortedGames.length;
   const totalPages = pageSize > 0 && totalGames > 0 ? Math.max(1, Math.ceil(totalGames / pageSize)) : 1;
   const safePage = Math.max(1, Math.min(page, totalPages));
 
   const pageGames = useMemo(() => {
     if (pageSize > 0 && totalGames > 0) {
       const start = (safePage - 1) * pageSize;
-      return filteredGames.slice(start, start + pageSize);
+      return sortedGames.slice(start, start + pageSize);
     }
-    return filteredGames;
-  }, [filteredGames, pageSize, safePage, totalGames]);
+    return sortedGames;
+  }, [sortedGames, pageSize, safePage, totalGames]);
   pageGamesRef.current = pageGames;
 
   const selectedGame = useMemo(() => {
@@ -1338,6 +1639,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
 
   const commitGameReorder = useCallback(
     (fromPageIdx: number, toPageIdx: number) => {
+      if (!canManualReorderRef.current) return;
       if (fromPageIdx === toPageIdx) return;
       const visible = pageGamesRef.current;
       const srcGame = visible[fromPageIdx];
@@ -1373,6 +1675,22 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
     onCommit: commitGameReorder,
   });
 
+  const handleRowDragStart = useCallback(
+    (idx: number, e: React.PointerEvent<HTMLElement>) => {
+      if (!canManualReorderRef.current) return;
+      rowReorder.startDrag(idx, e);
+    },
+    [rowReorder.startDrag],
+  );
+
+  const handleGridDragStart = useCallback(
+    (idx: number, e: React.PointerEvent<HTMLElement>) => {
+      if (!canManualReorderRef.current) return;
+      gridReorder.startDrag(idx, e);
+    },
+    [gridReorder.startDrag],
+  );
+
   const colOrderRef = useRef(colOrder);
   colOrderRef.current = colOrder;
   const visibleColumnsRef = useRef(visibleColumns);
@@ -1406,9 +1724,63 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   };
 
   const handleFilterChange = (val: string) => {
-    setFilterMode(val);
+    const next = normalizeFilterMode(val, syncOn);
+    setFilterMode(next);
     setPage(1);
-    persistUiPatch({ library_filter: val });
+    persistUiPatch({ library_filter: next });
+  };
+
+  const handleSortByChange = (val: string) => {
+    const next = normalizeSortBy(val);
+    setSortBy(next);
+    setPage(1);
+    persistUiPatch({ sort_by: next });
+  };
+
+  const handleToggleSortDir = () => {
+    const next: LibrarySortDir = sortDir === "asc" ? "desc" : "asc";
+    setSortDir(next);
+    setPage(1);
+    persistUiPatch({ sort_dir: next });
+  };
+
+  const commitCoverWidthSave = useCallback(
+    (width: number) => {
+      if (coverWidthTimerRef.current !== null) {
+        window.clearTimeout(coverWidthTimerRef.current);
+        coverWidthTimerRef.current = null;
+      }
+      if (lastPersistedCoverWidthRef.current === width) return;
+      lastPersistedCoverWidthRef.current = width;
+      persistUiPatch({ cover_width: width });
+    },
+    [persistUiPatch],
+  );
+
+  const handleCoverWidthInput = (raw: number) => {
+    const clamped = clampCoverWidth(raw);
+    setCoverWidth(clamped);
+    coverWidthRef.current = clamped;
+    if (coverWidthTimerRef.current !== null) {
+      window.clearTimeout(coverWidthTimerRef.current);
+    }
+    coverWidthTimerRef.current = window.setTimeout(() => {
+      coverWidthTimerRef.current = null;
+      if (lastPersistedCoverWidthRef.current !== coverWidthRef.current) {
+        lastPersistedCoverWidthRef.current = coverWidthRef.current;
+        persistUiPatch({ cover_width: coverWidthRef.current });
+      }
+    }, 350);
+  };
+
+  const flushCoverWidthSave = () => {
+    commitCoverWidthSave(coverWidthRef.current);
+  };
+
+  const resetCoverWidth = () => {
+    setCoverWidth(COVER_WIDTH_DEFAULT);
+    coverWidthRef.current = COVER_WIDTH_DEFAULT;
+    commitCoverWidthSave(COVER_WIDTH_DEFAULT);
   };
 
   const handlePageSizeChange = (val: number) => {
@@ -1416,6 +1788,15 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
     setPage(1);
     persistUiPatch({ library_page_size: val });
   };
+
+  const visibleFilterOptions = useMemo(
+    () => FILTER_OPTIONS.filter((opt) => !opt.syncOnly || syncOn),
+    [syncOn],
+  );
+
+  const sortLockedTooltip = !isDefaultSortOrder
+    ? tr("Manual drag-to-reorder is available in Default (Add order) view")
+    : undefined;
 
   const jobBusy = syncRunning || bulkRunning;
   const targetIconMode = viewMode === "list" ? "grid" : "list";
@@ -1457,32 +1838,6 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
           <span style={{ fontSize: "7.5pt", opacity: 0.85, marginLeft: 4 }}>&#9662;</span>
         </button>
 
-        {syncOn && (
-          <select
-            className="select library-filter-select"
-            value={filterMode}
-            onChange={(e) => handleFilterChange(e.target.value)}
-            aria-label={tr("Filter")}
-          >
-            {FILTER_OPTIONS.map(([lbl, key]) => (
-              <option key={key} value={key}>
-                {tr(lbl)}
-              </option>
-            ))}
-          </select>
-        )}
-
-        <input
-          type="text"
-          className="input library-search-input"
-          value={search}
-          placeholder={tr("Search title, developer, exe\u2026")}
-          onChange={(e) => {
-            setSearch(e.target.value);
-            setPage(1);
-          }}
-        />
-
         <button
           type="button"
           className="btn-flat library-icon-btn"
@@ -1507,6 +1862,101 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
         >
           <ReloadIcon size={17} color="var(--subtext)" />
         </button>
+      </div>
+
+      {/* Controls Bar: Search, Filter, Sort + Direction, and Grid Cover Width */}
+      <div className="library-controls-bar">
+        <input
+          type="text"
+          className="input library-search-input"
+          value={search}
+          placeholder={tr("Search title, developer, exe\u2026")}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPage(1);
+          }}
+        />
+
+        <select
+          className="select library-filter-select"
+          value={filterMode}
+          onChange={(e) => handleFilterChange(e.target.value)}
+          aria-label={tr("Filter")}
+          title={tr("Filter")}
+        >
+          {visibleFilterOptions.map((opt) => (
+            <option key={opt.key} value={opt.key}>
+              {tr(opt.label)}
+            </option>
+          ))}
+        </select>
+
+        <div
+          className="library-sort-group"
+          data-sort-locked={!isDefaultSortOrder ? "true" : "false"}
+          title={sortLockedTooltip}
+        >
+          <select
+            className="select library-sort-select"
+            value={sortBy}
+            onChange={(e) => handleSortByChange(e.target.value)}
+            aria-label={tr("Sort by")}
+            title={sortLockedTooltip || tr("Sort by")}
+          >
+            {SORT_OPTIONS.map(([lbl, key]) => (
+              <option key={key} value={key}>
+                {tr(lbl)}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn library-sort-dir-btn"
+            aria-label={sortDir === "asc" ? tr("Ascending") : tr("Descending")}
+            data-sort-dir={sortDir}
+            title={
+              sortDir === "asc"
+                ? tr("Ascending (click to switch to descending)")
+                : tr("Descending (click to switch to ascending)")
+            }
+            onClick={handleToggleSortDir}
+          >
+            {sortDir === "asc" ? "\u2191" : "\u2193"}
+          </button>
+        </div>
+
+        {viewMode === "grid" && (
+          <div
+            className="library-cover-size"
+            title={tr("Double-click to reset to 168px")}
+          >
+            <span className="library-cover-size-label sub">{tr("Cover width")}</span>
+            <input
+              type="range"
+              className="library-cover-slider"
+              min={COVER_WIDTH_MIN}
+              max={COVER_WIDTH_MAX}
+              step={2}
+              value={coverWidth}
+              aria-label={tr("Cover width")}
+              title={tr("Double-click to reset to 168px")}
+              onChange={(e) => handleCoverWidthInput(Number(e.target.value))}
+              onPointerUp={flushCoverWidthSave}
+              onKeyUp={flushCoverWidthSave}
+              onBlur={flushCoverWidthSave}
+              onDoubleClick={resetCoverWidth}
+            />
+            <button
+              type="button"
+              className="library-cover-readout"
+              data-modified={coverWidth !== COVER_WIDTH_DEFAULT ? "true" : "false"}
+              title={tr("Reset cover width (168px)")}
+              onClick={resetCoverWidth}
+            >
+              {coverWidth}px
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Progress Bar + Notes */}
@@ -1609,7 +2059,8 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                   const total = isRunning ? null : Number(game.total_seconds) || 0;
                   const lastRead = getLastReadText(game, lastReadMap);
                   const exeText = executableCellText(game, tr);
-                  const tip = buildTitleTooltip(game, displayName, tr);
+                  const tipBase = buildTitleTooltip(game, displayName, tr);
+                  const tip = sortLockedTooltip ? `${tipBase}\n${sortLockedTooltip}` : tipBase;
                   return (
                     <LibraryRow
                       key={key}
@@ -1624,11 +2075,13 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                       selected={selectedKey === key}
                       dragging={rowReorder.dragState?.fromIndex === idx}
                       settled={rowReorder.settledIdx === idx}
+                      reorderDisabled={!canManualReorder}
+                      reorderDisabledTip={sortLockedTooltip}
                       shiftStyle={rowReorder.getItemStyle(idx)}
                       onSelect={handleSelectGame}
                       onEdit={handleEditGame}
                       onContextMenu={openGameContextMenu}
-                      onPointerDragStart={rowReorder.startDrag}
+                      onPointerDragStart={handleRowDragStart}
                     />
                   );
                 })}
@@ -1639,6 +2092,8 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
           <div className="library-grid-scroll" ref={gridScrollRef}>
             <div
               className="library-cover-grid"
+              data-compact={coverWidth <= 130 ? "true" : undefined}
+              style={{ "--library-cover-w": `${coverWidth}px` } as React.CSSProperties}
               ref={gridReorder.containerRef as React.RefObject<HTMLDivElement>}
             >
               {pageGames.map((game, idx) => {
@@ -1650,24 +2105,29 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                 const exeText = (game.exe || "").trim()
                   ? basename(game.exe)
                   : tr("Not linked");
+                const cardTooltip = sortLockedTooltip
+                  ? `${displayName}\n${sortLockedTooltip}`
+                  : displayName;
                 return (
                   <CoverCard
                     key={key}
                     game={game}
                     reorderIdx={idx}
                     title={displayName}
+                    cardTooltip={cardTooltip}
                     totalSeconds={total}
                     lastRead={lastRead}
                     exeText={exeText}
                     selected={selectedKey === key}
                     dragging={gridReorder.dragState?.fromIndex === idx}
                     settled={gridReorder.settledIdx === idx}
+                    reorderDisabled={!canManualReorder}
                     shiftStyle={gridReorder.getItemStyle(idx)}
                     tr={tr}
                     onSelect={handleSelectGame}
                     onEdit={handleEditGame}
                     onContextMenu={openGameContextMenu}
-                    onPointerDragStart={gridReorder.startDrag}
+                    onPointerDragStart={handleGridDragStart}
                   />
                 );
               })}

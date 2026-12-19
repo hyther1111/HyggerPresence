@@ -15,6 +15,81 @@ use std::path::{Path, PathBuf};
 
 pub const TIMEFORMAT: &str = SMART_TIME_FORMAT;
 
+pub const COVER_WIDTH_DEFAULT: i64 = 168;
+pub const COVER_WIDTH_MIN: i64 = 110;
+pub const COVER_WIDTH_MAX: i64 = 300;
+pub const SORT_BY_DEFAULT: &str = "default";
+pub const SORT_DIR_DEFAULT: &str = "asc";
+pub const VALID_SORT_BY: &[&str] = &[
+    "default",
+    "title",
+    "year",
+    "playtime",
+    "last_read",
+    "vndb_rating",
+    "bangumi_rating",
+    "egs_rating",
+];
+
+/// Parse and clamp `config.ui.cover_width` into `110..=300` (default `168`).
+pub fn clamp_cover_width(val: Option<&Value>) -> i64 {
+    let parsed = match val {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64)),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i64),
+        _ => None,
+    };
+    parsed
+        .unwrap_or(COVER_WIDTH_DEFAULT)
+        .clamp(COVER_WIDTH_MIN, COVER_WIDTH_MAX)
+}
+
+fn normalize_sort_by(val: Option<&Value>) -> &'static str {
+    let s = val.and_then(Value::as_str).unwrap_or("");
+    VALID_SORT_BY
+        .iter()
+        .copied()
+        .find(|&v| v == s)
+        .unwrap_or(SORT_BY_DEFAULT)
+}
+
+fn normalize_sort_dir(val: Option<&Value>) -> &'static str {
+    match val.and_then(Value::as_str) {
+        Some("desc") => "desc",
+        _ => SORT_DIR_DEFAULT,
+    }
+}
+
+fn normalize_ui_config(ui: &mut Map<String, Value>) {
+    let cw = clamp_cover_width(ui.get("cover_width"));
+    ui.insert("cover_width".to_string(), json!(cw));
+    let sb = normalize_sort_by(ui.get("sort_by"));
+    ui.insert("sort_by".to_string(), Value::String(sb.to_string()));
+    let sd = normalize_sort_dir(ui.get("sort_dir"));
+    ui.insert("sort_dir".to_string(), Value::String(sd.to_string()));
+}
+
+fn sanitize_ui_fields_if_present(ui: &mut Map<String, Value>) {
+    if ui.contains_key("cover_width") {
+        let cw = clamp_cover_width(ui.get("cover_width"));
+        ui.insert("cover_width".to_string(), json!(cw));
+    }
+    if ui.contains_key("sort_by") {
+        let sb = normalize_sort_by(ui.get("sort_by"));
+        ui.insert("sort_by".to_string(), Value::String(sb.to_string()));
+    }
+    if ui.contains_key("sort_dir") {
+        let sd = normalize_sort_dir(ui.get("sort_dir"));
+        ui.insert("sort_dir".to_string(), Value::String(sd.to_string()));
+    }
+}
+
 /// Exact default presence options (`hp2/store.py:19-32`).
 pub fn default_presence() -> Value {
     json!({
@@ -73,7 +148,11 @@ pub fn default_config() -> Value {
         "idle_seconds": 300,
         "record_time": true,
         "window": {},
-        "ui": {},
+        "ui": {
+            "cover_width": COVER_WIDTH_DEFAULT,
+            "sort_by": SORT_BY_DEFAULT,
+            "sort_dir": SORT_DIR_DEFAULT,
+        },
         "screenshot": {
             "path": "",
             "hotkey": "",
@@ -366,6 +445,7 @@ fn load_config_base(path: &Path) -> Value {
                     ui_map.insert("library_view".to_string(), Value::String(lv.to_string()));
                 }
             }
+            normalize_ui_config(ui_map);
         }
         merged_map.remove("library_view");
 
@@ -429,6 +509,9 @@ pub fn update_config_section_in(path: &Path, section: &str, values: &Value) -> R
         for (k, v) in val_map {
             curr_map.insert(k.clone(), v.clone());
         }
+        if section == "ui" {
+            sanitize_ui_fields_if_present(curr_map);
+        }
     }
     write_json_atomic(path, &data)
 }
@@ -446,6 +529,9 @@ pub fn save_config_to(path: &Path, config: &Value) -> Result<(), String> {
     } else {
         config.clone()
     };
+    if let Some(ui_map) = out.get_mut("ui").and_then(Value::as_object_mut) {
+        sanitize_ui_fields_if_present(ui_map);
+    }
     if out.is_object() {
         out = drop_defaults(&out, &default_config());
     }

@@ -41,13 +41,13 @@ async function run() {
         return route.fulfill({ path: "dist" + (u.pathname === "/" ? "/index.html" : u.pathname) });
       return route.abort();
     });
-    await p.addInitScript(({ tables, profile, ratings, reading, tools, hookParity }) => {
+    await p.addInitScript(({ tables, profile, ratings, reading, tools, hookParity, libEnhance }) => {
       let config = {
         theme: reading ? location.search.slice(1) || "dark" : "m3e_dark",
         language: "en",
         auto_check: tools,
         ui: {},
-        vndb: { api_token: "fixture", enable_search: true },
+        vndb: { api_token: "fixture", enable_search: true, enable_list_sync: Boolean(libEnhance) },
       };
       const auto = tools && location.search === "?auto";
       if (auto) config.updates = {
@@ -75,6 +75,47 @@ async function run() {
           bangumi_id: "294837", bangumi_url: "https://bgm.tv/subject/294837",
           bangumi_rating: "6.8", bangumi_rank: "N/A", bangumi_votes: "4",
         });
+      }
+      if (libEnhance) {
+        games.length = 0;
+        games.push(
+          {
+            title: "Zeta", original: "Zeta", manual: true, vndb_synced: true, vndb_labels: ["Playing"],
+            exe: "C:\\Fixture\\Zeta.exe", vndb_id: "v10", released: "2020-06-15", year: "2020",
+            total_seconds: 7200, image: "https://example.invalid/zeta.jpg",
+            rating_weighted: "7.80", bangumi_rating: "7.5", egs_median: "82",
+          },
+          {
+            title: "Alpha", original: "Alpha", manual: true, vndb_synced: false, vndb_labels: [],
+            exe: "C:\\Fixture\\Alpha.exe", vndb_id: "", released: "", year: "????",
+            total_seconds: 0, image: "",
+          },
+          {
+            title: "Gamma", original: "Gamma", manual: true, vndb_synced: false, vndb_labels: [],
+            exe: "C:\\Fixture\\Gamma.exe", vndb_id: "v20", released: "2020-01-10", year: "2020",
+            total_seconds: 3600, image: "C:\\Fixture\\custom_gamma.png",
+            custom_cover_url: "https://example.invalid/sq.png",
+            rating_weighted: "8.90", bangumi_rating: "N/A", egs_median: "91",
+          },
+          {
+            title: "Beta", original: "Beta", manual: false, vndb_synced: true, vndb_labels: ["Finished"],
+            exe: "", vndb_id: "v30", year: "2018",
+            total_seconds: 0, image: "https://example.invalid/beta.jpg",
+            rating_weighted: "6.40", bangumi_rating: "8.4", egs_median: "N/A",
+          },
+          {
+            title: "Delta", original: "Delta", manual: true, vndb_synced: true, vndb_labels: ["Wishlist"],
+            exe: "C:\\Fixture\\Delta.exe", vndb_id: "v40", released: "2023-11-24", year: "2023",
+            total_seconds: 1800, image: "C:\\Fixture\\local_delta.png",
+            rating_weighted: "N/A", bangumi_rating: "6.1", egs_median: "74",
+          },
+          {
+            title: "Epsilon", original: "Epsilon", manual: true, vndb_synced: false, vndb_labels: [],
+            exe: "C:\\Fixture\\Epsilon.exe", vndb_id: "v50", year: "",
+            total_seconds: 9000, image: "https://example.invalid/eps.jpg",
+            rating_weighted: "8.10", bangumi_rating: "7.9", egs_median: "85",
+          },
+        );
       }
       const bangumi = {
         bangumi_id: "593796", bangumi_checked_id: "593796", bangumi_url: "https://bgm.tv/subject/593796",
@@ -448,7 +489,9 @@ async function run() {
               screenshot_delete_cmd: 1,
               engine_routes_for_game_cmd: [],
               engine_running_games_cmd: [],
-              stats_last_read_cmd: {},
+              stats_last_read_cmd: libEnhance
+                ? { "vn:v10": "2026-03-10", "vn:v20": "2026-04-01", "vn:v30": "2026-01-15", "vn:v50": "2026-02-20" }
+                : {},
               vndb_fetch_user_entry_cmd: {
                 entry: { labels: [], releases: [], notes: "test", vote: 25 },
                 labels: [],
@@ -463,7 +506,7 @@ async function run() {
           );
         },
       };
-    }, { tables: locales, tools: !!process.env.HYGGER_TOOLS_TEST, profile: !!benchmark, reading: !!process.env.HYGGER_READING_TEST, ratings: !!process.env.HYGGER_RATINGS_TEST, hookParity: !!process.env.HYGGER_HOOK_PARITY_TEST });
+    }, { tables: locales, tools: !!process.env.HYGGER_TOOLS_TEST, profile: !!benchmark, reading: !!process.env.HYGGER_READING_TEST, ratings: !!process.env.HYGGER_RATINGS_TEST, hookParity: !!process.env.HYGGER_HOOK_PARITY_TEST, libEnhance: !!process.env.HYGGER_LIBRARY_ENHANCEMENTS_TEST });
     await p.goto("http://localhost/");
     const el = (s) => p.locator(s),
       nav = (i) => el(".btn-nav").nth(i).click(),
@@ -481,6 +524,176 @@ async function run() {
       assert.equal(errors.length, 0, errors.join("\n"));
     };
     await el(".library-table tbody tr").first().waitFor();
+    if (process.env.HYGGER_LIBRARY_ENHANCEMENTS_TEST) {
+      const rowTitles = () =>
+        el(".library-table tbody tr td:first-child").allInnerTexts();
+      const cardTitles = () =>
+        el(".cover-card .cover-card-title").allInnerTexts();
+      const sortSel = el(".library-sort-select");
+      const sortDirBtn = el(".library-sort-dir-btn");
+      const filterSel = el(".library-filter-select");
+
+      const defaultOrder = ["Zeta", "Alpha", "Gamma", "Beta", "Delta", "Epsilon"];
+      assert.deepEqual(await rowTitles(), defaultOrder);
+      assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "false");
+
+      // 1. Visual-only sorting across all 8 modes & asc/desc with missing values always at bottom
+      const sortExpectations = [
+        ["default", ["Zeta", "Alpha", "Gamma", "Beta", "Delta", "Epsilon"], ["Epsilon", "Delta", "Beta", "Gamma", "Alpha", "Zeta"]],
+        ["title", ["Alpha", "Beta", "Delta", "Epsilon", "Gamma", "Zeta"], ["Zeta", "Gamma", "Epsilon", "Delta", "Beta", "Alpha"]],
+        ["year", ["Beta", "Gamma", "Zeta", "Delta", "Alpha", "Epsilon"], ["Delta", "Zeta", "Gamma", "Beta", "Alpha", "Epsilon"]],
+        ["playtime", ["Alpha", "Beta", "Delta", "Gamma", "Zeta", "Epsilon"], ["Epsilon", "Zeta", "Gamma", "Delta", "Alpha", "Beta"]],
+        ["last_read", ["Beta", "Epsilon", "Zeta", "Gamma", "Alpha", "Delta"], ["Gamma", "Zeta", "Epsilon", "Beta", "Alpha", "Delta"]],
+        ["vndb_rating", ["Beta", "Zeta", "Epsilon", "Gamma", "Alpha", "Delta"], ["Gamma", "Epsilon", "Zeta", "Beta", "Alpha", "Delta"]],
+        ["bangumi_rating", ["Delta", "Zeta", "Epsilon", "Beta", "Alpha", "Gamma"], ["Beta", "Epsilon", "Zeta", "Delta", "Alpha", "Gamma"]],
+        ["egs_rating", ["Delta", "Zeta", "Epsilon", "Gamma", "Alpha", "Beta"], ["Gamma", "Epsilon", "Zeta", "Delta", "Alpha", "Beta"]],
+      ];
+      for (const [mode, ascExp, descExp] of sortExpectations) {
+        if ((await sortDirBtn.getAttribute("data-sort-dir")) !== "asc") {
+          await sortDirBtn.click();
+        }
+        await sortSel.selectOption(mode);
+        assert.deepEqual(await rowTitles(), ascExp, `sort ${mode} asc`);
+        if (mode !== "default") {
+          assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "true");
+        }
+        await sortDirBtn.click();
+        assert.equal(await sortDirBtn.getAttribute("data-sort-dir"), "desc");
+        assert.deepEqual(await rowTitles(), descExp, `sort ${mode} desc`);
+        assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "true");
+      }
+
+      // Attempt pointer drag while sorted (title desc) -> must NOT reorder or call save_games_cmd
+      await sortSel.selectOption("title");
+      const r0 = await el(".library-table tbody tr").nth(0).boundingBox();
+      const r2 = await el(".library-table tbody tr").nth(2).boundingBox();
+      await p.mouse.move(r0.x + 20, r0.y + r0.height / 2);
+      await p.mouse.down();
+      await p.mouse.move(r2.x + 20, r2.y + r2.height / 2, { steps: 6 });
+      await p.mouse.up();
+      assert.equal((await calls("save_games_cmd")).length, 0, "sorting & blocked list drag must never call save_games_cmd");
+
+      // Switch to Grid view while non-default sort is active -> drag-to-reorder disabled on cards too
+      await el(".library-icon-btn").first().click();
+      await el(".cover-card").first().waitFor();
+      assert.equal(await el(".cover-card").first().getAttribute("data-reorder-disabled"), "true");
+      const c0 = await el(".cover-card").nth(0).boundingBox();
+      const c2 = await el(".cover-card").nth(2).boundingBox();
+      await p.mouse.move(c0.x + 20, c0.y + 20);
+      await p.mouse.down();
+      await p.mouse.move(c2.x + 20, c2.y + 20, { steps: 6 });
+      await p.mouse.up();
+      assert.equal((await calls("save_games_cmd")).length, 0, "blocked grid drag must never call save_games_cmd");
+
+      // Restore Default (Add order) asc -> exact original order preserved & reorder re-enabled
+      await sortSel.selectOption("default");
+      await sortDirBtn.click();
+      assert.equal(await sortDirBtn.getAttribute("data-sort-dir"), "asc");
+      assert.deepEqual(await cardTitles(), defaultOrder);
+      assert.equal(await el(".cover-card").first().getAttribute("data-reorder-disabled"), "false");
+
+      // 2. Custom responsive cover width (110..300) with proportional aspect-ratio & 0 overflow
+      const slider = el(".library-cover-slider");
+      const readout = el(".library-cover-readout");
+      const grid = el(".library-cover-grid");
+      assert.equal(await readout.innerText(), "168px");
+      assert.equal(await grid.evaluate((e) => e.style.getPropertyValue("--library-cover-w")), "168px");
+
+      const measureGrid = () =>
+        p.evaluate(() => {
+          const g = document.querySelector(".library-cover-grid");
+          const cards = [...document.querySelectorAll(".cover-card")];
+          const first = cards[0].getBoundingClientRect();
+          const topY = Math.round(first.top);
+          const cols = cards.filter((c) => Math.abs(c.getBoundingClientRect().top - topY) < 4).length;
+          return {
+            cssVar: g.style.getPropertyValue("--library-cover-w"),
+            width: first.width,
+            height: first.height,
+            ratio: first.height / first.width,
+            cols,
+          };
+        });
+
+      const expectedRatio = 262 / 168;
+      await slider.fill("110");
+      await slider.dispatchEvent("pointerup");
+      const compactM = await measureGrid();
+      assert.equal(compactM.cssVar, "110px");
+      assert.equal(await readout.innerText(), "110px");
+      assert.ok(Math.abs(compactM.ratio - expectedRatio) < 0.06, `compact ratio ${compactM.ratio}`);
+      await check("grid 110px 940x640");
+
+      await slider.fill("280");
+      await slider.dispatchEvent("pointerup");
+      const largeM = await measureGrid();
+      assert.equal(largeM.cssVar, "280px");
+      assert.equal(await readout.innerText(), "280px");
+      assert.ok(largeM.width > compactM.width, "larger slider width grows cards");
+      assert.ok(largeM.cols < compactM.cols, "larger slider width reduces columns");
+      assert.ok(Math.abs(largeM.ratio - expectedRatio) < 0.06, `large ratio ${largeM.ratio}`);
+      await check("grid 280px 940x640");
+
+      // Check 1120x780 viewport as well
+      await p.setViewportSize({ width: 1120, height: 780 });
+      await check("grid 280px 1120x780");
+      const largeWide = await measureGrid();
+      assert.ok(Math.abs(largeWide.ratio - expectedRatio) < 0.06, `wide ratio ${largeWide.ratio}`);
+
+      // Reset to 168px via readout button
+      await readout.click();
+      assert.equal(await readout.innerText(), "168px");
+      assert.equal(await grid.evaluate((e) => e.style.getPropertyValue("--library-cover-w")), "168px");
+      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 168);
+
+      // 3. Expanded + Existing Filters (switch back to list view for fast text checks)
+      await el(".library-icon-btn").first().click();
+      await el(".library-table tbody tr").first().waitFor();
+      const filterCases = [
+        ["all", defaultOrder],
+        ["manual", ["Zeta", "Alpha", "Gamma", "Delta", "Epsilon"]],
+        ["vndb_list", ["Zeta", "Beta", "Delta"]],
+        ["both", ["Zeta", "Delta"]],
+        ["vndb_only", ["Beta"]],
+        ["linked", ["Zeta", "Alpha", "Gamma", "Delta", "Epsilon"]],
+        ["unlinked", ["Beta"]],
+        ["Playing", ["Zeta"]],
+        ["Finished", ["Beta"]],
+        ["Wishlist", ["Delta"]],
+        ["played", ["Zeta", "Gamma", "Delta", "Epsilon"]],
+        ["never_played", ["Alpha", "Beta"]],
+        ["missing_cover", ["Alpha"]],
+        ["custom_cover", ["Gamma", "Delta"]],
+        ["missing_vndb_id", ["Alpha"]],
+        ["missing_ratings", ["Alpha", "Gamma", "Beta", "Delta"]],
+      ];
+      for (const [fKey, expected] of filterCases) {
+        await filterSel.selectOption(fKey);
+        assert.deepEqual(await rowTitles(), expected, `filter ${fKey}`);
+      }
+      await filterSel.selectOption("all");
+      assert.equal((await calls("save_games_cmd")).length, 0, "filters & sorts never mutate games.json");
+
+      // 4. All 4 themes x 3 locales in Grid view at both 940x640 and 1120x780 -> 0 overflow, 0 errors
+      await el(".library-icon-btn").first().click();
+      await el(".cover-card").first().waitFor();
+      for (const vp of [{ width: 940, height: 640 }, { width: 1120, height: 780 }]) {
+        await p.setViewportSize(vp);
+        for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
+          await nav(5);
+          await el("select:has(option[value=dark])").first().selectOption(theme);
+          for (const lang of Object.keys(locales)) {
+            await el("select:has(option[value=en])").first().selectOption(lang);
+            await nav(0);
+            await el(".cover-card").first().waitFor();
+            await check(`lib-enhance ${vp.width}x${vp.height} ${theme} ${lang}`);
+            await nav(5);
+          }
+        }
+      }
+      console.log("PASS cover width auto-fill/aspect-ratio, visual-only 8-mode sorting + drag guard, 16 filters, and 4x3 theme/locale grid checks at 940x640 & 1120x780");
+      return;
+    }
     if (process.env.HYGGER_HOOK_PARITY_TEST) {
       await nav(4);
       await el(".th-thread-row").first().waitFor();

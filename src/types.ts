@@ -118,6 +118,7 @@ export interface GameEntry {
   custom_cover_url?: string;
   developer?: string;
   year?: string;
+  released?: string;
   total_seconds?: number;
   manual?: boolean;
   vndb_synced?: boolean;
@@ -258,6 +259,18 @@ export interface LibraryHeaderState {
   widths?: number[];
 }
 
+export type LibrarySortBy =
+  | "default"
+  | "title"
+  | "year"
+  | "playtime"
+  | "last_read"
+  | "vndb_rating"
+  | "bangumi_rating"
+  | "egs_rating";
+
+export type LibrarySortDir = "asc" | "desc";
+
 export interface UiConfig {
   sidebar_collapsed?: boolean;
   library_view?: "list" | "grid";
@@ -266,6 +279,9 @@ export interface UiConfig {
   library_columns?: number[];
   library_header?: LibraryHeaderState;
   launcher_columns?: number[];
+  cover_width?: number;
+  sort_by?: LibrarySortBy;
+  sort_dir?: LibrarySortDir;
   [key: string]: unknown;
 }
 

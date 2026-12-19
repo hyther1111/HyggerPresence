@@ -331,6 +331,75 @@ fn test_store_save_config_deep_merge_drop_defaults_and_bak() {
 }
 
 #[test]
+fn test_store_ui_cover_width_and_sort_defaults_and_clamping() {
+    let dir = test_tempdir();
+    let cfg_path = dir.path().join("config.json");
+
+    // Missing config gets defaults for cover_width, sort_by, sort_dir
+    let def = store::load_config_from(&cfg_path);
+    assert_eq!(def["ui"]["cover_width"], 168);
+    assert_eq!(def["ui"]["sort_by"], "default");
+    assert_eq!(def["ui"]["sort_dir"], "asc");
+
+    // Legacy config without cover_width / sort_by / sort_dir loads defaults cleanly
+    fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "theme": "dark",
+            "ui": {
+                "library_view": "grid",
+                "library_page_size": 100
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let legacy = store::load_config_from(&cfg_path);
+    assert_eq!(legacy["ui"]["library_view"], "grid");
+    assert_eq!(legacy["ui"]["library_page_size"], 100);
+    assert_eq!(legacy["ui"]["cover_width"], 168);
+    assert_eq!(legacy["ui"]["sort_by"], "default");
+    assert_eq!(legacy["ui"]["sort_dir"], "asc");
+
+    // Out-of-range cover_width values clamp safely to 110..=300
+    fs::write(&cfg_path, r#"{"ui":{"cover_width":40,"sort_by":"title","sort_dir":"desc"}}"#)
+        .unwrap();
+    let low = store::load_config_from(&cfg_path);
+    assert_eq!(low["ui"]["cover_width"], 110);
+    assert_eq!(low["ui"]["sort_by"], "title");
+    assert_eq!(low["ui"]["sort_dir"], "desc");
+
+    fs::write(&cfg_path, r#"{"ui":{"cover_width":999,"sort_by":"vndb_rating","sort_dir":"asc"}}"#)
+        .unwrap();
+    let high = store::load_config_from(&cfg_path);
+    assert_eq!(high["ui"]["cover_width"], 300);
+    assert_eq!(high["ui"]["sort_by"], "vndb_rating");
+    assert_eq!(high["ui"]["sort_dir"], "asc");
+
+    // Invalid types/values fall back cleanly to defaults
+    fs::write(
+        &cfg_path,
+        r#"{"ui":{"cover_width":"not-a-number","sort_by":"unknown_mode","sort_dir":"sideways"}}"#,
+    )
+    .unwrap();
+    let bad = store::load_config_from(&cfg_path);
+    assert_eq!(bad["ui"]["cover_width"], 168);
+    assert_eq!(bad["ui"]["sort_by"], "default");
+    assert_eq!(bad["ui"]["sort_dir"], "asc");
+
+    // Saving clamps out-of-range cover_width on disk as well
+    store::save_config_to(
+        &cfg_path,
+        &json!({"ui": {"cover_width": 500, "sort_by": "egs_rating", "sort_dir": "desc"}}),
+    )
+    .unwrap();
+    let saved = store::load_config_from(&cfg_path);
+    assert_eq!(saved["ui"]["cover_width"], 300);
+    assert_eq!(saved["ui"]["sort_by"], "egs_rating");
+    assert_eq!(saved["ui"]["sort_dir"], "desc");
+}
+
+#[test]
 fn test_store_games_manual_inference_and_quarantine() {
     let dir = test_tempdir();
     let games_path = dir.path().join("games.json");
