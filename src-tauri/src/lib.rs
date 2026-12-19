@@ -2612,16 +2612,18 @@ pub fn run() {
                     );
                     // Notify TextHookService (instant no-op when Text Hook is disabled).
                     if snapshot.game.is_some() {
-                        if let Ok(eng) = engine_for_texthook.try_lock() {
-                            if let Some((pid, key, title, exe_lower, vndb_id, profile)) =
-                                active_game_hook_target(&eng)
-                            {
-                                drop(eng);
-                                texthook_engine.on_engine_game_change(
-                                    Some((key, title, exe_lower, vndb_id, profile)),
-                                    Some(pid),
-                                );
-                            }
+                        // State events are diff-based. A contended lock must not lose a PID change.
+                        let target = {
+                            let eng = engine_for_texthook.lock().unwrap_or_else(|e| e.into_inner());
+                            active_game_hook_target(&eng)
+                        };
+                        if let Some((pid, key, title, exe_lower, vndb_id, profile)) = target {
+                            texthook_engine.on_engine_game_change(
+                                Some((key, title, exe_lower, vndb_id, profile)),
+                                Some(pid),
+                            );
+                        } else {
+                            texthook_engine.on_engine_game_change(None, None);
                         }
                     } else {
                         texthook_engine.on_engine_game_change(None, None);

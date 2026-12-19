@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Exact arguments passed to `LunaHost64.dll::Luna_Settings`:
-/// `(textthreaddelay, defaultCodepage, maxBufferSize, maxHistorySize, filterRepetition)`.
+/// (flushDelay, defaultCodepage, maxBufferSize, maxHistorySize, enablePCHooks).
+/// Leave the automatic PC hooks off. We use the optional explicit insert export once connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LunaSettingsParams {
     pub text_thread_delay: i32,
@@ -277,7 +278,7 @@ mod win_host {
             return String::new();
         }
         let mut len = 0usize;
-        while *ptr.add(len) != 0 && len < 65536 {
+        while len < 65536 && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
@@ -444,6 +445,27 @@ mod win_host {
     unsafe fn load_opt_sym<T>(module: HMODULE, name: &'static [u8]) -> Option<T> {
         let ptr = GetProcAddress(module, PCSTR(name.as_ptr()))?;
         Some(std::mem::transmute_copy(&ptr))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn missing_runtime_exports_and_bounded_callback_strings() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        assert!(matches!(load_luna_host(&dir.path().join("missing.dll")),
+            Err((code, _)) if code == "antivirus_blocked"));
+        unsafe {
+            // The test executable lacks both exports. Never call an unknown DLL.
+            let module = GetModuleHandleW(PCWSTR::null()).unwrap();
+            assert!(load_opt_sym::<LunaInsertPCHooksFn>(module, b"Luna_InsertPCHooks\0").is_none());
+            assert!(load_sym::<LunaSettingsFn>(module, b"Luna_Settings\0").is_err());
+            assert!(wide_ptr_to_string(std::ptr::null()).is_empty());
+            assert!(cstr_ptr_to_string(std::ptr::null()).is_empty());
+            assert_eq!(wide_ptr_to_string([0xd800, 0].as_ptr()), "\u{fffd}");
+            assert_eq!(cstr_ptr_to_string([0xffu8, 0].as_ptr().cast()), "\u{fffd}");
+            let full = vec![b'a' as u16; 65536];
+            assert_eq!(wide_ptr_to_string(full.as_ptr()).len(), full.len());
+        }
     }
 
     fn load_luna_host(dll_path: &Path) -> Result<LunaHostApi, (String, String)> {
@@ -734,11 +756,12 @@ mod win_host {
                 HostCommand::InsertPcHooks { pid } => {
                     let connected = CONNECTED_PIDS
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(&pid);
-                    if connected {
+                        .unwrap_or_else(|e| e.into_inner());
+                    if connected.contains(&pid) {
+                        drop(connected);
                         invoke_insert_pc_hooks(pid);
                     } else {
+                        // Publish the request before cb_connect can drain the pending set.
                         PENDING_WIN32_HOOKS
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())

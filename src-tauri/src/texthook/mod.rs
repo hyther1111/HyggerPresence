@@ -166,6 +166,7 @@ pub struct TextHookSnapshot {
     pub saved_selected_threads: Vec<SavedThreadMatcher>,
     pub saved_hook_codes: Vec<String>,
     pub active_codepage: u32,
+    pub has_codepage_override: bool,
     pub use_custom_hook_settings: bool,
     pub effective_host_settings: HookHostSettings,
     pub effective_text_filters: Vec<TextFilterRule>,
@@ -280,6 +281,7 @@ struct InnerState {
     deselected_by_user: HashSet<ThreadKey>,
     coalescer: ThreadCoalescer,
     deduplicator: LineDeduplicator,
+    last_output_thread: Option<ThreadKey>,
     last_persisted: Option<PersistedHistoryEntry>,
     burst_guard: BurstGuard,
     current_session_id: String,
@@ -327,6 +329,7 @@ impl InnerState {
             deselected_by_user: HashSet::new(),
             coalescer: ThreadCoalescer::new(),
             deduplicator: LineDeduplicator::new(),
+            last_output_thread: None,
             last_persisted: None,
             burst_guard: BurstGuard::new(),
             current_session_id: String::new(),
@@ -448,8 +451,8 @@ impl InnerState {
     }
 
     fn sync_saved_threads_from_selection(&mut self) {
-        // Keep any existing `match_any_ctx: true` rule if at least one selected live thread still
-        // matches that `(hookname, hookcode)` pair.
+        // Keep rules for contexts that have not appeared yet. A remembered
+        // deselection narrows a wildcard to the remaining live selections.
         let mut next_matchers: Vec<SavedThreadMatcher> = Vec::new();
         let selected_infos: Vec<HookThreadInfo> = self
             .thread_order
@@ -459,8 +462,8 @@ impl InnerState {
             .collect();
 
         for existing in &self.saved_profile.selected_threads {
-            if existing.match_any_ctx
-                && selected_infos.iter().any(|info| {
+            if !self.deselected_by_user.iter().filter_map(|key| self.threads.get(key))
+                .any(|info| {
                     existing.matches(&info.hook_name, &info.hook_code, info.ctx, info.ctx2, false)
                 })
             {
@@ -525,7 +528,9 @@ impl InnerState {
             }
         } else if self.connected && self.attached_pid.is_some() {
             "attached"
-        } else if self.attaching && self.attached_pid.is_some() {
+        } else if (self.attaching && self.attached_pid.is_some())
+            || self.inject_delay_gate.pending_pid().is_some()
+        {
             "attaching"
         } else if !self.last_error.is_empty() {
             "error"
@@ -587,6 +592,7 @@ impl InnerState {
             saved_selected_threads: self.saved_profile.selected_threads.clone(),
             saved_hook_codes: self.saved_profile.custom_hook_codes.clone(),
             active_codepage: effective_host.codepage,
+            has_codepage_override: self.saved_profile.codepage.is_some(),
             use_custom_hook_settings: self.saved_profile.use_custom_hook_settings,
             effective_host_settings: effective_host,
             effective_text_filters: effective_filters,
@@ -604,6 +610,9 @@ impl InnerState {
 
 /// Top-level Text Hook service managed inside Tauri `AppState`.
 pub struct TextHookService {
+    // Serialize session transitions and both flush producers through the JSONL tail write.
+    // Acquire before inner/worker. Never acquire the engine lock from this section.
+    session: Mutex<()>,
     hook_dir: PathBuf,
     history_dir: PathBuf,
     stats_store: Mutex<Option<Arc<StatsStore>>>,
@@ -632,6 +641,7 @@ impl TextHookService {
     ) -> Arc<Self> {
         let inner = InnerState::new(&hook_dir, initial_settings);
         Arc::new(Self {
+            session: Mutex::new(()),
             hook_dir,
             history_dir,
             stats_store: Mutex::new(None),
@@ -1169,23 +1179,27 @@ impl TextHookService {
 
             if next_host.codepage != prev_host.codepage {
                 st.clear_thread_previews();
+                if st.analytics.row.progress_mode_explicit == Some(false) {
+                    st.analytics.row.progress_mode = ProgressMode::default_for_codepage(next_host.codepage);
+                }
             } else if reformat {
                 let cfg = st
                     .settings
                     .pipeline_config_with_effective(next_host, next_filters);
-                let selected = st.selected_threads.clone();
+                let last = st.last_output_thread;
                 let mut current = None;
                 for (key, info) in &mut st.threads {
                     let text = clean_text_line(&info.raw_preview, &cfg);
                     info.last_text = truncate_tail_chars(&text, next_host.max_cache_len);
-                    if selected.contains(key) {
+                    if last == Some(*key) {
                         current = Some(text);
                     }
                 }
                 if let Some(text) = current {
                     st.deduplicator.reformat_preview(text);
                 }
-            } else if next_host.max_cache_len < prev_host.max_cache_len {
+            }
+            if next_host.max_cache_len < prev_host.max_cache_len {
                 st.retruncate_thread_previews(next_host.max_cache_len);
             }
 
@@ -1207,6 +1221,10 @@ impl TextHookService {
                 None
             };
             if !next.enabled || !next.auto_attach {
+                if st.inject_delay_gate.pending_pid().is_some() {
+                    st.last_auto_attempt_pid = None;
+                    st.auto_attached_key = None;
+                }
                 st.inject_delay_gate.cancel();
             }
             if !next.enabled {
@@ -1364,19 +1382,20 @@ impl TextHookService {
                 let cfg = st
                     .settings
                     .pipeline_config_with_effective(next_host, next_filters);
-                let selected = st.selected_threads.clone();
+                let last = st.last_output_thread;
                 let mut current = None;
                 for (key, info) in &mut st.threads {
                     let text = clean_text_line(&info.raw_preview, &cfg);
                     info.last_text = truncate_tail_chars(&text, next_host.max_cache_len);
-                    if selected.contains(key) {
+                    if last == Some(*key) {
                         current = Some(text);
                     }
                 }
                 if let Some(text) = current {
                     st.deduplicator.reformat_preview(text);
                 }
-            } else if next_host.max_cache_len < prev_host.max_cache_len {
+            }
+            if next_host.max_cache_len < prev_host.max_cache_len {
                 st.retruncate_thread_previews(next_host.max_cache_len);
             }
             let host_params_changed = prev_host.flush_delay_ms != next_host.flush_delay_ms
@@ -1447,7 +1466,7 @@ impl TextHookService {
 
     pub(crate) fn runtime_busy(&self) -> bool {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.attached_pid.is_some() || st.attaching || st.installing
+        st.attached_pid.is_some() || st.attaching || st.installing || st.inject_delay_gate.pending_pid().is_some()
     }
 
     /// Download and install the official LunaHook runtime on demand.
@@ -1468,7 +1487,7 @@ impl TextHookService {
     {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st.attached_pid.is_some() || st.attaching {
+            if st.attached_pid.is_some() || st.attaching || st.inject_delay_gate.pending_pid().is_some() {
                 return Err("hook".into());
             }
             if st.installing {
@@ -1575,6 +1594,26 @@ impl TextHookService {
         exe_lower: String,
         vndb_id: String,
         game_profile: Option<GameHookProfile>,
+    ) -> Result<TextHookSnapshot, String> {
+        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.inject_delay_gate.cancel();
+            st.last_auto_attempt_pid = Some(pid);
+            st.auto_attached_key = Some(game_key.clone());
+        }
+        self.attach_in_session(pid, game_key, game_title, exe_lower, vndb_id, game_profile, None)
+    }
+
+    fn attach_in_session(
+        self: &Arc<Self>,
+        pid: u32,
+        game_key: String,
+        game_title: String,
+        exe_lower: String,
+        vndb_id: String,
+        game_profile: Option<GameHookProfile>,
+        delayed_start: Option<f64>,
     ) -> Result<TextHookSnapshot, String> {
         // Verify runtime installation before spawning anything.
         let install_status = inspect_runtime_in(&self.hook_dir);
@@ -1691,6 +1730,7 @@ impl TextHookService {
             st.deselected_by_user.clear();
             st.coalescer.clear();
             st.deduplicator.reset();
+            st.last_output_thread = None;
             st.burst_guard.reset();
             st.current_session_id = new_session_id();
             st.last_persisted = None;
@@ -1721,8 +1761,17 @@ impl TextHookService {
         );
 
         // Spawn isolated child host worker (`hygger-presence.exe --texthook-host <hook_dir>`).
+        let startup_error = |message: String| {
+            self.detach_in_session();
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.error_code = "worker_start_failed".into();
+            st.last_error = message.clone();
+            drop(st);
+            self.notify_state();
+            message
+        };
         let current_exe = std::env::current_exe()
-            .map_err(|e| format!("Failed resolving executable path: {e}"))?;
+            .map_err(|e| startup_error(format!("Failed resolving executable path: {e}")))?;
 
         let mut cmd = Command::new(current_exe);
         cmd.arg("--texthook-host")
@@ -1739,16 +1788,16 @@ impl TextHookService {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed starting TextHook worker process: {e}"))?;
+            .map_err(|e| startup_error(format!("Failed starting TextHook worker process: {e}")))?;
         let job = WinJobGuard::create_and_assign(&child);
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "Failed opening worker stdin pipe".to_string())?;
+            .ok_or_else(|| startup_error("Failed opening worker stdin pipe".into()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "Failed opening worker stdout pipe".to_string())?;
+            .ok_or_else(|| startup_error("Failed opening worker stdout pipe".into()))?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         {
@@ -1764,7 +1813,7 @@ impl TextHookService {
         // Spawn stdout event reader thread (exits automatically when worker closes stdout).
         let svc_reader = Arc::clone(self);
         let stop_reader = Arc::clone(&stop_flag);
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("hp-texthook-reader".to_string())
             .spawn(move || {
                 let reader = BufReader::new(stdout);
@@ -1776,10 +1825,15 @@ impl TextHookService {
                         break;
                     };
                     if let Ok(ev) = serde_json::from_str::<HostEvent>(line.trim()) {
+                        let _session = svc_reader.session.lock().unwrap_or_else(|e| e.into_inner());
+                        if stop_reader.load(Ordering::SeqCst) {
+                            break;
+                        }
                         svc_reader.handle_worker_event(ev);
                     }
                 }
-                if !stop_reader.load(Ordering::Relaxed) {
+                let _session = svc_reader.session.lock().unwrap_or_else(|e| e.into_inner());
+                if !stop_reader.swap(true, Ordering::SeqCst) {
                     // Worker exited unexpectedly or finished after game closed.
                     let mut st = svc_reader.inner.lock().unwrap_or_else(|e| e.into_inner());
                     st.connected = false;
@@ -1788,24 +1842,27 @@ impl TextHookService {
                     drop(st);
                     svc_reader.notify_state();
                 }
-            });
+            })
+            .map_err(|e| startup_error(format!("Failed starting TextHook reader: {e}")))?;
 
         // Spawn debounce-flush + pause-hotkey loop thread (exists ONLY while attached!).
         let svc_tick = Arc::clone(self);
         let stop_tick = Arc::clone(&stop_flag);
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("hp-texthook-flush".to_string())
             .spawn(move || {
                 let mut prev_hotkey_down = false;
                 while !stop_tick.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(25));
+                    let _session = svc_tick.session.lock().unwrap_or_else(|e| e.into_inner());
                     if stop_tick.load(Ordering::Relaxed) {
                         break;
                     }
                     svc_tick.flush_due_chunks(copy_text_to_clipboard);
                     svc_tick.poll_pause_hotkey(&mut prev_hotkey_down);
                 }
-            });
+            })
+            .map_err(|e| startup_error(format!("Failed starting TextHook flush loop: {e}")))?;
 
         // Send Attach command to worker.
         debug_log(&format!(
@@ -1813,7 +1870,19 @@ impl TextHookService {
             arch.label(),
             profile.custom_hook_codes.len()
         ));
-        self.send_worker_command(&HostCommand::Attach {
+        if let Some(start) = delayed_start {
+            let allowed = {
+                let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.enabled && st.settings.auto_attach
+            };
+            if !allowed || !crate::winapi::pid_exists(pid)
+                || crate::winapi::process_create_time(pid) != Some(start)
+            {
+                self.detach_in_session();
+                return Err("Delayed attach cancelled: target changed".into());
+            }
+        }
+        if !self.send_worker_command(&HostCommand::Attach {
             pid,
             arch,
             codepage: effective_host.codepage,
@@ -1822,7 +1891,9 @@ impl TextHookService {
             max_cache_len: effective_host.max_cache_len,
             win32_generic_hooks: effective_host.win32_generic_hooks,
             custom_hook_codes: profile.custom_hook_codes,
-        });
+        }) {
+            return Err(startup_error("Text Hook worker closed before attach".into()));
+        }
 
         self.notify_state();
         Ok(self.snapshot())
@@ -1830,6 +1901,11 @@ impl TextHookService {
 
     /// Cleanly detach from the current process and terminate the child host worker.
     pub fn detach(&self) {
+        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        self.detach_in_session();
+    }
+
+    fn detach_in_session(&self) {
         let prev_pid = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.inject_delay_gate.cancel();
@@ -1862,8 +1938,8 @@ impl TextHookService {
 
     /// Clean shutdown on app quit (flushes dirty analytics, detaches, zero orphan processes).
     pub fn shutdown(&self) {
-        self.flush_analytics_now();
-        self.stop_worker();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).settings.enabled = false;
+        self.detach();
     }
 
     fn handle_worker_event(&self, ev: HostEvent) {
@@ -1892,7 +1968,7 @@ impl TextHookService {
                 };
                 self.push_log("info", "lunahook", format!("Process disconnected (PID {pid})"));
                 if is_current {
-                    self.detach();
+                    self.detach_in_session();
                 }
             }
             HostEvent::ThreadCreated {
@@ -1927,11 +2003,18 @@ impl TextHookService {
                     ctx,
                     ctx2,
                 };
+                let pending = self.inner.lock().unwrap_or_else(|e| e.into_inner())
+                    .coalescer.take_thread(&key);
+                if let Some(chunk) = pending {
+                    self.process_flushed_items(vec![(key, chunk)], copy_text_to_clipboard);
+                }
                 {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     st.threads.remove(&key);
                     st.thread_order.retain(|k| k != &key);
-                    st.coalescer.remove_thread(&key);
+                    if st.last_output_thread == Some(key) {
+                        st.last_output_thread = None;
+                    }
                     st.deselected_by_user.remove(&key);
                     if st.selected_threads.remove(&key) && st.selected_threads.is_empty() {
                         st.deduplicator.reset_stream();
@@ -2052,13 +2135,17 @@ impl TextHookService {
                 let now_ms = st.now_ms();
                 let host = st.effective_host_settings();
                 let filters = st.effective_text_filters();
+                // Allow the supported explicit 9x/10x repeats through to cleanup.
+                let repeat = filters.iter().filter(|r| r.enabled && matches!(r.kind,
+                    filters::FilterKind::DedupCharRepeat | filters::FilterKind::DedupLineRepeat))
+                    .map(|r| r.repeat_count as usize).max().unwrap_or(0);
                 let pipe_cfg = st.settings.pipeline_config_with_effective(host, filters);
-                let pre_cap = pre_cleanup_hard_cap(host.max_buffer_size, host.max_output_len);
+                let pre_cap = pre_cleanup_hard_cap(host.max_buffer_size, host.max_output_len)
+                    .map(|cap| cap.max(host.max_output_len.saturating_mul(repeat)))
+                    .unwrap_or(1_000_000);
 
                 for (key, raw_chunk) in due {
-                    // OOM protection: if raw exceeds `max(max_buffer_size, max_output_len * 8)`
-                    // when `max_output_len > 0`, drop before running cleanup/dedup.
-                    if pre_cap.is_some_and(|cap| raw_chunk.chars().count() > cap) {
+                    if raw_chunk.chars().count() > pre_cap {
                         let tail = truncate_tail_chars(&raw_chunk, host.max_cache_len);
                         if let Some(info) = st.threads.get_mut(&key) {
                             info.last_text = tail.clone();
@@ -2105,7 +2192,7 @@ impl TextHookService {
                             continue;
                         }
                         LineAction::Duplicate => continue,
-                        LineAction::Replace => true,
+                        LineAction::Replace => st.last_output_thread == Some(key),
                         LineAction::Append => false,
                     };
                     if !st.burst_guard.allow_write(now_ms) {
@@ -2120,6 +2207,7 @@ impl TextHookService {
                     }
 
                     st.deduplicator.remember(&text, replace);
+                    st.last_output_thread = Some(key);
                     if let Some(info) = st.threads.get_mut(&key) {
                         info.last_text = preview_text;
                         info.raw_preview = preview_raw.into();
@@ -2497,6 +2585,7 @@ impl TextHookService {
 
     /// Clear persistent `.jsonl` history for `game_key` (or the active game) and reset state.
     pub fn clear_history(&self, game_key: Option<&str>) -> Result<(), String> {
+        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let key = self.resolve_game_key(game_key);
         if !key.is_empty() {
             let path = history_file_in(&self.history_dir, &key);
@@ -2554,6 +2643,7 @@ impl TextHookService {
         primary_pid: Option<u32>,
     ) {
         // Fast path: check settings without spawning or touching disk when disabled.
+        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let (enabled, auto_attach, is_ready, current_attached, last_auto_key, last_attempt_pid) = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -2584,9 +2674,10 @@ impl TextHookService {
                     pending
                 };
                 if current_attached.is_some() {
-                    self.detach();
+                    self.detach_in_session();
                 } else if had_pending {
                     self.push_log("info", "rust", "Cancelled pending delayed injection (game exited)");
+                    self.notify_state();
                 }
             }
             (Some((game_key, title, exe_lower, vndb_id, profile)), Some(pid)) => {
@@ -2596,9 +2687,14 @@ impl TextHookService {
                 if current_attached == Some(pid) && last_auto_key.as_deref() == Some(&game_key) {
                     return;
                 }
-                if last_attempt_pid == Some(pid) {
+                if last_attempt_pid == Some(pid) && last_auto_key.as_deref() == Some(&game_key) {
                     return;
                 }
+                if current_attached.is_some() {
+                    // An old worker disconnect must not cancel the next game's timer.
+                    self.detach_in_session();
+                }
+                let started = crate::winapi::process_create_time(pid);
                 let (generation, delay_ms) = {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     st.auto_attached_key = Some(game_key.clone());
@@ -2607,8 +2703,11 @@ impl TextHookService {
                     let gen = st.inject_delay_gate.begin(pid, game_key.clone());
                     (gen, delay)
                 };
+                if delay_ms > 0 {
+                    self.notify_state();
+                }
                 let svc = Arc::clone(self);
-                let _ = std::thread::Builder::new()
+                let task = std::thread::Builder::new()
                     .name("hp-texthook-auto".to_string())
                     .spawn(move || {
                         if delay_ms > 0 {
@@ -2637,6 +2736,7 @@ impl TextHookService {
                                 }
                             }
                         }
+                        let _session = svc.session.lock().unwrap_or_else(|e| e.into_inner());
                         let proceed = {
                             let mut st = svc.inner.lock().unwrap_or_else(|e| e.into_inner());
                             st.settings.enabled
@@ -2646,15 +2746,31 @@ impl TextHookService {
                         if !proceed {
                             return;
                         }
-                        let _ = svc.attach_pid(
+                        if delay_ms > 0 && (started.is_none() || !crate::winapi::pid_exists(pid)
+                            || crate::winapi::process_create_time(pid) != started)
+                        {
+                            svc.push_log("warn", "rust", "Cancelled delayed attach: target exited or changed");
+                            svc.notify_state();
+                            return;
+                        }
+                        let _ = svc.attach_in_session(
                             pid,
                             game_key,
                             title,
                             exe_lower,
                             vndb_id,
                             Some(profile),
+                            if delay_ms > 0 { started } else { None },
                         );
                     });
+                if let Err(err) = task {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.inject_delay_gate.cancel();
+                    st.error_code = "worker_start_failed".into();
+                    st.last_error = err.to_string();
+                    drop(st);
+                    self.notify_state();
+                }
             }
         }
     }
@@ -3150,6 +3266,53 @@ mod tests {
     }
 
     #[test]
+    fn delayed_attach_is_visible_and_detach_invalidates_the_pending_task() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(dir.path().into(), dir.path().into(),
+            TextHookSettings { enabled: true, inject_delay_ms: 5000, ..Default::default() });
+        svc.inner.lock().unwrap().install_status = RuntimeInstallStatus::Installed {
+            version: "fixture".into(), installed_at: String::new(), hook_dir: String::new(),
+        };
+        // No runtime files or live target. Exercise the service, not just the gate.
+        let game = ("a".into(), String::new(), String::new(), String::new(), GameHookProfile::default());
+        svc.on_engine_game_change(Some(game.clone()), Some(1001));
+        assert_eq!(svc.snapshot().state, "attaching");
+        svc.on_engine_game_change(Some(game), Some(1002));
+        assert_eq!(svc.inner.lock().unwrap().inject_delay_gate.pending_pid(), Some(1002));
+        svc.detach();
+        assert_eq!(svc.snapshot().state, "idle");
+        assert_eq!(svc.inner.lock().unwrap().inject_delay_gate.pending_pid(), None);
+        assert!(svc.worker.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_prefix_across_threads_and_final_pending_chunk_survive() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(dir.path().into(), dir.path().into(), Default::default());
+        let a = ThreadKey { pid: 1, addr: 2, ctx: 3, ctx2: 0 };
+        let b = ThreadKey { ctx: 4, ..a };
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "fixture".into();
+            for key in [a, b] {
+                st.register_thread(key, "hook".into(), "code".into());
+                st.selected_threads.insert(key);
+            }
+            st.saved_profile.add_selected_thread(SavedThreadMatcher {
+                hookname: "hook".into(), hookcode: "code".into(), ctx: 5, ctx2: 0, match_any_ctx: false,
+            });
+            st.sync_saved_threads_from_selection();
+            assert!(st.saved_profile.matches_thread("hook", "code", 5, 0, false));
+        }
+        svc.process_flushed_items(vec![(a, "alpha".into()), (b, "alpha beta".into())], |_| Ok(()));
+        svc.inner.lock().unwrap().coalescer.push_chunk(b, "alpha beta gamma", 0);
+        svc.handle_worker_event(HostEvent::ThreadDestroyed { pid: 1, addr: 2, ctx: 4, ctx2: 0 });
+        let page = svc.history_page(Some("fixture"), None, None).unwrap();
+        assert_eq!(page.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            ["alpha", "alpha beta gamma"]);
+    }
+
+    #[test]
     fn per_game_host_settings_override_and_reset_to_global_defaults() {
         let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
         let svc = TextHookService::with_dirs(
@@ -3191,6 +3354,11 @@ mod tests {
         // Global defaults remain untouched!
         assert_eq!(snap.settings.codepage, 932);
         assert!(!snap.settings.win32_generic_hooks);
+
+        let off = svc.update_game_hook_settings(false, None, None).unwrap();
+        assert_eq!(off.effective_host_settings, off.settings.host_settings());
+        let restored = svc.update_game_hook_settings(true, None, None).unwrap();
+        assert_eq!(restored.effective_host_settings, custom);
 
         // Reset to Global Defaults restores global values immediately.
         let reset = svc.reset_game_hook_settings().unwrap();

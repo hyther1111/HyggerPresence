@@ -232,8 +232,16 @@ pub fn set_filter_enabled(rules: &mut Vec<TextFilterRule>, kind: FilterKind, ena
 
 /// Validate a user regex pattern using Rust's linear-time `regex` engine.
 pub fn validate_regex_pattern(pattern: &str) -> Result<(), String> {
-    Regex::new(pattern)
-        .map(|_| ())
+    compile_pattern(pattern).map(|_| ())
+}
+
+fn compile_pattern(pattern: &str) -> Result<Regex, String> {
+    if pattern.len() > 16 * 1024 {
+        return Err("Regex exceeds 16 KiB".into());
+    }
+    regex::RegexBuilder::new(pattern)
+        .size_limit(1024 * 1024)
+        .build()
         .map_err(|e| e.to_string())
 }
 
@@ -244,6 +252,10 @@ fn count_distinct_chars(chars: &[char]) -> usize {
     for &ch in chars {
         if !seen.contains(&ch) {
             seen.push(ch);
+            // Every caller only distinguishes 0, 1, 2 or at least 3.
+            if seen.len() == 3 {
+                break;
+            }
         }
     }
     seen.len()
@@ -486,6 +498,10 @@ fn dedup_sentence_repeat_contiguous(input: &str) -> String {
         if remaining >= 8 && budget > 0 {
             let max_span = remaining / 2;
             for span in 4..=max_span {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
                 if chars[i] != chars[i + span] {
                     continue;
                 }
@@ -564,15 +580,14 @@ fn find_suffix_shrink_concat(chars: &[char]) -> Option<String> {
     }
     // Try candidate first-segment length `m` (`T = chars[0..m]`).
     // Prefer standard exact `m*(m+1)/2 == n` first, then general shrinking chains.
-    let check_m = |m: usize| -> Option<String> {
-        if m < 2 || m >= n {
+    let second = chars.iter().position(|&ch| ch != chars[0])?;
+    let third = chars.iter().position(|&ch| ch != chars[0] && ch != chars[second]);
+    let mut budget = n.saturating_mul(64).max(4096);
+    let mut check_m = |m: usize| -> Option<String> {
+        if m < 2 || m >= n || chars[m - 1] != chars[n - 1] {
             return None;
         }
         let t = &chars[..m];
-        let distinct = count_distinct_chars(t);
-        if distinct < 2 {
-            return None;
-        }
         let mut pos = m;
         let mut prev_skip = 0usize;
         let mut chunks = 1usize;
@@ -580,12 +595,21 @@ fn find_suffix_shrink_concat(chars: &[char]) -> Option<String> {
         while pos < n {
             let mut found = None;
             // Try contiguous 1-char shrink first (`prev_skip + 1`), then larger skips.
-            for skip in (prev_skip + 1)..m {
+            for skip in (prev_skip + 1).max(m.saturating_sub(n - pos))..m {
+                if budget == 0 {
+                    return None;
+                }
+                budget -= 1;
                 let rem_len = m - skip;
-                if pos + rem_len > n {
+                if chars[pos] != t[skip] {
                     continue;
                 }
-                if chars[pos] == t[skip] && &chars[pos..pos + rem_len] == &t[skip..m] {
+                if rem_len > budget {
+                    budget = 0;
+                    return None;
+                }
+                budget -= rem_len;
+                if chars[pos..pos + rem_len] == t[skip..m] {
                     found = Some((skip, rem_len));
                     break;
                 }
@@ -597,7 +621,9 @@ fn find_suffix_shrink_concat(chars: &[char]) -> Option<String> {
             chunks += 1;
         }
         // Require >= 3 chunks total, OR 2 chunks with substantial overlap (>= 3 chars, >= 3 distinct).
-        if chunks >= 3 || (chunks == 2 && m >= 4 && last_rem_len >= 3 && distinct >= 3) {
+        if (chunks >= 3 && second < m)
+            || (chunks == 2 && m >= 4 && last_rem_len >= 3 && third.is_some_and(|i| i < m))
+        {
             Some(t.iter().collect())
         } else {
             None
@@ -613,12 +639,7 @@ fn find_suffix_shrink_concat(chars: &[char]) -> Option<String> {
     }
 
     // General path: partial or skipped-step descending suffix chain.
-    let mut budget = n.saturating_mul(16).max(2048);
     for m in (2..=(n - 1)).rev() {
-        if budget == 0 {
-            break;
-        }
-        budget = budget.saturating_sub(1);
         if let Some(res) = check_m(m) {
             return Some(res);
         }
@@ -907,7 +928,26 @@ pub fn truncate_lines(input: &str, line_count: usize, from_end: bool) -> String 
     }
 }
 
-/// 18. `string_replace`: applies enabled replacement rules in order.
+// Bound intermediate allocations even when final output length is unlimited.
+const MAX_FILTER_BYTES: usize = 4 * 1024 * 1024;
+
+// Short bounded matches and runs of one class/literal cannot repeatedly scan
+// an unbounded suffix. Keep dense replacements such as \d+ working on long lines.
+fn needs_rescan_budget(pattern: &str) -> bool {
+    use regex_syntax::hir::HirKind;
+    let Ok(hir) = regex_syntax::parse(pattern) else { return true };
+    let mut expr = &hir;
+    while let HirKind::Capture(capture) = expr.kind() {
+        expr = &capture.sub;
+    }
+    if expr.properties().maximum_len().is_some_and(|len| len <= 256) {
+        return false;
+    }
+    !matches!(expr.kind(), HirKind::Repetition(rep)
+        if matches!(rep.sub.kind(), HirKind::Class(_) | HirKind::Literal(_)))
+}
+
+/// 18. Applies enabled replacement rules in order.
 /// Invalid user regexes are safely skipped with zero panics.
 pub fn string_replace(input: &str, rules: &[ReplaceRule]) -> String {
     if input.is_empty() || rules.is_empty() {
@@ -918,26 +958,56 @@ pub fn string_replace(input: &str, rules: &[ReplaceRule]) -> String {
         if !rule.enabled || rule.pattern.is_empty() {
             continue;
         }
+        let rep = if rule.use_escape {
+            unescape_basic(&rule.replacement)
+        } else {
+            rule.replacement.clone()
+        };
         if rule.is_regex {
-            let Ok(re) = Regex::new(&rule.pattern) else {
+            let Ok(re) = compile_pattern(&rule.pattern) else {
                 // Invalid regex: never panic, safely skip at runtime.
                 continue;
             };
-            let rep = if rule.use_escape {
-                unescape_basic(&rule.replacement)
-            } else {
-                rule.replacement.clone()
-            };
-            current = re.replace_all(&current, rep.as_str()).into_owned();
-        } else if rule.use_escape {
-            let pat = unescape_basic(&rule.pattern);
-            if pat.is_empty() {
-                continue;
+            let refs = rep.matches('$').count();
+            let mut out = String::new();
+            let mut end = 0;
+            // Individual searches are linear, but greedy alternatives can rescan
+            // the entire remaining suffix at every match. Bound that work too.
+            let mut budget = 32 * 1024 * 1024usize + current.len().saturating_mul(16);
+            let variable = current.len() > 4096 && needs_rescan_budget(&rule.pattern);
+            for caps in re.captures_iter(&current) {
+                if variable {
+                    let cost = current.len() - end;
+                    if cost > budget {
+                        return String::new();
+                    }
+                    budget -= cost;
+                }
+                let m = caps.get(0).expect("capture zero is the full match");
+                out.push_str(&current[end..m.start()]);
+                // Each expanded group is a substring of the match. Check before
+                // expand() so even thousands of copies of $0 cannot exhaust RAM.
+                let bound = rep.len().saturating_add(refs.saturating_mul(m.len()));
+                if out.len().saturating_add(bound) > MAX_FILTER_BYTES {
+                    return String::new();
+                }
+                caps.expand(&rep, &mut out);
+                end = m.end();
             }
-            let rep = unescape_basic(&rule.replacement);
-            current = current.replace(&pat, &rep);
+            out.push_str(&current[end..]);
+            current = out;
         } else {
-            current = current.replace(&rule.pattern, &rule.replacement);
+            let pat = if rule.use_escape { unescape_basic(&rule.pattern) } else { rule.pattern.clone() };
+            let growth = rep.len().saturating_sub(pat.len());
+            if growth > 0 && current.len().saturating_add(
+                growth.saturating_mul(current.matches(&pat).count())
+            ) > MAX_FILTER_BYTES {
+                return String::new();
+            }
+            current = current.replace(&pat, &rep);
+        }
+        if current.len() > MAX_FILTER_BYTES || current.is_empty() {
+            return String::new();
         }
     }
     current
@@ -985,6 +1055,9 @@ pub fn apply_filter_chain(input: &str, rules: &[TextFilterRule]) -> String {
             break;
         }
         current = apply_filter_rule(&current, rule);
+        if current.len() > MAX_FILTER_BYTES {
+            return String::new();
+        }
     }
     current
 }

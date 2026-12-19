@@ -344,6 +344,10 @@ impl ThreadCoalescer {
         self.buffers.remove(key);
     }
 
+    pub(super) fn take_thread(&mut self, key: &ThreadKey) -> Option<String> {
+        self.buffers.remove(key).map(PendingChunkBuffer::assemble)
+    }
+
     pub fn clear(&mut self) {
         self.buffers.clear();
     }
@@ -821,19 +825,25 @@ impl LineDeduplicator {
         let Some(line) = matched else { return false };
         // The leading copy of the immediately preceding partial line is live
         // typewriter text. Additional occurrences still count toward coverage.
-        let mut offset = if extending && text.starts_with(line)
+        let offset = if extending && text.starts_with(line)
             && self.recent.back().is_some_and(|s| s == line) { line.len() } else { 0 };
+        // Use the Z table to count overlapping copies without re-searching a
+        // long repeated prefix at every scalar boundary.
+        let width = line.chars().count();
+        let joined: Vec<_> = line.chars().chain(text[offset..].chars()).collect();
+        let z = prefix_lengths(&joined);
         let mut covered = 0;
-        let mut end = offset;
-        while let Some(index) = text[offset..].find(line) {
-            let start = offset + index;
-            let next_end = start + line.len();
-            covered += text[start.max(end)..next_end].chars().count();
+        let mut end = width;
+        for (start, &matched) in z.iter().enumerate().skip(width) {
+            if matched < width {
+                continue;
+            }
+            let next_end = start + width;
+            covered += next_end - start.max(end);
             if covered * 5 >= len * 3 {
                 return true;
             }
             end = next_end;
-            offset = start + line.chars().next().unwrap().len_utf8();
         }
         false
     }

@@ -510,13 +510,14 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   const settings = useMemo(() => ({ ...DEFAULT_SETTINGS, ...snap?.settings }), [snap?.settings]);
   const activeCodepage = !attached && activeGame?.texthook?.codepage && snap?.target_game_key !== engineKey
     ? activeGame.texthook.codepage : snap?.active_codepage ?? settings.codepage;
-  const useCustomGameSettings = Boolean(snap?.use_custom_hook_settings);
+  const targetMatchesGame = Boolean(snap?.target_game_key && snap.target_game_key === effectiveGameKey);
+  const useCustomGameSettings = targetMatchesGame && Boolean(snap?.use_custom_hook_settings);
   const effectiveHost: HookHostSettings = useMemo(() => {
-    if (snap?.effective_host_settings) {
+    if (targetMatchesGame && snap?.effective_host_settings) {
       return { ...DEFAULT_HOST_SETTINGS, ...snap.effective_host_settings };
     }
     return {
-      codepage: activeCodepage,
+      codepage: settings.codepage,
       flush_delay_ms: settings.flush_delay_ms,
       max_buffer_size: settings.max_buffer_size,
       max_cache_len: settings.max_cache_len,
@@ -524,11 +525,11 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
       inject_delay_ms: settings.inject_delay_ms,
       win32_generic_hooks: settings.win32_generic_hooks,
     };
-  }, [snap?.effective_host_settings, activeCodepage, settings]);
+  }, [snap?.effective_host_settings, targetMatchesGame, settings]);
 
   const effectiveFilters: TextFilterRule[] = useMemo(() => {
     const source =
-      Array.isArray(snap?.effective_text_filters) && snap.effective_text_filters.length > 0
+      targetMatchesGame && Array.isArray(snap?.effective_text_filters) && snap.effective_text_filters.length > 0
         ? snap.effective_text_filters
         : settings.text_filters;
     return normalizeFilterChainClient(source, {
@@ -538,6 +539,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
     });
   }, [
     snap?.effective_text_filters,
+    targetMatchesGame,
     settings.text_filters,
     settings.dedup_repeated_chars,
     settings.merge_line_breaks,
@@ -629,8 +631,8 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   const activeThread = selectedThreads[0] ?? null;
 
   const hasPerGameHostOverride =
-    Boolean(snap?.target_game_key) &&
-    (useCustomGameSettings || effectiveHost.codepage !== settings.codepage);
+    targetMatchesGame &&
+    (useCustomGameSettings || snap?.has_codepage_override || effectiveHost.codepage !== settings.codepage);
 
   const showAvWarning =
     isCorrupted ||
@@ -775,15 +777,16 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
       try {
         const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
           useCustom,
-          hostSettings: useCustom ? effectiveHost : null,
-          textFilters: useCustom ? effectiveFilters : null,
+          // The backend restores retained overrides, or seeds them on first enable.
+          hostSettings: null,
+          textFilters: null,
         });
         setSnap(updated);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [effectiveHost, effectiveFilters, flash],
+    [flash],
   );
 
   const handleResetGameHookSettings = useCallback(async () => {
@@ -805,7 +808,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
           const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
             useCustom: true,
             hostSettings: nextHost,
-            textFilters: effectiveFilters,
+            textFilters: null,
           });
           setSnap(updated);
           if (patch.codepage !== undefined && patch.codepage !== effectiveHost.codepage) {
@@ -835,7 +838,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
         try {
           const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
             useCustom: true,
-            hostSettings: effectiveHost,
+            hostSettings: null,
             textFilters: normalized,
           });
           setSnap(updated);
@@ -930,41 +933,23 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
     flash(tr("Reset filter chain to default order"), 2.0);
   }, [effectiveFilters, applyFilterChainUpdate, flash, tr]);
 
-  const validateReplaceRuleRegex = useCallback((ruleIdx: number, rule: ReplaceRule) => {
-    if (!rule.is_regex || !rule.pattern) {
-      setRegexErrors((prev) => {
-        if (!(ruleIdx in prev)) return prev;
-        const next = { ...prev };
-        delete next[ruleIdx];
-        return next;
+  // Rust and JavaScript accept different regex syntax. Validate saved rules too,
+  // and ignore replies for a previous edit, row order or game.
+  const regexPatterns = JSON.stringify(effectiveFilters.find(r => r.kind === "string_replace")
+    ?.replace_rules?.map(r => r.is_regex ? r.pattern : "") ?? []);
+  useEffect(() => {
+    let current = true;
+    setRegexErrors({});
+    if (filtersOpen) {
+      (JSON.parse(regexPatterns) as string[]).forEach((pattern, index) => {
+        if (!pattern) return;
+        void invoke<void>("texthook_validate_filter_regex_cmd", { pattern }).catch(err => {
+          if (current) setRegexErrors(prev => ({ ...prev, [index]: String(err) }));
+        });
       });
-      return;
     }
-    let clientErr = "";
-    try {
-      new RegExp(rule.pattern);
-    } catch (e) {
-      clientErr = e instanceof Error ? e.message : String(e);
-    }
-    if (clientErr) {
-      setRegexErrors((prev) => ({ ...prev, [ruleIdx]: clientErr }));
-    }
-    void invoke("texthook_validate_filter_regex_cmd", { pattern: rule.pattern })
-      .then(() => {
-        if (!clientErr) {
-          setRegexErrors((prev) => {
-            if (!(ruleIdx in prev)) return prev;
-            const next = { ...prev };
-            delete next[ruleIdx];
-            return next;
-          });
-        }
-      })
-      .catch((err) => {
-        const msg = String(err || clientErr || "Invalid regex");
-        setRegexErrors((prev) => ({ ...prev, [ruleIdx]: msg }));
-      });
-  }, []);
+    return () => { current = false; };
+  }, [regexPatterns, filtersOpen]);
 
   const handleUpdateReplaceRules = useCallback(
     (nextRules: ReplaceRule[]) => {
@@ -1698,6 +1683,10 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                   {snap.threads.map((t) => {
                     const selected = selectedThreadIdSet.has(t.id);
                     const sharedCodeCount = hookCodeCounts.get(t.hook_code) ?? 0;
+                    // ThreadKey IDs preserve all 64 bits across the JSON number boundary.
+                    const [, , ctx, ctx2] = t.id.split(":");
+                    const ctxHex = (ctx ?? (t.ctx ?? 0).toString(16)).toUpperCase();
+                    const ctx2Hex = (ctx2 ?? (t.ctx2 ?? 0).toString(16)).toUpperCase();
                     const showCtx = t.ctx !== 0 || sharedCodeCount > 1;
                     const showCtx2 = t.ctx2 !== 0;
                     const isEmbed = Boolean(t.is_embed || t.hook_code?.startsWith("E"));
@@ -1714,7 +1703,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                             type="checkbox"
                             className="th-thread-checkbox"
                             checked={selected}
-                            aria-label={`${t.hook_name || "Hook"} ${t.hook_code} ctx 0x${(t.ctx ?? 0).toString(16).toUpperCase()}`}
+                            aria-label={`${t.hook_name || "Hook"} ${t.hook_code} ctx 0x${ctxHex}`}
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) => void handleToggleThread(t.id, e.target.checked)}
                           />
@@ -1722,12 +1711,12 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                           <span className="th-thread-code">{t.hook_code}</span>
                           {showCtx && (
                             <span className="th-ctx-badge">
-                              ctx 0x{(t.ctx ?? 0).toString(16).toUpperCase()}
+                              ctx 0x{ctxHex}
                             </span>
                           )}
                           {showCtx2 && (
                             <span className="th-ctx-badge">
-                              ctx2 0x{(t.ctx2 ?? 0).toString(16).toUpperCase()}
+                              ctx2 0x{ctx2Hex}
                             </span>
                           )}
                           {isEmbed && <span className="th-embed-badge">{tr("Embed")}</span>}
@@ -1944,7 +1933,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                         <input
                           type="checkbox"
                           checked={useCustomGameSettings}
-                          disabled={!snap?.target_game_key}
+                          disabled={!targetMatchesGame}
                           onChange={(e) => void handleToggleCustomGameSettings(e.target.checked)}
                         />
                         <span>{tr("Use custom HOOK settings for this game")}</span>
@@ -1974,7 +1963,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                             if (val === "custom") return;
                             const cp = Number(val);
                             setCodepageDraft(String(cp));
-                            if (!useCustomGameSettings && snap?.target_game_key) {
+                            if (!useCustomGameSettings && hasPerGameHostOverride) {
                               void handleChangeCodepage(cp);
                             } else {
                               void applyHostSettingPatch({ codepage: cp });
@@ -2003,7 +1992,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                             );
                             setCodepageDraft(String(parsed));
                             if (parsed !== effectiveHost.codepage) {
-                              if (!useCustomGameSettings && snap?.target_game_key) {
+                              if (!useCustomGameSettings && hasPerGameHostOverride) {
                                 void handleChangeCodepage(parsed);
                               } else {
                                 void applyHostSettingPatch({ codepage: parsed });
@@ -2309,7 +2298,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                                               i === rIdx ? updatedRule : item,
                                             );
                                             handleUpdateReplaceRules(next);
-                                            validateReplaceRuleRegex(rIdx, updatedRule);
                                           }}
                                         />
                                         <input
@@ -2354,7 +2342,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                                                 i === rIdx ? updatedRule : item,
                                               );
                                               handleUpdateReplaceRules(next);
-                                              validateReplaceRuleRegex(rIdx, updatedRule);
                                             }}
                                           />
                                           <span>{tr("Regex")}</span>

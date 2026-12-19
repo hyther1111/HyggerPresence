@@ -1701,6 +1701,13 @@ fn test_lunahook_installer_https_allowlist_zip_cap_and_digest_verification() {
 
 #[test]
 fn test_legacy_v247_profile_and_settings_migration_zero_data_loss() {
+    let old = json!({"texthook": {"collapse_repeated_chars": false,
+        "merge_line_breaks": true, "remove_spaces": true}});
+    let migrated = TextHookSettings::from_config(&old);
+    assert!(!migrated.dedup_repeated_chars);
+    assert!(migrated.merge_line_breaks && migrated.remove_spaces);
+    assert_eq!(serde_json::from_value::<TextHookSettings>(old["texthook"].clone()).unwrap(), migrated);
+    assert_eq!(serde_json::from_value::<TextHookSettings>(migrated.to_value()).unwrap(), migrated);
     // 1. Legacy v2.4.7 global config without Step 1 fields deserializes cleanly with defaults.
     let legacy_cfg = json!({
         "texthook": {
@@ -1844,6 +1851,36 @@ fn test_per_game_override_vs_global_default_resolution() {
     // Toggle override off -> immediately falls back to global defaults!
     profile.use_custom_hook_settings = false;
     assert_eq!(profile.effective_host_settings(&global), global.host_settings());
+}
+
+#[test]
+fn filter_work_and_replacement_growth_are_bounded() {
+    let unique: String = (0x3400..0x9800).filter_map(char::from_u32).collect();
+    assert_eq!(dedup_sentence_repeat(&unique), unique);
+    assert_eq!(dedup_suffix_shrink(&unique), unique);
+    assert_eq!(dedup_prefix_grow(&unique), unique);
+    let repeated = "あ".repeat(100_000);
+    assert_eq!(dedup_suffix_shrink(&repeated), repeated);
+    for malformed in ["", "{漢字/}{", "}{<", "「「」", "」あ「", "<🌸", "}}}}>>>>"] {
+        for kind in ALL_FILTER_KINDS {
+            let mut rule = TextFilterRule::default_for(kind);
+            rule.enabled = true;
+            let _ = apply_filter_chain(malformed, &[rule]);
+        }
+    }
+    let regex = ReplaceRule { pattern: "(.+)".into(), replacement: "$1".repeat(100),
+        is_regex: true, ..Default::default() };
+    assert!(string_replace(&repeated, &[regex]).is_empty());
+    let literal = ReplaceRule { pattern: "あ".into(), replacement: "あ".repeat(100),
+        ..Default::default() };
+    assert!(string_replace(&repeated, &[literal]).is_empty());
+    let digits = ReplaceRule { pattern: r"\d+".into(), is_regex: true, ..Default::default() };
+    assert_eq!(string_replace(&"1a".repeat(20_000), &[digits]), "a".repeat(20_000));
+    let costly = ReplaceRule { pattern: ".*z|a".into(), replacement: "x".into(),
+        is_regex: true, ..Default::default() };
+    assert!(string_replace(&"a".repeat(50_000), &[costly]).is_empty());
+    assert!(validate_regex_pattern("(?i)hello").is_ok());
+    assert!(validate_regex_pattern(&"a".repeat(20_000)).is_err());
 }
 
 #[test]

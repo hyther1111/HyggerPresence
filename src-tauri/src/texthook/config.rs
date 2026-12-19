@@ -190,8 +190,10 @@ struct TextHookSettingsWire {
     pause_hotkey: String,
     #[serde(default = "default_flush_delay_ms")]
     flush_delay_ms: u64,
-    #[serde(default = "default_dedup_repeated_chars")]
-    dedup_repeated_chars: bool,
+    #[serde(default)]
+    dedup_repeated_chars: Option<bool>,
+    #[serde(default)]
+    collapse_repeated_chars: Option<bool>,
     #[serde(default)]
     merge_line_breaks: bool,
     #[serde(default)]
@@ -274,7 +276,8 @@ impl From<TextHookSettingsWire> for TextHookSettings {
             copy_paused: wire.copy_paused,
             pause_hotkey: wire.pause_hotkey,
             flush_delay_ms: wire.flush_delay_ms,
-            dedup_repeated_chars: wire.dedup_repeated_chars,
+            dedup_repeated_chars: wire.dedup_repeated_chars
+                .or(wire.collapse_repeated_chars).unwrap_or_else(default_dedup_repeated_chars),
             merge_line_breaks: wire.merge_line_breaks,
             remove_spaces: wire.remove_spaces,
             drop_consecutive_duplicates: wire.drop_consecutive_duplicates,
@@ -431,7 +434,9 @@ impl TextHookSettings {
         if let Some(v) = obj.get("flush_delay_ms").and_then(Value::as_u64) {
             out.flush_delay_ms = clamp_flush_delay_ms(v);
         }
-        if let Some(v) = obj.get("dedup_repeated_chars").and_then(Value::as_bool) {
+        if let Some(v) = obj.get("dedup_repeated_chars").and_then(Value::as_bool)
+            .or_else(|| obj.get("collapse_repeated_chars").and_then(Value::as_bool))
+        {
             out.dedup_repeated_chars = v;
         }
         out.merge_line_breaks = obj.get("merge_line_breaks").and_then(Value::as_bool).unwrap_or(false);

@@ -195,10 +195,10 @@ async function run() {
           },
           {
             handle: 3,
-            id: "4242:401000:0:0",
+            id: "4242:401000:fedcba9876543211:0",
             pid: 4242,
             addr: 0x401000,
-            ctx: 0,
+            ctx: Number(0xfedcba9876543211n),
             ctx2: 0,
             hook_code: "HSN-4@401000:DC2TYC.exe",
             hook_name: "TextOutA",
@@ -251,6 +251,7 @@ async function run() {
               return { game_key: "v1", entries: [], file_size_bytes: 0, total_lines: 0, total_lines_exact: true, has_more: false, next_before_offset: 0 };
             }
             if (cmd === "texthook_validate_filter_regex_cmd") {
+              if (args.pattern === "(?i)hello") return null; // Rust inline flags
               try {
                 new RegExp(args.pattern);
                 return null;
@@ -486,6 +487,7 @@ async function run() {
       assert.equal(await el(".th-thread-row").count(), 3);
       assert.equal(await el(".th-embed-badge").count(), 2);
       await el(".th-ctx-badge").filter({ hasText: "ctx 0x1111" }).waitFor();
+      await el(".th-ctx-badge").filter({ hasText: "ctx 0xFEDCBA9876543211" }).waitFor();
       await el(".th-ctx-badge").filter({ hasText: "ctx 0x2222" }).waitFor();
       await el(".th-ctx-badge").filter({ hasText: "ctx2 0x2" }).waitFor();
 
@@ -536,6 +538,8 @@ async function run() {
       assert.ok(await customToggle.isChecked());
       await advToggle.getByText("Per-game", { exact: true }).waitFor();
       assert.equal((await calls("texthook_update_game_hook_settings_cmd")).at(-1).useCustom, true);
+      assert.equal((await calls("texthook_update_game_hook_settings_cmd")).at(-1).hostSettings, null);
+      assert.equal((await calls("texthook_update_game_hook_settings_cmd")).at(-1).textFilters, null);
 
       const win32Toggle = p.getByRole("checkbox", { name: "Win32 generic hooks (GDI / D3DX / String)" });
       await win32Toggle.check();
@@ -579,7 +583,7 @@ async function run() {
       const patInput = srRow.locator(".th-replace-input").nth(0);
       await patInput.fill("[unclosed");
       await srRow.locator(".th-regex-error").waitFor();
-      await patInput.fill("foo+");
+      await patInput.fill("(?i)hello");
       await srRow.locator(".th-regex-error").waitFor({ state: "detached" });
 
       await check("hook parity");

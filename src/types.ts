@@ -403,6 +403,7 @@ export interface TextHookSnapshot {
   settings: Required<TextHookConfig>;
   state: "not_installed" | "idle" | "attaching" | "attached" | "error";
   attached_pid: number | null;
+  has_codepage_override: boolean;
   target_arch: "x86" | "x64" | null;
   target_arch_label: string;
   target_game_title: string;
