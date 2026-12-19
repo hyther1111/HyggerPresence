@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 
 interface NumberInputProps {
@@ -32,10 +32,18 @@ export function NumberInput({
   ariaLabel,
 }: NumberInputProps) {
   const { tr } = useI18n();
+  const [draft, setDraft] = useState<string | null>(null);
+  const focusedRef = useRef(false);
   const valRef = useRef(value);
   valRef.current = value;
   const repeatDelayRef = useRef<number | null>(null);
   const repeatIntervalRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(null);
+    }
+  }, [value]);
 
   const stopRepeat = () => {
     if (repeatDelayRef.current !== null) {
@@ -62,6 +70,7 @@ export function NumberInput({
     const base = Number.isFinite(valRef.current) ? valRef.current : (min ?? 0);
     const next = clampVal(base + dir * step);
     valRef.current = next;
+    setDraft(null);
     onChange(next);
   };
 
@@ -90,15 +99,27 @@ export function NumberInput({
         min={min}
         max={max}
         step={step}
-        value={value}
+        value={draft !== null ? draft : value}
         disabled={disabled}
         aria-label={ariaLabel}
         onWheel={(e) => e.currentTarget.blur()}
-        onChange={(e) => {
-          const parsed = Number(e.target.value);
-          onChange(Number.isFinite(parsed) ? parsed : (min ?? 0));
+        onFocus={() => {
+          focusedRef.current = true;
         }}
-        onBlur={onBlur}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setDraft(raw);
+          if (raw.trim() === "" || raw.trim() === "-") return;
+          const parsed = Number(raw);
+          if (Number.isFinite(parsed)) {
+            onChange(parsed);
+          }
+        }}
+        onBlur={() => {
+          focusedRef.current = false;
+          setDraft(null);
+          onBlur?.();
+        }}
       />
       {suffix && <span className="number-input-suffix">{suffix}</span>}
       <div className="number-input-steppers">

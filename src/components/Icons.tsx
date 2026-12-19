@@ -267,6 +267,34 @@ export function ViewModeIcon({
   );
 }
 
+/** Compact vertical double-arrow sort icon (`⇅`) matching Library header icon buttons. */
+export function SortIcon({
+  size = 17,
+  color = "currentColor",
+}: {
+  size?: number;
+  color?: string;
+}) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M6.2 14.2V3.8M6.2 3.8L3.6 6.4M6.2 3.8L8.8 6.4"
+        stroke={color}
+        strokeWidth={1.65}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M11.8 3.8V14.2M11.8 14.2L9.2 11.6M11.8 14.2L14.4 11.6"
+        stroke={color}
+        strokeWidth={1.65}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 /** Exact port of `hp2/ui.py:reload_pixmap(size=20, colour)`. */
 export function ReloadIcon({
   size = 18,

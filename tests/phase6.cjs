@@ -518,7 +518,7 @@ async function run() {
           }
           if (cmd === "i18n_set_language_cmd") lang = args.code;
           if (cmd === "save_config_cmd") config = args.config;
-          if (ratings && cmd === "save_games_cmd") games.splice(0, games.length, ...args.games);
+          if ((ratings || libEnhance) && cmd === "save_games_cmd") games.splice(0, games.length, ...args.games);
           if (cmd === "ratings_fetch_bulk_cmd") {
             return { results: ratings ? [{ index: 0, info: bangumi }] : [], failed: 0 };
           }
@@ -546,6 +546,8 @@ async function run() {
               engine_set_record_time_cmd:{record_time:args.enabled,presence_enabled:true},
               engine_set_presence_enabled_cmd:{record_time:true,presence_enabled:args.enabled},
               load_games_cmd: structuredClone(games),
+              startup_enabled_cmd: false,
+              startup_status_cmd: { enabled: false, target: "", exists: false, current_exe: "" },
               app_info: { app_dir: "Fixture", version: "2.4.9" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
@@ -620,42 +622,110 @@ async function run() {
         el(".library-table tbody tr td:first-child").allInnerTexts();
       const cardTitles = () =>
         el(".cover-card .cover-card-title").allInnerTexts();
-      const sortSel = el(".library-sort-select");
-      const sortDirBtn = el(".library-sort-dir-btn");
+      const sortBtn = el(".library-sort-btn");
+      const viewBtn = el(".library-view-btn");
       const filterSel = el(".library-filter-select");
+      const searchInput = el(".library-search-input");
+
+      const checkSingleRowHeader = async (label) => {
+        const info = await p.evaluate(() => {
+          const header = document.querySelector(".library-header");
+          const hRect = header.getBoundingClientRect();
+          const midY = hRect.top + hRect.height / 2;
+          const children = [...header.children].map((c) => {
+            const r = c.getBoundingClientRect();
+            return {
+              cls: c.className || c.tagName,
+              dy: Math.abs(r.top + r.height / 2 - midY),
+              overflowRight: r.right - hRect.right,
+              width: r.width,
+            };
+          });
+          return {
+            scrollOverflow: header.scrollWidth - header.clientWidth,
+            height: hRect.height,
+            children,
+          };
+        });
+        assert.ok(info.scrollOverflow <= 1, `${label} header scrollOverflow=${info.scrollOverflow}`);
+        assert.ok(info.height <= 46, `${label} header wrapped height=${info.height}`);
+        for (const ch of info.children) {
+          assert.ok(ch.dy <= 4.5, `${label} header child ${ch.cls} misaligned dy=${ch.dy}`);
+          assert.ok(ch.overflowRight <= 1.5, `${label} header child ${ch.cls} clips right by ${ch.overflowRight}`);
+        }
+      };
+
+      const pickSortMenuItem = async (label) => {
+        await sortBtn.click();
+        await el("body > .context-menu").waitFor();
+        await el("body > .context-menu").getByRole("menuitem", { name: label, exact: true }).click();
+        assert.equal(await el("body > .context-menu").count(), 0);
+      };
+
+      // Verify single-row Library header (no second controls bar, no cover slider on Library page)
+      assert.equal(await el(".library-controls-bar").count(), 0);
+      assert.equal(await el(".library-cover-slider").count(), 0);
+      assert.equal(await el(".library-sort-select").count(), 0);
+      await checkSingleRowHeader("initial 940x640");
 
       const defaultOrder = ["Zeta", "Alpha", "Gamma", "Beta", "Delta", "Epsilon"];
       assert.deepEqual(await rowTitles(), defaultOrder);
       assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "false");
+      assert.equal(await sortBtn.getAttribute("data-sort-active"), "false");
+      assert.equal(await sortBtn.getAttribute("title"), "Sort: Default (Add order) (Ascending)");
 
-      // 1. Visual-only sorting across all 8 modes & asc/desc with missing values always at bottom
+      // Verify custom ContextMenu structure: 8 sort options + separator + 2 direction items with checkmarks
+      await sortBtn.click();
+      const sortMenu = el("body > .context-menu");
+      await sortMenu.waitFor();
+      assert.equal(await sortMenu.locator(".context-menu-item").count(), 10);
+      assert.equal(await sortMenu.locator(".context-menu-sep").count(), 1);
+      assert.equal(await sortMenu.locator('.context-menu-item[data-checked="true"]').count(), 2);
+      assert.equal(
+        await sortMenu.getByRole("menuitem", { name: "Default (Add order)", exact: true }).getAttribute("data-checked"),
+        "true",
+      );
+      assert.equal(
+        await sortMenu.getByRole("menuitem", { name: "Ascending (↑)", exact: true }).getAttribute("data-checked"),
+        "true",
+      );
+      await esc();
+      assert.equal(await sortMenu.count(), 0);
+
+      // 1. Visual-only sorting across all 8 modes & asc/desc via custom ContextMenu (missing values always at bottom)
       const sortExpectations = [
-        ["default", ["Zeta", "Alpha", "Gamma", "Beta", "Delta", "Epsilon"], ["Epsilon", "Delta", "Beta", "Gamma", "Alpha", "Zeta"]],
-        ["title", ["Alpha", "Beta", "Delta", "Epsilon", "Gamma", "Zeta"], ["Zeta", "Gamma", "Epsilon", "Delta", "Beta", "Alpha"]],
-        ["year", ["Beta", "Gamma", "Zeta", "Delta", "Alpha", "Epsilon"], ["Delta", "Zeta", "Gamma", "Beta", "Alpha", "Epsilon"]],
-        ["playtime", ["Alpha", "Beta", "Delta", "Gamma", "Zeta", "Epsilon"], ["Epsilon", "Zeta", "Gamma", "Delta", "Alpha", "Beta"]],
-        ["last_read", ["Beta", "Epsilon", "Zeta", "Gamma", "Alpha", "Delta"], ["Gamma", "Zeta", "Epsilon", "Beta", "Alpha", "Delta"]],
-        ["vndb_rating", ["Beta", "Zeta", "Epsilon", "Gamma", "Alpha", "Delta"], ["Gamma", "Epsilon", "Zeta", "Beta", "Alpha", "Delta"]],
-        ["bangumi_rating", ["Delta", "Zeta", "Epsilon", "Beta", "Alpha", "Gamma"], ["Beta", "Epsilon", "Zeta", "Delta", "Alpha", "Gamma"]],
-        ["egs_rating", ["Delta", "Zeta", "Epsilon", "Gamma", "Alpha", "Beta"], ["Gamma", "Epsilon", "Zeta", "Delta", "Alpha", "Beta"]],
+        ["default", "Default (Add order)", ["Zeta", "Alpha", "Gamma", "Beta", "Delta", "Epsilon"], ["Epsilon", "Delta", "Beta", "Gamma", "Alpha", "Zeta"]],
+        ["title", "Title", ["Alpha", "Beta", "Delta", "Epsilon", "Gamma", "Zeta"], ["Zeta", "Gamma", "Epsilon", "Delta", "Beta", "Alpha"]],
+        ["year", "Release year", ["Beta", "Gamma", "Zeta", "Delta", "Alpha", "Epsilon"], ["Delta", "Zeta", "Gamma", "Beta", "Alpha", "Epsilon"]],
+        ["playtime", "Playtime", ["Alpha", "Beta", "Delta", "Gamma", "Zeta", "Epsilon"], ["Epsilon", "Zeta", "Gamma", "Delta", "Alpha", "Beta"]],
+        ["last_read", "Last read", ["Beta", "Epsilon", "Zeta", "Gamma", "Alpha", "Delta"], ["Gamma", "Zeta", "Epsilon", "Beta", "Alpha", "Delta"]],
+        ["vndb_rating", "VNDB rating", ["Beta", "Zeta", "Epsilon", "Gamma", "Alpha", "Delta"], ["Gamma", "Epsilon", "Zeta", "Beta", "Alpha", "Delta"]],
+        ["bangumi_rating", "Bangumi rating", ["Delta", "Zeta", "Epsilon", "Beta", "Alpha", "Gamma"], ["Beta", "Epsilon", "Zeta", "Delta", "Alpha", "Gamma"]],
+        ["egs_rating", "ErogameScape rating", ["Delta", "Zeta", "Epsilon", "Gamma", "Alpha", "Beta"], ["Gamma", "Epsilon", "Zeta", "Delta", "Alpha", "Beta"]],
       ];
-      for (const [mode, ascExp, descExp] of sortExpectations) {
-        if ((await sortDirBtn.getAttribute("data-sort-dir")) !== "asc") {
-          await sortDirBtn.click();
+      for (const [mode, label, ascExp, descExp] of sortExpectations) {
+        if ((await sortBtn.getAttribute("data-sort-dir")) !== "asc") {
+          await pickSortMenuItem("Ascending (↑)");
         }
-        await sortSel.selectOption(mode);
+        await pickSortMenuItem(label);
+        assert.equal(await sortBtn.getAttribute("data-sort-by"), mode);
+        assert.equal(await sortBtn.getAttribute("data-sort-dir"), "asc");
+        assert.equal(await sortBtn.getAttribute("data-sort-active"), mode === "default" ? "false" : "true");
+        assert.equal(await sortBtn.getAttribute("title"), `Sort: ${label} (Ascending)`);
         assert.deepEqual(await rowTitles(), ascExp, `sort ${mode} asc`);
         if (mode !== "default") {
           assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "true");
         }
-        await sortDirBtn.click();
-        assert.equal(await sortDirBtn.getAttribute("data-sort-dir"), "desc");
+        await pickSortMenuItem("Descending (↓)");
+        assert.equal(await sortBtn.getAttribute("data-sort-dir"), "desc");
+        assert.equal(await sortBtn.getAttribute("data-sort-active"), "true");
+        assert.equal(await sortBtn.getAttribute("title"), `Sort: ${label} (Descending)`);
         assert.deepEqual(await rowTitles(), descExp, `sort ${mode} desc`);
         assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "true");
       }
 
       // Attempt pointer drag while sorted (title desc) -> must NOT reorder or call save_games_cmd
-      await sortSel.selectOption("title");
+      await pickSortMenuItem("Title");
       const r0 = await el(".library-table tbody tr").nth(0).boundingBox();
       const r2 = await el(".library-table tbody tr").nth(2).boundingBox();
       await p.mouse.move(r0.x + 20, r0.y + r0.height / 2);
@@ -665,7 +735,7 @@ async function run() {
       assert.equal((await calls("save_games_cmd")).length, 0, "sorting & blocked list drag must never call save_games_cmd");
 
       // Switch to Grid view while non-default sort is active -> drag-to-reorder disabled on cards too
-      await el(".library-icon-btn").first().click();
+      await viewBtn.click();
       await el(".cover-card").first().waitFor();
       assert.equal(await el(".cover-card").first().getAttribute("data-reorder-disabled"), "true");
       const c0 = await el(".cover-card").nth(0).boundingBox();
@@ -676,20 +746,14 @@ async function run() {
       await p.mouse.up();
       assert.equal((await calls("save_games_cmd")).length, 0, "blocked grid drag must never call save_games_cmd");
 
-      // Restore Default (Add order) asc -> exact original order preserved & reorder re-enabled
-      await sortSel.selectOption("default");
-      await sortDirBtn.click();
-      assert.equal(await sortDirBtn.getAttribute("data-sort-dir"), "asc");
+      // Restore Default (Add order) asc -> exact original order preserved, neutral accent & reorder re-enabled
+      await pickSortMenuItem("Default (Add order)");
+      await pickSortMenuItem("Ascending (↑)");
+      assert.equal(await sortBtn.getAttribute("data-sort-active"), "false");
       assert.deepEqual(await cardTitles(), defaultOrder);
       assert.equal(await el(".cover-card").first().getAttribute("data-reorder-disabled"), "false");
 
-      // 2. Custom responsive cover width (110..300) with proportional aspect-ratio & 0 overflow
-      const slider = el(".library-cover-slider");
-      const readout = el(".library-cover-readout");
-      const grid = el(".library-cover-grid");
-      assert.equal(await readout.innerText(), "168px");
-      assert.equal(await grid.evaluate((e) => e.style.getPropertyValue("--library-cover-w")), "168px");
-
+      // 2. Settings -> General Cover width (step=1 slider, direct typed numeric input, clamping 110..300, Reset 168px) -> updates Library Grid live
       const measureGrid = () =>
         p.evaluate(() => {
           const g = document.querySelector(".library-cover-grid");
@@ -705,40 +769,90 @@ async function run() {
             cols,
           };
         });
-
       const expectedRatio = 262 / 168;
-      await slider.fill("110");
-      await slider.dispatchEvent("pointerup");
-      const compactM = await measureGrid();
-      assert.equal(compactM.cssVar, "110px");
-      assert.equal(await readout.innerText(), "110px");
-      assert.ok(Math.abs(compactM.ratio - expectedRatio) < 0.06, `compact ratio ${compactM.ratio}`);
-      await check("grid 110px 940x640");
+      assert.equal((await measureGrid()).cssVar, "168px");
 
-      await slider.fill("280");
-      await slider.dispatchEvent("pointerup");
+      await nav(5);
+      await tab(0);
+      const coverSlider = el(".settings-cover-slider");
+      const coverNumInput = el(".settings-cover-width-row .number-input-field");
+      const coverResetBtn = el(".settings-cover-reset-btn");
+      await coverSlider.waitFor();
+      assert.equal(await coverSlider.getAttribute("min"), "110");
+      assert.equal(await coverSlider.getAttribute("max"), "300");
+      assert.equal(await coverSlider.getAttribute("step"), "1");
+      assert.equal(await coverNumInput.getAttribute("step"), "1");
+      assert.equal(await coverNumInput.inputValue(), "168");
+      assert.equal(await el(".settings-cover-width-row .number-input-suffix").innerText(), "px");
+      assert.ok(await coverResetBtn.isDisabled());
+
+      // Test 1px slider step (odd value 169)
+      await coverSlider.fill("169");
+      assert.equal(await coverNumInput.inputValue(), "169");
+      assert.ok(await coverResetBtn.isEnabled());
+
+      // Test direct typed clamping on blur (50 -> 110, 999 -> 300, then exact odd 111)
+      await coverNumInput.fill("50");
+      await coverNumInput.blur();
+      assert.equal(await coverNumInput.inputValue(), "110");
+      assert.equal(await coverSlider.inputValue(), "110");
+
+      await coverNumInput.fill("999");
+      await coverNumInput.blur();
+      assert.equal(await coverNumInput.inputValue(), "300");
+      assert.equal(await coverSlider.inputValue(), "300");
+
+      await coverNumInput.fill("111");
+      await coverNumInput.blur();
+      assert.equal(await coverNumInput.inputValue(), "111");
+      await click("Save");
+      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 111);
+
+      // Verify Library Grid immediately reflects 111px with preserved 168:262 ratio
+      await nav(0);
+      await el(".cover-card").first().waitFor();
+      const compactM = await measureGrid();
+      assert.equal(compactM.cssVar, "111px");
+      assert.ok(Math.abs(compactM.ratio - expectedRatio) < 0.06, `compact ratio ${compactM.ratio}`);
+      await check("grid 111px 940x640");
+
+      // Set 280px via Settings -> Save -> check 940x640 and 1120x780
+      await nav(5);
+      await coverNumInput.fill("280");
+      await coverNumInput.blur();
+      await click("Save");
+      assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 280);
+
+      await nav(0);
+      await el(".cover-card").first().waitFor();
       const largeM = await measureGrid();
       assert.equal(largeM.cssVar, "280px");
-      assert.equal(await readout.innerText(), "280px");
-      assert.ok(largeM.width > compactM.width, "larger slider width grows cards");
-      assert.ok(largeM.cols < compactM.cols, "larger slider width reduces columns");
+      assert.ok(largeM.width > compactM.width, "larger width grows cards");
+      assert.ok(largeM.cols < compactM.cols, "larger width reduces columns");
       assert.ok(Math.abs(largeM.ratio - expectedRatio) < 0.06, `large ratio ${largeM.ratio}`);
       await check("grid 280px 940x640");
 
-      // Check 1120x780 viewport as well
       await p.setViewportSize({ width: 1120, height: 780 });
       await check("grid 280px 1120x780");
+      await checkSingleRowHeader("grid 280px 1120x780");
       const largeWide = await measureGrid();
       assert.ok(Math.abs(largeWide.ratio - expectedRatio) < 0.06, `wide ratio ${largeWide.ratio}`);
 
-      // Reset to 168px via readout button
-      await readout.click();
-      assert.equal(await readout.innerText(), "168px");
-      assert.equal(await grid.evaluate((e) => e.style.getPropertyValue("--library-cover-w")), "168px");
+      // Reset to 168px in Settings -> General & Save -> verify Library Grid resets to 168px
+      await nav(5);
+      await coverResetBtn.click();
+      assert.equal(await coverNumInput.inputValue(), "168");
+      assert.equal(await coverSlider.inputValue(), "168");
+      assert.ok(await coverResetBtn.isDisabled());
+      await click("Save");
       assert.equal((await calls("save_config_cmd")).at(-1).config.ui.cover_width, 168);
 
+      await nav(0);
+      await el(".cover-card").first().waitFor();
+      assert.equal((await measureGrid()).cssVar, "168px");
+
       // 3. Expanded + Existing Filters (switch back to list view for fast text checks)
-      await el(".library-icon-btn").first().click();
+      await viewBtn.click();
       await el(".library-table tbody tr").first().waitFor();
       const filterCases = [
         ["all", defaultOrder],
@@ -761,9 +875,72 @@ async function run() {
       for (const [fKey, expected] of filterCases) {
         await filterSel.selectOption(fKey);
         assert.deepEqual(await rowTitles(), expected, `filter ${fKey}`);
+        const expectedDisabled = fKey === "all" || fKey === "manual" ? "false" : "true";
+        assert.equal(
+          await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"),
+          expectedDisabled,
+          `filter ${fKey} reorder eligibility`,
+        );
       }
       await filterSel.selectOption("all");
       assert.equal((await calls("save_games_cmd")).length, 0, "filters & sorts never mutate games.json");
+
+      // 3b. Drag-to-reorder enabled in BOTH All and Manual (preserving non-manual entries in Manual), disabled in other filters & search
+      const dragRow = async (fromIdx, toIdx) => {
+        const a = await el(".library-table tbody tr").nth(fromIdx).boundingBox();
+        const b = await el(".library-table tbody tr").nth(toIdx).boundingBox();
+        await p.mouse.move(a.x + 24, a.y + a.height * 0.35);
+        await p.mouse.down();
+        await p.mouse.move(b.x + 24, b.y + b.height * 0.35, { steps: 8 });
+        await p.mouse.up();
+      };
+
+      // Reorder in All view (drag Zeta[0] -> Gamma[2]) then restore
+      await dragRow(0, 2);
+      assert.deepEqual(await rowTitles(), ["Alpha", "Gamma", "Zeta", "Beta", "Delta", "Epsilon"]);
+      assert.deepEqual(
+        (await calls("save_games_cmd")).at(-1).games.map((g) => g.title),
+        ["Alpha", "Gamma", "Zeta", "Beta", "Delta", "Epsilon"],
+      );
+      await dragRow(2, 0);
+      assert.deepEqual(await rowTitles(), defaultOrder);
+
+      // Reorder in Manual view: visible=[Zeta, Alpha, Gamma, Delta, Epsilon], hidden non-manual Beta at full index 3
+      await filterSel.selectOption("manual");
+      assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "false");
+      await dragRow(0, 3);
+      assert.deepEqual(await rowTitles(), ["Alpha", "Gamma", "Delta", "Zeta", "Epsilon"]);
+      // Full games array MUST preserve Beta at exact index 3!
+      assert.deepEqual(
+        (await calls("save_games_cmd")).at(-1).games.map((g) => g.title),
+        ["Alpha", "Gamma", "Delta", "Beta", "Zeta", "Epsilon"],
+        "Manual reorder keeps non-manual Beta undisturbed at index 3",
+      );
+      await filterSel.selectOption("all");
+      assert.deepEqual(await rowTitles(), ["Alpha", "Gamma", "Delta", "Beta", "Zeta", "Epsilon"]);
+      // Restore original order via Manual view drag (Zeta[3] -> index 0)
+      await filterSel.selectOption("manual");
+      await dragRow(3, 0);
+      assert.deepEqual(
+        (await calls("save_games_cmd")).at(-1).games.map((g) => g.title),
+        defaultOrder,
+        "Reverse Manual reorder restores exact order and preserves Beta at index 3",
+      );
+
+      // Verify drag is disabled when search is active or under non-reorderable filters (e.g., played)
+      const saveCountBeforeBlocked = (await calls("save_games_cmd")).length;
+      await searchInput.fill("a");
+      assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "true");
+      assert.match(
+        await el(".library-table tbody tr").first().getAttribute("title"),
+        /Default \(Add order\)/,
+      );
+      await searchInput.fill("");
+      await filterSel.selectOption("played");
+      assert.equal(await el(".library-table tbody tr").first().getAttribute("data-reorder-disabled"), "true");
+      await dragRow(0, 2);
+      assert.equal((await calls("save_games_cmd")).length, saveCountBeforeBlocked, "played filter blocks drag reorder");
+      await filterSel.selectOption("all");
 
       // 4. Folder-Title VN Auto-Import modal (pick folder, progress, results tabs, Auto .exe + Folder only, Unsure Add manually prefill, Already in Library, DIR_ONLY Start safety)
       await click("Import folder…");
@@ -809,8 +986,8 @@ async function run() {
       await el(".modal-dialog").getByText(/Folder only — click Browse/i).waitFor();
       await esc();
 
-      // 5. All 4 themes x 3 locales in Grid view at both 940x640 and 1120x780 -> 0 overflow, 0 errors
-      await el(".library-icon-btn").first().click();
+      // 5. All 4 themes x 3 locales in Grid view at both 940x640 and 1120x780 -> single-row header, 0 overflow, 0 errors
+      await viewBtn.click();
       await el(".cover-card").first().waitFor();
       for (const vp of [{ width: 940, height: 640 }, { width: 1120, height: 780 }]) {
         await p.setViewportSize(vp);
@@ -822,11 +999,12 @@ async function run() {
             await nav(0);
             await el(".cover-card").first().waitFor();
             await check(`lib-enhance ${vp.width}x${vp.height} ${theme} ${lang}`);
+            await checkSingleRowHeader(`lib-enhance ${vp.width}x${vp.height} ${theme} ${lang}`);
             await nav(5);
           }
         }
       }
-      console.log("PASS cover width auto-fill/aspect-ratio, visual-only 8-mode sorting + drag guard, 16 filters, folder auto-import modal + DIR_ONLY start safety, and 4x3 theme/locale grid checks at 940x640 & 1120x780");
+      console.log("PASS single-row header + custom sort menu, All/Manual drag-to-reorder, Settings cover width (1px/typed/reset), 16 filters, folder auto-import modal + DIR_ONLY start safety, and 4x3 theme/locale checks at 940x640 & 1120x780");
       return;
     }
     if (process.env.HYGGER_HOOK_PARITY_TEST) {

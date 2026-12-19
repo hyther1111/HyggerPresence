@@ -98,6 +98,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
               disabled={entry.disabled}
               title={entry.tooltip}
               role="menuitem"
+              data-checked={entry.checkable ? (entry.checked ? "true" : "false") : undefined}
               onClick={(e) => {
                 e.stopPropagation();
                 if (hasSub) {
@@ -112,7 +113,9 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
             >
               <span className="context-menu-item-label">
                 {entry.checkable && (
-                  <span className="context-menu-check">{entry.checked ? "\u2713" : ""}</span>
+                  <span className="context-menu-check" aria-hidden="true">
+                    {entry.checked ? "\u2713" : ""}
+                  </span>
                 )}
                 <span>{entry.label}</span>
               </span>

@@ -1,8 +1,8 @@
 ## What’s new in 2.4.9
 
-- **Library Cover Width, Visual-Only Sorting & Expanded Filters (Step 1):**
-  - Live **Cover width** slider (`110px–300px`, default `168px`, click readout or double-click to reset) persisted in `config.json` (`ui.cover_width`), powering a responsive `auto-fill` grid with preserved `168:262` cover aspect ratio and compact hover overlay styling at narrow widths.
-  - Visual-only **Sort by** (`Default (Add order)`, `Title`, `Release year`, `Playtime`, `Last read`, `VNDB rating`, `Bangumi rating`, `ErogameScape rating`) with an **Ascending / Descending** (`↑` / `↓`) toggle persisted in `config.json` (`ui.sort_by`, `ui.sort_dir`) without mutating `games.json`. Missing values always sort to the bottom, and manual drag-to-reorder is cleanly disabled outside `Default (Add order)` ascending view.
+- **Library Cover Width, Visual-Only Sorting & Expanded Filters (Step 1 + UI/UX Polish):**
+  - **Cover width** setting in **Settings → General** (`110px–300px`, default `168px`) with a `1px`-step slider, direct typed numeric input (`px` suffix, clamped `110–300`), and **Reset (168px)** button persisted in `config.json` (`ui.cover_width`), powering a live responsive `auto-fill` grid with preserved `168:262` cover aspect ratio and compact hover overlay styling at narrow widths.
+  - Classic single-row Library header with a compact **`⇅` Sort icon button** opening a custom themed menu for all 8 visual-only sort modes (`Default (Add order)`, `Title`, `Release year`, `Playtime`, `Last read`, `VNDB rating`, `Bangumi rating`, `ErogameScape rating`) plus **Ascending (`↑`) / Descending (`↓`)** checkmarks, subtle accent highlight when active, and persistence in `config.json` (`ui.sort_by`, `ui.sort_dir`) without mutating `games.json`. Missing values always sort to the bottom, and manual drag-to-reorder works in both **All** and **Manual** views (leaving non-manual entries undisturbed in `Manual` view) while staying guarded under other filters, non-default sorts, descending order, or active search.
   - Expanded Library filter options adding **Played**, **Never played**, **Missing cover**, **Has custom cover**, **Missing VNDB ID**, and **Missing ratings**.
 - **Folder-Title VN Auto-Import (Visual Backlog Shelf) (Step 2):**
   - New **Import folder…** button in the Library toolbar scans immediate child subfolders (strictly read-only on disk, ignoring hidden/system folders), cleans release/archive tags (`[date]`, `[JP]`, `(CHS)`, `【汉化】`, `+全CG`, `+OST`, `v1.0`, `硬盘版`, `免安装`, etc.), and matches against VNDB using strict high-confidence rules (`title`, `alttitle`, official `titles`, and `aliases` with exact-match + high Dice/token similarity and clear #2 margin checks).
@@ -13,7 +13,7 @@
   - **Word Count Scan** resolves `game_dir` to the directory itself instead of `.parent()`.
   - **Game Details `Browse…`** defaults the Windows file dialog directly into the game's directory and shows a clear **Folder only** hint with an **Open in folder** button.
   - **Detector & Start Safety**: folder-only entries stay cleanly idle without calling `.parent()` or matching sibling `.exe`s (existing 5-tier `.exe` scoring is untouched), and **Start** prompts cleanly to open Game Details to pick the `.exe`.
-- **Full i18n Parity:** Complete `en`, `zh_TW`, and `zh_CN` translations across all Step 1 and Step 2 features (1,285 keys per locale).
+- **Full i18n Parity:** Complete `en`, `zh_TW`, and `zh_CN` translations across all Step 1 and Step 2 features (1,286 keys per locale).
 
 ## Windows x64
 
@@ -22,5 +22,5 @@ Download and run the standalone `HyggerPresence.exe`.
 ## SHA-256
 
 ```text
-70B57D5C89227697DFC94970214B0CF8F7C57D79B195327BFFEAED28DB95B315  HyggerPresence.exe
+03C9F72EDA2A0DC22745DA261C4A4920A4389897CF7E90EB42D4E497DC865AC7  HyggerPresence.exe
 ```

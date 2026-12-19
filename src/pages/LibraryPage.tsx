@@ -19,7 +19,7 @@ import {
 } from "../components/Dialogs";
 import { AddGameDialog, GameEditorDialog } from "../components/GameDialogs";
 import { FolderImportDialog } from "../components/FolderImportDialog";
-import { ReloadIcon, ViewModeIcon } from "../components/Icons";
+import { ReloadIcon, SortIcon, ViewModeIcon } from "../components/Icons";
 import { useI18n } from "../i18n";
 import {
   applyGameCover,
@@ -597,13 +597,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   const [sortDir, setSortDir] = useState<LibrarySortDir>(() =>
     normalizeSortDir(config.ui?.sort_dir),
   );
-  const [coverWidth, setCoverWidth] = useState<number>(() =>
-    clampCoverWidth(config.ui?.cover_width),
-  );
-  const coverWidthRef = useRef<number>(coverWidth);
-  coverWidthRef.current = coverWidth;
-  const lastPersistedCoverWidthRef = useRef<number>(coverWidth);
-  const coverWidthTimerRef = useRef<number | null>(null);
+  const coverWidth = clampCoverWidth(config.ui?.cover_width);
   const [pageSize, setPageSize] = useState<number>(() => {
     const raw = config.ui?.library_page_size;
     return typeof raw === "number" && Number.isFinite(raw) ? raw : 50;
@@ -661,10 +655,6 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
       if (Array.isArray(config.ui?.library_header?.hidden)) {
         setHiddenCols(config.ui!.library_header!.hidden!);
       }
-      const savedWidth = clampCoverWidth(config.ui?.cover_width);
-      setCoverWidth(savedWidth);
-      coverWidthRef.current = savedWidth;
-      lastPersistedCoverWidthRef.current = savedWidth;
       setSortBy(normalizeSortBy(config.ui?.sort_by));
       setSortDir(normalizeSortDir(config.ui?.sort_dir));
       setFilterMode(normalizeFilterMode(config.ui?.library_filter, syncOn));
@@ -678,14 +668,6 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
       setFilterMode((prev) => (SYNC_ONLY_FILTERS.has(prev) ? "all" : prev));
     }
   }, [syncOn, config.ui?.library_filter]);
-
-  useEffect(() => {
-    return () => {
-      if (coverWidthTimerRef.current !== null) {
-        window.clearTimeout(coverWidthTimerRef.current);
-      }
-    };
-  }, []);
 
   // Background job state (VNDB Sync & Bulk Ratings Fetch)
   const [syncRunning, setSyncRunning] = useState(false);
@@ -712,11 +694,16 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
 
   const startBtnRef = useRef<HTMLButtonElement | null>(null);
   const fetchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const sortBtnRef = useRef<HTMLButtonElement | null>(null);
   const viewOnBtnRef = useRef<HTMLButtonElement | null>(null);
   const configRef = useRef(config);
   configRef.current = config;
   const gamesRef = useRef(games);
   gamesRef.current = games;
+  const filterModeRef = useRef(filterMode);
+  filterModeRef.current = filterMode;
+  const syncOnRef = useRef(syncOn);
+  syncOnRef.current = syncOn;
 
 
   // Fetch stats last_read map
@@ -917,8 +904,9 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   }, [filteredGames, sortBy, sortDir, titleMode, lastReadMap]);
 
   const isDefaultSortOrder = sortBy === "default" && sortDir === "asc";
+  const isReorderableFilter = filterMode === "all" || filterMode === "manual";
   const canManualReorder =
-    isDefaultSortOrder && filterMode === "all" && search.trim().length === 0;
+    isDefaultSortOrder && isReorderableFilter && search.trim().length === 0;
   const canManualReorderRef = useRef(canManualReorder);
   canManualReorderRef.current = canManualReorder;
 
@@ -1660,6 +1648,29 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
       const srcKey = gameIdentityKey(srcGame);
       const dstKey = gameIdentityKey(dstGame);
       const current = gamesRef.current;
+
+      if (filterModeRef.current === "manual" || !syncOnRef.current) {
+        const manualSlots: number[] = [];
+        const manualEntries: GameEntry[] = [];
+        for (let i = 0; i < current.length; i++) {
+          if (current[i].manual !== false) {
+            manualSlots.push(i);
+            manualEntries.push(current[i]);
+          }
+        }
+        const fromSlotPos = manualEntries.findIndex((g) => gameIdentityKey(g) === srcKey);
+        const toSlotPos = manualEntries.findIndex((g) => gameIdentityKey(g) === dstKey);
+        if (fromSlotPos < 0 || toSlotPos < 0 || fromSlotPos === toSlotPos) return;
+        const [moved] = manualEntries.splice(fromSlotPos, 1);
+        manualEntries.splice(toSlotPos, 0, moved);
+        const next = [...current];
+        for (let i = 0; i < manualSlots.length; i++) {
+          next[manualSlots[i]] = manualEntries[i];
+        }
+        void onSaveGames(next);
+        return;
+      }
+
       const srcIdx = current.findIndex((g) => gameIdentityKey(g) === srcKey);
       if (srcIdx < 0) return;
       const next = [...current];
@@ -1742,57 +1753,65 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
     persistUiPatch({ library_filter: next });
   };
 
-  const handleSortByChange = (val: string) => {
-    const next = normalizeSortBy(val);
-    setSortBy(next);
-    setPage(1);
-    persistUiPatch({ sort_by: next });
-  };
-
-  const handleToggleSortDir = () => {
-    const next: LibrarySortDir = sortDir === "asc" ? "desc" : "asc";
-    setSortDir(next);
-    setPage(1);
-    persistUiPatch({ sort_dir: next });
-  };
-
-  const commitCoverWidthSave = useCallback(
-    (width: number) => {
-      if (coverWidthTimerRef.current !== null) {
-        window.clearTimeout(coverWidthTimerRef.current);
-        coverWidthTimerRef.current = null;
-      }
-      if (lastPersistedCoverWidthRef.current === width) return;
-      lastPersistedCoverWidthRef.current = width;
-      persistUiPatch({ cover_width: width });
+  const handleSortBySelect = useCallback(
+    (next: LibrarySortBy) => {
+      const normalized = normalizeSortBy(next);
+      setSortBy(normalized);
+      setPage(1);
+      persistUiPatch({ sort_by: normalized });
     },
     [persistUiPatch],
   );
 
-  const handleCoverWidthInput = (raw: number) => {
-    const clamped = clampCoverWidth(raw);
-    setCoverWidth(clamped);
-    coverWidthRef.current = clamped;
-    if (coverWidthTimerRef.current !== null) {
-      window.clearTimeout(coverWidthTimerRef.current);
-    }
-    coverWidthTimerRef.current = window.setTimeout(() => {
-      coverWidthTimerRef.current = null;
-      if (lastPersistedCoverWidthRef.current !== coverWidthRef.current) {
-        lastPersistedCoverWidthRef.current = coverWidthRef.current;
-        persistUiPatch({ cover_width: coverWidthRef.current });
-      }
-    }, 350);
-  };
+  const handleSortDirSelect = useCallback(
+    (next: LibrarySortDir) => {
+      const normalized = normalizeSortDir(next);
+      setSortDir(normalized);
+      setPage(1);
+      persistUiPatch({ sort_dir: normalized });
+    },
+    [persistUiPatch],
+  );
 
-  const flushCoverWidthSave = () => {
-    commitCoverWidthSave(coverWidthRef.current);
-  };
+  const buildSortMenu = useCallback((): ContextMenuEntry[] => {
+    return [
+      ...SORT_OPTIONS.map(([lbl, key]) => ({
+        type: "item" as const,
+        id: `sort-by-${key}`,
+        label: tr(lbl),
+        checkable: true,
+        checked: sortBy === key,
+        onClick: () => handleSortBySelect(key),
+      })),
+      { type: "separator", id: "sep-sort-dir" },
+      {
+        type: "item",
+        id: "sort-dir-asc",
+        label: tr("Ascending (\u2191)"),
+        checkable: true,
+        checked: sortDir === "asc",
+        onClick: () => handleSortDirSelect("asc"),
+      },
+      {
+        type: "item",
+        id: "sort-dir-desc",
+        label: tr("Descending (\u2193)"),
+        checkable: true,
+        checked: sortDir === "desc",
+        onClick: () => handleSortDirSelect("desc"),
+      },
+    ];
+  }, [handleSortBySelect, handleSortDirSelect, sortBy, sortDir, tr]);
 
-  const resetCoverWidth = () => {
-    setCoverWidth(COVER_WIDTH_DEFAULT);
-    coverWidthRef.current = COVER_WIDTH_DEFAULT;
-    commitCoverWidthSave(COVER_WIDTH_DEFAULT);
+  const openSortButtonMenu = () => {
+    const el = sortBtnRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    setMenuState({
+      x: rect.left,
+      y: rect.bottom + 4,
+      items: buildSortMenu(),
+    });
   };
 
   const handlePageSizeChange = (val: number) => {
@@ -1806,7 +1825,13 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
     [syncOn],
   );
 
-  const sortLockedTooltip = !isDefaultSortOrder
+  const activeSortLabel = tr(
+    SORT_OPTIONS.find(([, key]) => key === sortBy)?.[0] || "Default (Add order)",
+  );
+  const activeSortDirLabel = tr(sortDir === "asc" ? "Ascending" : "Descending");
+  const sortButtonTooltip = fmtTr(tr("Sort: %s (%s)"), activeSortLabel, activeSortDirLabel);
+
+  const reorderLockedTooltip = !canManualReorder
     ? tr("Manual drag-to-reorder is available in Default (Add order) view")
     : undefined;
 
@@ -1815,10 +1840,9 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
 
   return (
     <div className="library-page">
-      {/* Top Header */}
+      {/* Top Single-Row Header */}
       <div className="library-header">
         <h1 className="h1">{tr("Library")}</h1>
-        <div style={{ flex: 1 }} />
         {syncOn && (
           <button
             type="button"
@@ -1850,45 +1874,6 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
           <span style={{ fontSize: "7.5pt", opacity: 0.85, marginLeft: 4 }}>&#9662;</span>
         </button>
 
-        <button
-          type="button"
-          className="btn-flat library-icon-btn"
-          title={
-            targetIconMode === "grid"
-              ? tr("Show the covers as a grid")
-              : tr("Show the list")
-          }
-          onClick={toggleViewMode}
-        >
-          <ViewModeIcon mode={targetIconMode} size={18} color="var(--subtext)" />
-        </button>
-
-        <button
-          type="button"
-          className="btn-flat library-icon-btn"
-          title={tr("Refresh list")}
-          onClick={() => {
-            refreshLastRead();
-            void onRefreshEngine();
-          }}
-        >
-          <ReloadIcon size={17} color="var(--subtext)" />
-        </button>
-      </div>
-
-      {/* Controls Bar: Search, Filter, Sort + Direction, and Grid Cover Width */}
-      <div className="library-controls-bar">
-        <input
-          type="text"
-          className="input library-search-input"
-          value={search}
-          placeholder={tr("Search title, developer, exe\u2026")}
-          onChange={(e) => {
-            setSearch(e.target.value);
-            setPage(1);
-          }}
-        />
-
         <select
           className="select library-filter-select"
           value={filterMode}
@@ -1903,72 +1888,55 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
           ))}
         </select>
 
-        <div
-          className="library-sort-group"
-          data-sort-locked={!isDefaultSortOrder ? "true" : "false"}
-          title={sortLockedTooltip}
-        >
-          <select
-            className="select library-sort-select"
-            value={sortBy}
-            onChange={(e) => handleSortByChange(e.target.value)}
-            aria-label={tr("Sort by")}
-            title={sortLockedTooltip || tr("Sort by")}
-          >
-            {SORT_OPTIONS.map(([lbl, key]) => (
-              <option key={key} value={key}>
-                {tr(lbl)}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn library-sort-dir-btn"
-            aria-label={sortDir === "asc" ? tr("Ascending") : tr("Descending")}
-            data-sort-dir={sortDir}
-            title={
-              sortDir === "asc"
-                ? tr("Ascending (click to switch to descending)")
-                : tr("Descending (click to switch to ascending)")
-            }
-            onClick={handleToggleSortDir}
-          >
-            {sortDir === "asc" ? "\u2191" : "\u2193"}
-          </button>
-        </div>
+        <input
+          type="text"
+          className="input library-search-input"
+          value={search}
+          placeholder={tr("Search title, developer, exe\u2026")}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPage(1);
+          }}
+        />
 
-        {viewMode === "grid" && (
-          <div
-            className="library-cover-size"
-            title={tr("Double-click to reset to 168px")}
-          >
-            <span className="library-cover-size-label sub">{tr("Cover width")}</span>
-            <input
-              type="range"
-              className="library-cover-slider"
-              min={COVER_WIDTH_MIN}
-              max={COVER_WIDTH_MAX}
-              step={2}
-              value={coverWidth}
-              aria-label={tr("Cover width")}
-              title={tr("Double-click to reset to 168px")}
-              onChange={(e) => handleCoverWidthInput(Number(e.target.value))}
-              onPointerUp={flushCoverWidthSave}
-              onKeyUp={flushCoverWidthSave}
-              onBlur={flushCoverWidthSave}
-              onDoubleClick={resetCoverWidth}
-            />
-            <button
-              type="button"
-              className="library-cover-readout"
-              data-modified={coverWidth !== COVER_WIDTH_DEFAULT ? "true" : "false"}
-              title={tr("Reset cover width (168px)")}
-              onClick={resetCoverWidth}
-            >
-              {coverWidth}px
-            </button>
-          </div>
-        )}
+        <button
+          ref={sortBtnRef}
+          type="button"
+          className="btn-flat library-icon-btn library-sort-btn"
+          data-sort-active={!isDefaultSortOrder ? "true" : "false"}
+          data-sort-by={sortBy}
+          data-sort-dir={sortDir}
+          aria-label={sortButtonTooltip}
+          title={sortButtonTooltip}
+          onClick={openSortButtonMenu}
+        >
+          <SortIcon size={17} color={!isDefaultSortOrder ? "var(--accent)" : "var(--subtext)"} />
+        </button>
+
+        <button
+          type="button"
+          className="btn-flat library-icon-btn library-view-btn"
+          title={
+            targetIconMode === "grid"
+              ? tr("Show the covers as a grid")
+              : tr("Show the list")
+          }
+          onClick={toggleViewMode}
+        >
+          <ViewModeIcon mode={targetIconMode} size={18} color="var(--subtext)" />
+        </button>
+
+        <button
+          type="button"
+          className="btn-flat library-icon-btn library-refresh-btn"
+          title={tr("Refresh list")}
+          onClick={() => {
+            refreshLastRead();
+            void onRefreshEngine();
+          }}
+        >
+          <ReloadIcon size={17} color="var(--subtext)" />
+        </button>
       </div>
 
       {/* Progress Bar + Notes */}
@@ -2072,7 +2040,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                   const lastRead = getLastReadText(game, lastReadMap);
                   const exeText = executableCellText(game, tr);
                   const tipBase = buildTitleTooltip(game, displayName, tr);
-                  const tip = sortLockedTooltip ? `${tipBase}\n${sortLockedTooltip}` : tipBase;
+                  const tip = reorderLockedTooltip ? `${tipBase}\n${reorderLockedTooltip}` : tipBase;
                   return (
                     <LibraryRow
                       key={key}
@@ -2088,7 +2056,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                       dragging={rowReorder.dragState?.fromIndex === idx}
                       settled={rowReorder.settledIdx === idx}
                       reorderDisabled={!canManualReorder}
-                      reorderDisabledTip={sortLockedTooltip}
+                      reorderDisabledTip={reorderLockedTooltip}
                       shiftStyle={rowReorder.getItemStyle(idx)}
                       onSelect={handleSelectGame}
                       onEdit={handleEditGame}
@@ -2117,8 +2085,8 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                 const exeText = (game.exe || "").trim()
                   ? basename(game.exe)
                   : tr("Not linked");
-                const cardTooltip = sortLockedTooltip
-                  ? `${displayName}\n${sortLockedTooltip}`
+                const cardTooltip = reorderLockedTooltip
+                  ? `${displayName}\n${reorderLockedTooltip}`
                   : displayName;
                 return (
                   <CoverCard
