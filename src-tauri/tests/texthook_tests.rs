@@ -6,15 +6,18 @@ use hygger_presence_lib::store::default_config;
 use hygger_presence_lib::texthook::build_auto_copy_payload;
 use hygger_presence_lib::texthook::config::{
     classify_wow64_machines, detect_process_arch, load_profiles_from, normalize_auto_copy_lines,
-    route_binaries, save_profiles_to, upsert_game_profile_in_list, GameHookProfile, ProcessArch,
-    TextHookSettings, CODEPAGE_BIG5, CODEPAGE_GBK, CODEPAGE_SHIFT_JIS, CODEPAGE_UTF8,
+    route_binaries, save_profiles_to, upsert_game_profile_in_list, GameHookProfile,
+    HookHostSettings, ProcessArch, SavedThreadMatcher, TextHookSettings, CODEPAGE_BIG5,
+    CODEPAGE_GBK, CODEPAGE_LATIN1, CODEPAGE_SHIFT_JIS, CODEPAGE_UTF8,
 };
 use hygger_presence_lib::texthook::history::{
     append_history_line, clear_history_file, export_history_to_txt, extend_history_line,
     format_last_n_from_file,
     history_file_in, read_history_page_from_file, safe_game_id, BurstGuard,
 };
-use hygger_presence_lib::texthook::host_worker::{build_luna_settings_params, CThreadParam};
+use hygger_presence_lib::texthook::host_worker::{
+    build_luna_settings_params, build_luna_settings_params_from_host, CThreadParam,
+};
 use hygger_presence_lib::texthook::installer::{
     extract_lunahook_from_zip, extract_lunahook_from_zip_with_limit, inspect_runtime_in,
     match_required_zip_entry, sha256_hex, uninstall_runtime_in, validate_lunahook_asset,
@@ -27,8 +30,10 @@ use hygger_presence_lib::texthook::jiten::{
     store_cache_entry, JitenCacheFile, JitenLookupResult, JITEN_CACHE_TTL_SECONDS,
 };
 use hygger_presence_lib::texthook::pipeline::{
-    clean_text_line, cleanup_whitespace, collapse_repeated_chars, HistoryBuffer, LineAction, LineDeduplicator, PipelineConfig,
-    SignatureMatch, ThreadCoalescer, ThreadKey, ThreadSignature, DEFAULT_MAX_HISTORY_LINES,
+    clean_text_line, cleanup_whitespace, collapse_repeated_chars, exceeds_max_output_len,
+    pre_cleanup_hard_cap, truncate_head_chars, truncate_tail_chars, HistoryBuffer, LineAction,
+    LineDeduplicator, PipelineConfig, SignatureMatch, ThreadCoalescer, ThreadKey, ThreadSignature,
+    DEFAULT_MAX_HISTORY_LINES,
 };
 use hygger_presence_lib::texthook::stats::{
     clamp_cn_ratio, compute_progress_metrics, compute_reading_speed_cph, count_jiten_chars,
@@ -474,11 +479,22 @@ fn test_hook_config_persistence_signature_matching_and_arch_routing() {
     assert!(th.dedup_repeated_chars);
     assert!(th.drop_consecutive_duplicates);
 
-    // Clamping flush delay bounds.
+    // Clamping flush delay and host settings bounds.
     let clamped = TextHookSettings::from_config(&json!({
-        "texthook": { "flush_delay_ms": 5, "enabled": true }
+        "texthook": {
+            "flush_delay_ms": 99999,
+            "max_buffer_size": 10,
+            "max_cache_len": 50,
+            "max_output_len": 500000,
+            "inject_delay_ms": 99999,
+            "enabled": true
+        }
     }));
-    assert_eq!(clamped.flush_delay_ms, 30);
+    assert_eq!(clamped.flush_delay_ms, 10_000);
+    assert_eq!(clamped.max_buffer_size, 64);
+    assert_eq!(clamped.max_cache_len, 100);
+    assert_eq!(clamped.max_output_len, 100_000);
+    assert_eq!(clamped.inject_delay_ms, 30_000);
     assert!(clamped.enabled);
 
     // 2. Per-game hook profile persistence in games.json entries and standalone profiles file.
@@ -489,6 +505,7 @@ fn test_hook_config_persistence_signature_matching_and_arch_routing() {
     let mut profile = GameHookProfile::default();
     let sig = ThreadSignature::new("TextOutA", "HSN-4@123456:gamea.exe", 0xABCD, 0x12);
     profile.selected_thread_sig = Some(sig.canonical());
+    profile.add_selected_thread(SavedThreadMatcher::from_legacy_sig(&sig.canonical()).unwrap());
     assert!(profile.add_hook_code("HSN-4@123456:gamea.exe"));
     assert!(!profile.add_hook_code("HSN-4@123456:gamea.exe")); // no duplicates
     profile.codepage = Some(932);
@@ -729,22 +746,45 @@ fn test_full_i18n_key_parity_across_all_locales() {
 
 #[test]
 fn test_per_game_codepage_persistence_and_luna_settings_propagation() {
-    // Default codepage is 932 (Shift-JIS); Luna_Settings propagates exact ABI arguments.
+    // Default codepage is 932 (Shift-JIS); Luna_Settings propagates exact ABI arguments
+    // without double-buffering `flush_delay_ms`.
     let p_default = build_luna_settings_params(200, CODEPAGE_SHIFT_JIS);
     assert_eq!(p_default.default_codepage, 932);
-    assert_eq!(p_default.text_thread_delay, 60);
+    assert_eq!(p_default.text_thread_delay, 20);
     assert_eq!(p_default.max_buffer_size, 3000);
-    assert_eq!(p_default.max_history_size, 1_000_000);
+    assert_eq!(p_default.max_history_size, 1000);
     assert!(!p_default.filter_repetition);
 
-    for cp in [CODEPAGE_SHIFT_JIS, CODEPAGE_GBK, CODEPAGE_BIG5, CODEPAGE_UTF8] {
+    for cp in [
+        CODEPAGE_SHIFT_JIS,
+        CODEPAGE_GBK,
+        CODEPAGE_BIG5,
+        CODEPAGE_UTF8,
+        CODEPAGE_LATIN1,
+    ] {
         let p = build_luna_settings_params(40, cp);
         assert_eq!(p.default_codepage, cp as i32);
-        assert_eq!(p.text_thread_delay, 40);
+        assert_eq!(p.text_thread_delay, 20);
     }
-    // Zero codepage falls back safely to Shift-JIS (932).
-    assert_eq!(build_luna_settings_params(10, 0).default_codepage, 932);
-    assert_eq!(build_luna_settings_params(10, 0).text_thread_delay, 20);
+    // Zero codepage falls back safely to Shift-JIS (932), and 0ms flush delay stays 0ms.
+    assert_eq!(build_luna_settings_params(0, 0).default_codepage, 932);
+    assert_eq!(build_luna_settings_params(0, 0).text_thread_delay, 0);
+    assert_eq!(build_luna_settings_params(10, 0).text_thread_delay, 10);
+
+    let full = build_luna_settings_params_from_host(HookHostSettings {
+        codepage: 950,
+        flush_delay_ms: 500,
+        max_buffer_size: 4096,
+        max_cache_len: 2500,
+        max_output_len: 1200,
+        inject_delay_ms: 1500,
+        win32_generic_hooks: true,
+    });
+    assert_eq!(full.default_codepage, 950);
+    assert_eq!(full.text_thread_delay, 20);
+    assert_eq!(full.max_buffer_size, 4096);
+    assert_eq!(full.max_history_size, 2500);
+    assert!(!full.filter_repetition);
 
     // Per-game codepage persistence across games.json & standalone profiles file.
     let mut games = vec![
@@ -1649,4 +1689,151 @@ fn test_lunahook_installer_https_allowlist_zip_cap_and_digest_verification() {
     )
     .unwrap();
     assert_eq!(manifest.files.len(), REQUIRED_RUNTIME_FILES.len());
+}
+
+#[test]
+fn test_legacy_v247_profile_and_settings_migration_zero_data_loss() {
+    // 1. Legacy v2.4.7 global config without Step 1 fields deserializes cleanly with defaults.
+    let legacy_cfg = json!({
+        "texthook": {
+            "enabled": true,
+            "auto_attach": true,
+            "auto_copy": false,
+            "auto_copy_lines": 3,
+            "copy_paused": false,
+            "pause_hotkey": "Ctrl+Shift+P",
+            "flush_delay_ms": 250,
+            "dedup_repeated_chars": true,
+            "merge_line_breaks": true,
+            "remove_spaces": false,
+            "drop_consecutive_duplicates": true,
+            "codepage": 936,
+            "count_skipped_in_progress": true
+        }
+    });
+    let settings = TextHookSettings::from_config(&legacy_cfg);
+    assert!(settings.enabled);
+    assert_eq!(settings.flush_delay_ms, 250);
+    assert_eq!(settings.codepage, 936);
+    assert_eq!(settings.max_buffer_size, 3000);
+    assert_eq!(settings.max_cache_len, 1000);
+    assert_eq!(settings.max_output_len, 1000);
+    assert_eq!(settings.inject_delay_ms, 0);
+    assert!(!settings.win32_generic_hooks);
+    assert!(!settings.auto_select_matching_contexts);
+
+    // Also direct serde deserialization of legacy texthook object succeeds.
+    let serde_settings: TextHookSettings =
+        serde_json::from_value(legacy_cfg["texthook"].clone()).unwrap();
+    assert_eq!(serde_settings, settings);
+
+    // 2. Legacy game profile with `selected_thread` (string) + single `custom_hook_code` + `codepage`.
+    let legacy_game_str = json!({
+        "title": "D.C.II",
+        "exe": "C:\\VN\\DC2\\DC2TYC.exe",
+        "texthook": {
+            "selected_thread": "Circus1_2|EDNHS8@1CC90:DC2TYC.exe|1234|56",
+            "custom_hook_code": "EDNHS8@1CC90:DC2TYC.exe",
+            "codepage": 932
+        }
+    });
+    let migrated_str = GameHookProfile::from_game_value(&legacy_game_str);
+    assert_eq!(migrated_str.custom_hook_codes, vec!["EDNHS8@1CC90:DC2TYC.exe"]);
+    assert_eq!(migrated_str.selected_threads.len(), 1);
+    assert_eq!(migrated_str.selected_threads[0].hookname, "Circus1_2");
+    assert_eq!(migrated_str.selected_threads[0].hookcode, "EDNHS8@1CC90:DC2TYC.exe");
+    assert_eq!(migrated_str.selected_threads[0].ctx, 0x1234);
+    assert_eq!(migrated_str.selected_threads[0].ctx2, 0x56);
+    assert_eq!(migrated_str.codepage, Some(932));
+
+    // 3. Legacy game profile with `selected_thread` object + `selected_thread_sig` + multiple codes.
+    let legacy_game_obj = json!({
+        "title": "Test VN",
+        "exe": "C:\\VN\\Test\\game.exe",
+        "texthook": {
+            "selected_thread": {
+                "hook_name": "UserHook0",
+                "hook_code": "HSN-4@123456:game.exe",
+                "ctx": 4096,
+                "ctx2": 0
+            },
+            "custom_hook_code": "HSN-4@123456:game.exe",
+            "custom_hook_codes": [
+                "HSN-4@123456:game.exe",
+                "R10@20000:game.exe",
+                "HQ@0:JIT:UNITY:Assembly-CSharp:Text:set_text"
+            ],
+            "codepage": 950
+        }
+    });
+    let migrated_obj = GameHookProfile::from_game_value(&legacy_game_obj);
+    assert_eq!(migrated_obj.custom_hook_codes.len(), 3); // deduplicated
+    assert_eq!(migrated_obj.selected_threads.len(), 1);
+    assert_eq!(migrated_obj.selected_threads[0].ctx, 4096);
+    // Legacy per-game codepage override is honored even when `use_custom_hook_settings` is false.
+    let global = TextHookSettings::default();
+    assert_eq!(migrated_obj.effective_host_settings(&global).codepage, 950);
+    assert_eq!(migrated_obj.effective_host_settings(&global).flush_delay_ms, 200);
+}
+
+#[test]
+fn test_utf8_char_truncation_and_pre_cleanup_hard_cap() {
+    // Multibyte CJK + 4-byte emoji truncation never panics at any boundary.
+    let sample = "日本語テスト🌸🎮漢字かなカナABC123";
+    let total = sample.chars().count();
+    for limit in 0..=total + 5 {
+        let tail = truncate_tail_chars(sample, limit);
+        assert!(tail.chars().count() <= limit);
+        assert!(sample.ends_with(&tail));
+        let head = truncate_head_chars(sample, limit);
+        assert!(head.chars().count() <= limit);
+        assert!(sample.starts_with(&head));
+    }
+
+    assert_eq!(pre_cleanup_hard_cap(3000, 0), None);
+    assert_eq!(pre_cleanup_hard_cap(3000, 1000), Some(8000));
+    assert_eq!(pre_cleanup_hard_cap(10_000, 1000), Some(10_000));
+    assert!(!exceeds_max_output_len("あ".repeat(5000).as_str(), 0));
+    assert!(!exceeds_max_output_len("あ".repeat(1000).as_str(), 1000));
+    assert!(exceeds_max_output_len("あ".repeat(1001).as_str(), 1000));
+}
+
+#[test]
+fn test_per_game_override_vs_global_default_resolution() {
+    let global = TextHookSettings {
+        codepage: 932,
+        flush_delay_ms: 200,
+        max_buffer_size: 3000,
+        max_cache_len: 1000,
+        max_output_len: 1000,
+        inject_delay_ms: 500,
+        win32_generic_hooks: false,
+        ..Default::default()
+    };
+    let mut profile = GameHookProfile::default();
+    assert_eq!(profile.effective_host_settings(&global), global.host_settings());
+
+    // Custom override enabled -> all 7 fields come from per-game host_settings (clamped).
+    profile.use_custom_hook_settings = true;
+    profile.host_settings = Some(HookHostSettings {
+        codepage: 1252,
+        flush_delay_ms: 15_000, // clamped to 10_000
+        max_buffer_size: 32,    // clamped to 64
+        max_cache_len: 10,      // clamped to 100
+        max_output_len: 0,      // unlimited
+        inject_delay_ms: 50_000, // clamped to 30_000
+        win32_generic_hooks: true,
+    });
+    let eff = profile.effective_host_settings(&global);
+    assert_eq!(eff.codepage, CODEPAGE_LATIN1);
+    assert_eq!(eff.flush_delay_ms, 10_000);
+    assert_eq!(eff.max_buffer_size, 64);
+    assert_eq!(eff.max_cache_len, 100);
+    assert_eq!(eff.max_output_len, 0);
+    assert_eq!(eff.inject_delay_ms, 30_000);
+    assert!(eff.win32_generic_hooks);
+
+    // Toggle override off -> immediately falls back to global defaults!
+    profile.use_custom_hook_settings = false;
+    assert_eq!(profile.effective_host_settings(&global), global.host_settings());
 }

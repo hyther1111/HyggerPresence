@@ -43,8 +43,32 @@ export interface RouteInput {
 /** VNDB API votes are integer tenths (10–100), or null for no vote. */
 export type VndbVote = number | null;
 
+export interface HookHostSettings {
+  codepage: number;
+  flush_delay_ms: number;
+  max_buffer_size: number;
+  max_cache_len: number;
+  max_output_len: number;
+  inject_delay_ms: number;
+  win32_generic_hooks: boolean;
+}
+
+export interface SavedThreadMatcher {
+  hookname: string;
+  hookcode: string;
+  ctx: number;
+  ctx2: number;
+  match_any_ctx: boolean;
+}
+
 export interface GameEntry {
-  texthook?: { codepage?: number };
+  texthook?: {
+    codepage?: number;
+    use_custom_hook_settings?: boolean;
+    host_settings?: Partial<HookHostSettings>;
+    selected_threads?: SavedThreadMatcher[];
+    custom_hook_codes?: string[];
+  };
   title?: string;
   original?: string;
   romanized?: string;
@@ -220,6 +244,12 @@ export interface TextHookConfig {
   drop_consecutive_duplicates?: boolean;
   codepage?: number;
   count_skipped_in_progress?: boolean;
+  max_buffer_size?: number;
+  max_cache_len?: number;
+  max_output_len?: number;
+  inject_delay_ms?: number;
+  win32_generic_hooks?: boolean;
+  auto_select_matching_contexts?: boolean;
 }
 
 export type CountLanguage = "jp" | "cn" | "zh_cn" | "zh_tw" | "en" | "unknown";
@@ -280,6 +310,7 @@ export type RuntimeInstallStatus =
     };
 
 export interface HookThreadInfo {
+  handle: number;
   id: string;
   pid: number;
   addr: number;
@@ -287,6 +318,7 @@ export interface HookThreadInfo {
   ctx2: number;
   hook_code: string;
   hook_name: string;
+  is_embed: boolean;
   signature: string;
   last_text: string;
   line_count: number;
@@ -339,9 +371,14 @@ export interface TextHookSnapshot {
   target_vndb_id: string;
   threads: HookThreadInfo[];
   selected_thread_id: string | null;
+  selected_thread_ids: string[];
+  selected_handles: number[];
   selected_thread_sig: string | null;
+  saved_selected_threads: SavedThreadMatcher[];
   saved_hook_codes: string[];
   active_codepage: number;
+  use_custom_hook_settings: boolean;
+  effective_host_settings: HookHostSettings;
   current_session_id: string;
   burst_throttled: boolean;
   history_file_size_bytes: number;

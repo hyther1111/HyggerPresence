@@ -9,6 +9,7 @@ import { MessageDialog } from "../components/Dialogs";
 import type {
   EngineStateSnapshot,
   HookAnalyticsSnapshot,
+  HookHostSettings,
   HookLogEntry,
   ProgressMode,
   TextHookConfig,
@@ -33,11 +34,22 @@ const CODEPAGE_PRESETS: ReadonlyArray<{ value: number; key: string }> = [
   { value: 936, key: "Simplified Chinese (GBK, 936)" },
   { value: 950, key: "Traditional Chinese (Big5, 950)" },
   { value: 65001, key: "UTF-8 (65001)" },
+  { value: 1252, key: "Western / Latin-1 (1252)" },
 ];
 
 const AUTO_COPY_LINE_CHOICES: ReadonlyArray<number> = [1, 3, 5, 10];
 const INITIAL_PAGE_LIMIT = 150;
 const OLDER_PAGE_LIMIT = 100;
+
+const DEFAULT_HOST_SETTINGS: HookHostSettings = {
+  codepage: 932,
+  flush_delay_ms: 200,
+  max_buffer_size: 3000,
+  max_cache_len: 1000,
+  max_output_len: 1000,
+  inject_delay_ms: 0,
+  win32_generic_hooks: false,
+};
 
 const DEFAULT_SETTINGS: Required<TextHookConfig> = {
   enabled: false,
@@ -53,6 +65,12 @@ const DEFAULT_SETTINGS: Required<TextHookConfig> = {
   drop_consecutive_duplicates: true,
   codepage: 932,
   count_skipped_in_progress: false,
+  max_buffer_size: 3000,
+  max_cache_len: 1000,
+  max_output_len: 1000,
+  inject_delay_ms: 0,
+  win32_generic_hooks: false,
+  auto_select_matching_contexts: false,
 };
 
 const PROGRESS_MODES: ReadonlyArray<{ value: ProgressMode; key: string }> = [
@@ -123,7 +141,13 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   const [hookCodeInput, setHookCodeInput] = useState<string>("");
   const [rememberCode, setRememberCode] = useState<boolean>(true);
   const [hotkeyDraft, setHotkeyDraft] = useState<string>(DEFAULT_SETTINGS.pause_hotkey);
-  const [delayDraft, setDelayDraft] = useState<number>(DEFAULT_SETTINGS.flush_delay_ms);
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [codepageDraft, setCodepageDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.codepage));
+  const [delayDraft, setDelayDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.flush_delay_ms));
+  const [maxBufDraft, setMaxBufDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.max_buffer_size));
+  const [maxCacheDraft, setMaxCacheDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.max_cache_len));
+  const [maxOutputDraft, setMaxOutputDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.max_output_len));
+  const [injectDelayDraft, setInjectDelayDraft] = useState<string>(String(DEFAULT_HOST_SETTINGS.inject_delay_ms));
   const [confirmUninstall, setConfirmUninstall] = useState<boolean>(false);
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
   const [confirmResetStats, setConfirmResetStats] = useState<boolean>(false);
@@ -224,7 +248,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
       setLogs(initialLogs || []);
       if (s?.settings) {
         setHotkeyDraft(s.settings.pause_hotkey || "");
-        setDelayDraft(s.settings.flush_delay_ms || 200);
       }
     } catch {
       // Non-Tauri preview fallback
@@ -263,7 +286,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
           setAnalyticsOverride(event.payload.analytics);
         }
         setHotkeyDraft(event.payload.settings.pause_hotkey || "");
-        setDelayDraft(event.payload.settings.flush_delay_ms || 200);
       }),
       listen<TextHookHistoryAppendEvent>("texthook://history-append", (event) => {
         if (!alive || !event.payload) return;
@@ -392,6 +414,37 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   const settings = useMemo(() => ({ ...DEFAULT_SETTINGS, ...snap?.settings }), [snap?.settings]);
   const activeCodepage = !attached && activeGame?.texthook?.codepage && snap?.target_game_key !== engineKey
     ? activeGame.texthook.codepage : snap?.active_codepage ?? settings.codepage;
+  const useCustomGameSettings = Boolean(snap?.use_custom_hook_settings);
+  const effectiveHost: HookHostSettings = useMemo(() => {
+    if (snap?.effective_host_settings) {
+      return { ...DEFAULT_HOST_SETTINGS, ...snap.effective_host_settings };
+    }
+    return {
+      codepage: activeCodepage,
+      flush_delay_ms: settings.flush_delay_ms,
+      max_buffer_size: settings.max_buffer_size,
+      max_cache_len: settings.max_cache_len,
+      max_output_len: settings.max_output_len,
+      inject_delay_ms: settings.inject_delay_ms,
+      win32_generic_hooks: settings.win32_generic_hooks,
+    };
+  }, [snap?.effective_host_settings, activeCodepage, settings]);
+
+  useEffect(() => {
+    setCodepageDraft(String(effectiveHost.codepage));
+    setDelayDraft(String(effectiveHost.flush_delay_ms));
+    setMaxBufDraft(String(effectiveHost.max_buffer_size));
+    setMaxCacheDraft(String(effectiveHost.max_cache_len));
+    setMaxOutputDraft(String(effectiveHost.max_output_len));
+    setInjectDelayDraft(String(effectiveHost.inject_delay_ms));
+  }, [
+    effectiveHost.codepage,
+    effectiveHost.flush_delay_ms,
+    effectiveHost.max_buffer_size,
+    effectiveHost.max_cache_len,
+    effectiveHost.max_output_len,
+    effectiveHost.inject_delay_ms,
+  ]);
   const analytics: HookAnalyticsSnapshot | null = useMemo(() => {
     if (analyticsOverride && (!effectiveGameKey || analyticsOverride.game_key === effectiveGameKey)) {
       return analyticsOverride;
@@ -421,10 +474,31 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   const isAttached = snap?.state === "attached";
   const isAttaching = snap?.state === "attaching";
 
-  const activeThread = useMemo(() => {
-    if (!snap?.selected_thread_id) return null;
-    return snap.threads.find((t) => t.id === snap.selected_thread_id) ?? null;
-  }, [snap?.selected_thread_id, snap?.threads]);
+  const selectedThreadIds = useMemo(() => {
+    if (Array.isArray(snap?.selected_thread_ids)) return snap.selected_thread_ids;
+    return snap?.selected_thread_id ? [snap.selected_thread_id] : [];
+  }, [snap?.selected_thread_ids, snap?.selected_thread_id]);
+
+  const selectedThreadIdSet = useMemo(() => new Set(selectedThreadIds), [selectedThreadIds]);
+
+  const selectedThreads = useMemo(() => {
+    if (!snap?.threads?.length || selectedThreadIdSet.size === 0) return [];
+    return snap.threads.filter((t) => selectedThreadIdSet.has(t.id));
+  }, [snap?.threads, selectedThreadIdSet]);
+
+  const hookCodeCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of snap?.threads ?? []) {
+      if (t.hook_code) counts.set(t.hook_code, (counts.get(t.hook_code) ?? 0) + 1);
+    }
+    return counts;
+  }, [snap?.threads]);
+
+  const activeThread = selectedThreads[0] ?? null;
+
+  const hasPerGameHostOverride =
+    Boolean(snap?.target_game_key) &&
+    (useCustomGameSettings || effectiveHost.codepage !== settings.codepage);
 
   const showAvWarning =
     isCorrupted ||
@@ -531,18 +605,88 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
     }
   }, [flash]);
 
-  const handleSelectThread = useCallback(
-    async (threadId: string) => {
+  const handleToggleThread = useCallback(
+    async (threadId: string, selected?: boolean) => {
       try {
-        const updated = await invoke<TextHookSnapshot>("texthook_select_thread_cmd", {
+        const updated = await invoke<TextHookSnapshot>("texthook_toggle_thread_cmd", {
           threadId,
+          selected: selected ?? null,
+          remember: rememberCode,
         });
         setSnap(updated);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [flash],
+    [rememberCode, flash],
+  );
+
+  const handleSelectAllHookCode = useCallback(
+    async (hookCode: string, hookName: string) => {
+      try {
+        const updated = await invoke<TextHookSnapshot>("texthook_select_all_hookcode_cmd", {
+          hookCode,
+          hookName: hookName || null,
+          remember: rememberCode,
+        });
+        setSnap(updated);
+        flash(tr("Selected all threads with matching hookcode"), 2.0);
+      } catch (err) {
+        flash(String(err), 3.0);
+      }
+    },
+    [rememberCode, flash, tr],
+  );
+
+  const handleToggleCustomGameSettings = useCallback(
+    async (useCustom: boolean) => {
+      try {
+        const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
+          useCustom,
+          hostSettings: useCustom ? effectiveHost : null,
+        });
+        setSnap(updated);
+      } catch (err) {
+        flash(String(err), 3.0);
+      }
+    },
+    [effectiveHost, flash],
+  );
+
+  const handleResetGameHookSettings = useCallback(async () => {
+    try {
+      const updated = await invoke<TextHookSnapshot>("texthook_reset_game_hook_settings_cmd");
+      setSnap(updated);
+      flash(tr("Reset per-game HOOK settings to global defaults"), 2.2);
+    } catch (err) {
+      flash(String(err), 3.0);
+    }
+  }, [flash, tr]);
+
+  const applyHostSettingPatch = useCallback(
+    async (patch: Partial<HookHostSettings>) => {
+      const nextHost: HookHostSettings = { ...effectiveHost, ...patch };
+      if (useCustomGameSettings && snap?.target_game_key) {
+        try {
+          const updated = await invoke<TextHookSnapshot>("texthook_update_game_hook_settings_cmd", {
+            useCustom: true,
+            hostSettings: nextHost,
+          });
+          setSnap(updated);
+          if (patch.codepage !== undefined && patch.codepage !== effectiveHost.codepage) {
+            flash(tr("Encoding updated — advance dialogue to refresh"), 2.2);
+          }
+        } catch (err) {
+          flash(String(err), 3.0);
+        }
+        return;
+      }
+      await saveSettings(patch);
+      if (patch.codepage !== undefined && patch.codepage !== effectiveHost.codepage) {
+        flash(tr("Encoding updated — advance dialogue to refresh"), 2.2);
+      }
+    },
+    [effectiveHost, useCustomGameSettings, snap?.target_game_key, saveSettings, flash, tr],
   );
 
   const handleInsertHookCode = useCallback(async () => {
@@ -897,9 +1041,11 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                 <span className="th-subbar-sep">•</span>
                 <span className="th-subbar-item">
                   <strong>{tr("Active thread")}:</strong>{" "}
-                  {activeThread
-                    ? `${activeThread.hook_name} (${activeThread.hook_code})`
-                    : tr("Select a dialogue thread below")}
+                  {selectedThreads.length > 1
+                    ? fmtTr(tr("%d threads selected"), selectedThreads.length)
+                    : activeThread
+                      ? `${activeThread.hook_name} (${activeThread.hook_code})`
+                      : tr("Select a dialogue thread below")}
                 </span>
                 <span className="th-subbar-sep">•</span>
                 <span className="th-subbar-item">
@@ -1247,7 +1393,14 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
             <div className="card texthook-threads-card">
               <div className="th-section-head">
                 <h3>{tr("Detected Text Threads")}</h3>
-                <span className="th-count-pill">{snap?.threads.length ?? 0}</span>
+                <div className="th-thread-head-pills">
+                  {selectedThreadIds.length > 0 && (
+                    <span className="th-count-pill th-count-pill-accent">
+                      {fmtTr(tr("%d selected"), selectedThreadIds.length)}
+                    </span>
+                  )}
+                  <span className="th-count-pill">{snap?.threads.length ?? 0}</span>
+                </div>
               </div>
 
               {!snap?.threads.length ? (
@@ -1257,26 +1410,61 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                     : tr("Attach to a running visual novel to view live text threads.")}
                 </div>
               ) : (
-                <div className="th-thread-list">
+                <div className="th-thread-list" role="list">
                   {snap.threads.map((t) => {
-                    const selected = t.id === snap.selected_thread_id;
+                    const selected = selectedThreadIdSet.has(t.id);
+                    const sharedCodeCount = hookCodeCounts.get(t.hook_code) ?? 0;
+                    const showCtx = t.ctx !== 0 || sharedCodeCount > 1;
+                    const showCtx2 = t.ctx2 !== 0;
+                    const isEmbed = Boolean(t.is_embed || t.hook_code?.startsWith("E"));
                     return (
-                      <button
+                      <div
                         key={t.id}
-                        type="button"
+                        role="listitem"
                         className="th-thread-row"
                         data-selected={selected ? "true" : "false"}
-                        onClick={() => void handleSelectThread(t.id)}
+                        onClick={() => void handleToggleThread(t.id)}
                       >
                         <div className="th-thread-meta">
+                          <input
+                            type="checkbox"
+                            className="th-thread-checkbox"
+                            checked={selected}
+                            aria-label={`${t.hook_name || "Hook"} ${t.hook_code} ctx 0x${(t.ctx ?? 0).toString(16).toUpperCase()}`}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => void handleToggleThread(t.id, e.target.checked)}
+                          />
                           <span className="th-thread-name">{t.hook_name || "Hook"}</span>
                           <span className="th-thread-code">{t.hook_code}</span>
-                          {selected && <span className="th-selected-tag">{tr("Selected")}</span>}
+                          {showCtx && (
+                            <span className="th-ctx-badge">
+                              ctx 0x{(t.ctx ?? 0).toString(16).toUpperCase()}
+                            </span>
+                          )}
+                          {showCtx2 && (
+                            <span className="th-ctx-badge">
+                              ctx2 0x{(t.ctx2 ?? 0).toString(16).toUpperCase()}
+                            </span>
+                          )}
+                          {isEmbed && <span className="th-embed-badge">{tr("Embed")}</span>}
+                          {t.hook_code && (
+                            <button
+                              type="button"
+                              className="th-select-same-btn"
+                              title={tr("Select all with same hookcode")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleSelectAllHookCode(t.hook_code, t.hook_name);
+                              }}
+                            >
+                              {tr("Select all with same hookcode")}
+                            </button>
+                          )}
                         </div>
                         <div className="th-thread-preview selectable-text">
                           {t.last_text || tr("(waiting for text…)")}
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -1287,7 +1475,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                 <input
                   type="text"
                   className="input th-hcode-input"
-                  placeholder={tr("Custom H-code (e.g. HSN-4@123456:game.exe)")}
+                  placeholder={tr("Custom hook code (H/B, E, R, or :JIT:, e.g. HSN-4@123456:game.exe)")}
                   value={hookCodeInput}
                   onChange={(e) => setHookCodeInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -1310,7 +1498,18 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                   checked={rememberCode}
                   onChange={(e) => setRememberCode(e.target.checked)}
                 />
-                <span>{tr("Remember hook code & selected thread for this game")}</span>
+                <span>{tr("Remember hook code & selected threads for this game")}</span>
+              </label>
+
+              <label className="th-remember-row">
+                <input
+                  type="checkbox"
+                  checked={settings.auto_select_matching_contexts}
+                  onChange={(e) =>
+                    void saveSettings({ auto_select_matching_contexts: e.target.checked })
+                  }
+                />
+                <span>{tr("Auto-select new contexts matching saved hookcodes")}</span>
               </label>
 
               {snap && snap.saved_hook_codes.length > 0 && (
@@ -1424,43 +1623,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                 </label>
 
                 <div className="th-field-row">
-                  <label className="th-field-label">{tr("Flush delay (ms)")}</label>
-                  <input
-                    type="number"
-                    className="input th-num-input"
-                    min={30}
-                    max={2000}
-                    step={20}
-                    value={delayDraft}
-                    onChange={(e) => setDelayDraft(Number(e.target.value) || 200)}
-                    onBlur={() =>
-                      void saveSettings({
-                        flush_delay_ms: Math.max(30, Math.min(2000, Math.round(delayDraft))),
-                      })
-                    }
-                  />
-                </div>
-
-                <div className="th-field-row">
-                  <label className="th-field-label">
-                    {snap?.target_game_key
-                      ? tr("Game text encoding")
-                      : tr("Default encoding")}
-                  </label>
-                  <select
-                    className="input th-select-input th-codepage-select"
-                    value={activeCodepage}
-                    onChange={(e) => void handleChangeCodepage(Number(e.target.value))}
-                  >
-                    {CODEPAGE_PRESETS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {tr(opt.key)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="th-field-row">
                   <label className="th-field-label">{tr("Pause/Resume hotkey")}</label>
                   <input
                     type="text"
@@ -1471,6 +1633,205 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                     onBlur={() => void saveSettings({ pause_hotkey: hotkeyDraft.trim() })}
                   />
                 </div>
+              </div>
+
+              {/* Collapsible Advanced HOOK Settings (collapsed by default) */}
+              <div className="th-advanced-box">
+                <button
+                  type="button"
+                  className="th-advanced-toggle"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                  <span className="th-advanced-chevron" data-open={advancedOpen ? "true" : "false"}>
+                    ▸
+                  </span>
+                  <span className="th-advanced-title">{tr("Advanced HOOK Settings")}</span>
+                  <span className="th-count-pill">CP {effectiveHost.codepage}</span>
+                  {useCustomGameSettings && (
+                    <span className="th-count-pill th-count-pill-accent">{tr("Per-game")}</span>
+                  )}
+                </button>
+
+                {advancedOpen && (
+                  <div className="th-advanced-body">
+                    <div className="th-advanced-scope-row">
+                      <label className="th-check-row">
+                        <input
+                          type="checkbox"
+                          checked={useCustomGameSettings}
+                          disabled={!snap?.target_game_key}
+                          onChange={(e) => void handleToggleCustomGameSettings(e.target.checked)}
+                        />
+                        <span>{tr("Use custom HOOK settings for this game")}</span>
+                      </label>
+                      <button
+                        type="button"
+                        className="btn th-reset-host-btn"
+                        disabled={!hasPerGameHostOverride}
+                        onClick={() => void handleResetGameHookSettings()}
+                      >
+                        {tr("Reset to Global Defaults")}
+                      </button>
+                    </div>
+
+                    <div className="th-field-row">
+                      <label className="th-field-label">{tr("Codepage")}</label>
+                      <div className="th-codepage-controls">
+                        <select
+                          className="input th-select-input th-codepage-select"
+                          value={
+                            CODEPAGE_PRESETS.some((p) => p.value === effectiveHost.codepage)
+                              ? String(effectiveHost.codepage)
+                              : "custom"
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === "custom") return;
+                            const cp = Number(val);
+                            setCodepageDraft(String(cp));
+                            if (!useCustomGameSettings && snap?.target_game_key) {
+                              void handleChangeCodepage(cp);
+                            } else {
+                              void applyHostSettingPatch({ codepage: cp });
+                            }
+                          }}
+                        >
+                          {CODEPAGE_PRESETS.map((opt) => (
+                            <option key={opt.value} value={String(opt.value)}>
+                              {tr(opt.key)}
+                            </option>
+                          ))}
+                          <option value="custom">{tr("Custom…")}</option>
+                        </select>
+                        <input
+                          type="number"
+                          className="input th-num-input th-cp-num-input"
+                          aria-label={tr("Custom codepage")}
+                          min={1}
+                          max={65535}
+                          value={codepageDraft}
+                          onChange={(e) => setCodepageDraft(e.target.value)}
+                          onBlur={() => {
+                            const parsed = Math.max(
+                              1,
+                              Math.min(65535, Math.round(Number(codepageDraft) || 932)),
+                            );
+                            setCodepageDraft(String(parsed));
+                            if (parsed !== effectiveHost.codepage) {
+                              if (!useCustomGameSettings && snap?.target_game_key) {
+                                void handleChangeCodepage(parsed);
+                              } else {
+                                void applyHostSettingPatch({ codepage: parsed });
+                              }
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="th-field-row">
+                      <label className="th-field-label">{tr("Flush delay (ms)")}</label>
+                      <input
+                        type="number"
+                        className="input th-num-input"
+                        min={0}
+                        max={10000}
+                        step={20}
+                        value={delayDraft}
+                        onChange={(e) => setDelayDraft(e.target.value)}
+                        onBlur={() => {
+                          const v = Math.max(0, Math.min(10000, Math.round(Number(delayDraft) || 0)));
+                          setDelayDraft(String(v));
+                          void applyHostSettingPatch({ flush_delay_ms: v });
+                        }}
+                      />
+                    </div>
+
+                    <div className="th-field-row">
+                      <label className="th-field-label">{tr("Max buffer size (chars)")}</label>
+                      <input
+                        type="number"
+                        className="input th-num-input"
+                        min={64}
+                        max={100000}
+                        step={100}
+                        value={maxBufDraft}
+                        onChange={(e) => setMaxBufDraft(e.target.value)}
+                        onBlur={() => {
+                          const v = Math.max(64, Math.min(100000, Math.round(Number(maxBufDraft) || 3000)));
+                          setMaxBufDraft(String(v));
+                          void applyHostSettingPatch({ max_buffer_size: v });
+                        }}
+                      />
+                    </div>
+
+                    <div className="th-field-row">
+                      <label className="th-field-label">{tr("Max cache length (chars)")}</label>
+                      <input
+                        type="number"
+                        className="input th-num-input"
+                        min={100}
+                        max={1000000}
+                        step={100}
+                        value={maxCacheDraft}
+                        onChange={(e) => setMaxCacheDraft(e.target.value)}
+                        onBlur={() => {
+                          const v = Math.max(100, Math.min(1000000, Math.round(Number(maxCacheDraft) || 1000)));
+                          setMaxCacheDraft(String(v));
+                          void applyHostSettingPatch({ max_cache_len: v });
+                        }}
+                      />
+                    </div>
+
+                    <div className="th-field-row">
+                      <label className="th-field-label">{tr("Max output length (chars, 0 = unlimited)")}</label>
+                      <input
+                        type="number"
+                        className="input th-num-input"
+                        min={0}
+                        max={100000}
+                        step={100}
+                        value={maxOutputDraft}
+                        onChange={(e) => setMaxOutputDraft(e.target.value)}
+                        onBlur={() => {
+                          const v = Math.max(0, Math.min(100000, Math.round(Number(maxOutputDraft) || 0)));
+                          setMaxOutputDraft(String(v));
+                          void applyHostSettingPatch({ max_output_len: v });
+                        }}
+                      />
+                    </div>
+
+                    <div className="th-field-row">
+                      <label className="th-field-label">{tr("Inject delay (ms)")}</label>
+                      <input
+                        type="number"
+                        className="input th-num-input"
+                        min={0}
+                        max={30000}
+                        step={100}
+                        value={injectDelayDraft}
+                        onChange={(e) => setInjectDelayDraft(e.target.value)}
+                        onBlur={() => {
+                          const v = Math.max(0, Math.min(30000, Math.round(Number(injectDelayDraft) || 0)));
+                          setInjectDelayDraft(String(v));
+                          void applyHostSettingPatch({ inject_delay_ms: v });
+                        }}
+                      />
+                    </div>
+
+                    <label className="th-check-row">
+                      <input
+                        type="checkbox"
+                        checked={effectiveHost.win32_generic_hooks}
+                        onChange={(e) =>
+                          void applyHostSettingPatch({ win32_generic_hooks: e.target.checked })
+                        }
+                      />
+                      <span>{tr("Win32 generic hooks (GDI / D3DX / String)")}</span>
+                    </label>
+                  </div>
+                )}
               </div>
 
               <div className="th-runtime-footer">

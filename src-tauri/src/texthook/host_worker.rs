@@ -13,7 +13,10 @@
 //! - Complete crash isolation from Hygger Presence's playtime & Discord RPC engine
 //! - Instant DLL unlock on detach/exit so runtime uninstall & re-download work without restart
 
-use crate::texthook::config::{normalize_codepage, ProcessArch};
+use crate::texthook::config::{
+    clamp_flush_delay_ms, normalize_codepage, HookHostSettings, ProcessArch,
+    DEFAULT_MAX_BUFFER_SIZE, DEFAULT_MAX_CACHE_LEN,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -28,17 +31,38 @@ pub struct LunaSettingsParams {
     pub filter_repetition: bool,
 }
 
-/// Build the deterministic `Luna_Settings` parameter tuple from Hygger Presence settings.
-/// Keeps LunaHost's internal flush fast (20..=60 ms) so our Rust per-thread coalescer
-/// controls the user-configured debounce delay while propagating the active `codepage`.
-pub fn build_luna_settings_params(flush_delay_ms: u64, codepage: u32) -> LunaSettingsParams {
+/// Build the deterministic `Luna_Settings` parameter tuple from full `HookHostSettings`.
+/// Caps LunaHost's internal `textthreaddelay` at `min(flush_delay_ms, 20)` so our Rust
+/// per-thread coalescer enforces the exact user-configured `flush_delay_ms` (`0..=10000`)
+/// without double-buffering, while forwarding `codepage`, `max_buffer_size`, and `max_cache_len`.
+pub fn build_luna_settings_params_from_host(host: HookHostSettings) -> LunaSettingsParams {
+    let h = host.normalized();
     LunaSettingsParams {
-        text_thread_delay: flush_delay_ms.clamp(20, 60) as i32,
-        default_codepage: normalize_codepage(codepage) as i32,
-        max_buffer_size: 3000,
-        max_history_size: 1_000_000,
+        text_thread_delay: h.flush_delay_ms.min(20) as i32,
+        default_codepage: h.codepage as i32,
+        max_buffer_size: h.max_buffer_size as i32,
+        max_history_size: h.max_cache_len as i32,
         filter_repetition: false,
     }
+}
+
+/// Convenience helper for building `Luna_Settings` parameters with default buffer/cache limits.
+pub fn build_luna_settings_params(flush_delay_ms: u64, codepage: u32) -> LunaSettingsParams {
+    build_luna_settings_params_from_host(HookHostSettings {
+        codepage: normalize_codepage(codepage),
+        flush_delay_ms: clamp_flush_delay_ms(flush_delay_ms),
+        max_buffer_size: DEFAULT_MAX_BUFFER_SIZE,
+        max_cache_len: DEFAULT_MAX_CACHE_LEN,
+        ..HookHostSettings::default()
+    })
+}
+
+fn default_cmd_max_buffer_size() -> usize {
+    DEFAULT_MAX_BUFFER_SIZE
+}
+
+fn default_cmd_max_cache_len() -> usize {
+    DEFAULT_MAX_CACHE_LEN
 }
 
 /// Commands sent from parent `TextHookService` -> child host worker over `stdin` (JSON lines).
@@ -50,6 +74,12 @@ pub enum HostCommand {
         arch: ProcessArch,
         codepage: u32,
         flush_delay_ms: u64,
+        #[serde(default = "default_cmd_max_buffer_size")]
+        max_buffer_size: usize,
+        #[serde(default = "default_cmd_max_cache_len")]
+        max_cache_len: usize,
+        #[serde(default)]
+        win32_generic_hooks: bool,
         custom_hook_codes: Vec<String>,
     },
     Detach {
@@ -60,9 +90,16 @@ pub enum HostCommand {
         pid: u32,
         hook_code: String,
     },
+    InsertPcHooks {
+        pid: u32,
+    },
     UpdateSettings {
         flush_delay_ms: u64,
         codepage: u32,
+        #[serde(default = "default_cmd_max_buffer_size")]
+        max_buffer_size: usize,
+        #[serde(default = "default_cmd_max_cache_len")]
+        max_cache_len: usize,
     },
     Shutdown,
 }
@@ -129,8 +166,14 @@ pub struct CThreadParam {
 
 #[cfg(windows)]
 mod win_host {
-    use super::{build_luna_settings_params, CThreadParam, HostCommand, HostEvent};
-    use crate::texthook::config::{route_binaries, ProcessArch, DEFAULT_CODEPAGE};
+    use super::{
+        build_luna_settings_params, build_luna_settings_params_from_host, CThreadParam,
+        HostCommand, HostEvent,
+    };
+    use crate::texthook::config::{
+        clamp_max_buffer_size, clamp_max_cache_len, route_binaries, HookHostSettings, ProcessArch,
+        DEFAULT_CODEPAGE,
+    };
     use std::collections::{HashMap, HashSet};
     use std::ffi::{c_char, c_int, c_void, CStr};
     use std::io::{self, BufRead, Write};
@@ -171,6 +214,7 @@ mod win_host {
     type LunaCheckIfNeedInjectFn = unsafe extern "C" fn(u32) -> bool;
     type LunaDetachProcessFn = unsafe extern "C" fn(u32);
     type LunaInsertHookCodeFn = unsafe extern "C" fn(u32, *const u16);
+    type LunaInsertPCHooksFn = unsafe extern "C" fn(u32, c_int);
     type LunaSettingsFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int, bool);
 
     struct LunaHostApi {
@@ -180,15 +224,43 @@ mod win_host {
         check_if_need_inject: LunaCheckIfNeedInjectFn,
         detach_process: LunaDetachProcessFn,
         insert_hook_code: LunaInsertHookCodeFn,
+        insert_pc_hooks: Option<LunaInsertPCHooksFn>,
         settings: LunaSettingsFn,
     }
 
     static STDOUT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static PENDING_HOOK_CODES: LazyLock<Mutex<HashMap<u32, Vec<String>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    static PENDING_WIN32_HOOKS: LazyLock<Mutex<HashSet<u32>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
     static CONNECTED_PIDS: LazyLock<Mutex<HashSet<u32>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
     static INSERT_HOOK_FN: LazyLock<Mutex<Option<usize>>> = LazyLock::new(|| Mutex::new(None));
+    static INSERT_PC_HOOKS_FN: LazyLock<Mutex<Option<usize>>> = LazyLock::new(|| Mutex::new(None));
+
+    fn invoke_insert_pc_hooks(pid: u32) {
+        let fn_addr = *INSERT_PC_HOOKS_FN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(addr) = fn_addr {
+            let insert_pc: LunaInsertPCHooksFn = unsafe { std::mem::transmute(addr) };
+            // Verified ABI in LunaHost64.dll & LunaTranslator:
+            // `Luna_InsertPCHooks(DWORD processId, int which)` with `0` (GDI/D3DX) and `1` (String).
+            unsafe {
+                insert_pc(pid, 0);
+                insert_pc(pid, 1);
+            }
+            emit_event(&HostEvent::HostInfo {
+                kind: 2,
+                message: format!("Inserted Win32 generic hooks (Luna_InsertPCHooks 0, 1) for PID {pid}"),
+            });
+        } else {
+            emit_event(&HostEvent::HostInfo {
+                kind: 0,
+                message: format!(
+                    "Warning: LunaHost64.dll does not export Luna_InsertPCHooks; skipping Win32 generic hooks for PID {pid}."
+                ),
+            });
+        }
+    }
 
     fn emit_event(ev: &HostEvent) {
         if let Ok(line) = serde_json::to_string(ev) {
@@ -251,6 +323,14 @@ mod win_host {
                 }
             }
         }
+        // Apply Win32 generic hooks (GDI / D3DX / String) when enabled for this game.
+        let want_win32 = PENDING_WIN32_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+        if want_win32 {
+            invoke_insert_pc_hooks(pid);
+        }
     }
 
     extern "C" fn cb_disconnect(pid: u32) {
@@ -259,6 +339,10 @@ mod win_host {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&pid);
         PENDING_HOOK_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+        PENDING_WIN32_HOOKS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&pid);
@@ -357,6 +441,11 @@ mod win_host {
         Ok(std::mem::transmute_copy(&ptr))
     }
 
+    unsafe fn load_opt_sym<T>(module: HMODULE, name: &'static [u8]) -> Option<T> {
+        let ptr = GetProcAddress(module, PCSTR(name.as_ptr()))?;
+        Some(std::mem::transmute_copy(&ptr))
+    }
+
     fn load_luna_host(dll_path: &Path) -> Result<LunaHostApi, (String, String)> {
         if !dll_path.exists() {
             return Err((
@@ -396,6 +485,7 @@ mod win_host {
                     .map_err(|m| ("dll_abi_mismatch".to_string(), m))?,
                 insert_hook_code: load_sym(module, b"Luna_InsertHookCode\0")
                     .map_err(|m| ("dll_abi_mismatch".to_string(), m))?,
+                insert_pc_hooks: load_opt_sym(module, b"Luna_InsertPCHooks\0"),
                 settings: load_sym(module, b"Luna_Settings\0")
                     .map_err(|m| ("dll_abi_mismatch".to_string(), m))?,
             }
@@ -508,6 +598,8 @@ mod win_host {
 
         *INSERT_HOOK_FN.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(api.insert_hook_code as usize);
+        *INSERT_PC_HOOKS_FN.lock().unwrap_or_else(|e| e.into_inner()) =
+            api.insert_pc_hooks.map(|f| f as usize);
 
         unsafe {
             (api.start)(
@@ -554,9 +646,19 @@ mod win_host {
                     arch,
                     codepage,
                     flush_delay_ms,
+                    max_buffer_size,
+                    max_cache_len,
+                    win32_generic_hooks,
                     custom_hook_codes,
                 } => {
-                    let params = build_luna_settings_params(flush_delay_ms, codepage);
+                    let params = build_luna_settings_params_from_host(HookHostSettings {
+                        codepage,
+                        flush_delay_ms,
+                        max_buffer_size: clamp_max_buffer_size(max_buffer_size),
+                        max_cache_len: clamp_max_cache_len(max_cache_len),
+                        win32_generic_hooks,
+                        ..HookHostSettings::default()
+                    });
                     unsafe {
                         (api.settings)(
                             params.text_thread_delay as c_int,
@@ -571,6 +673,12 @@ mod win_host {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(pid, custom_hook_codes);
+                    }
+                    if win32_generic_hooks {
+                        PENDING_WIN32_HOOKS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(pid);
                     }
                     unsafe {
                         (api.connect_process)(pid);
@@ -623,11 +731,33 @@ mod win_host {
                         (api.insert_hook_code)(pid, wide.as_ptr());
                     }
                 }
+                HostCommand::InsertPcHooks { pid } => {
+                    let connected = CONNECTED_PIDS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&pid);
+                    if connected {
+                        invoke_insert_pc_hooks(pid);
+                    } else {
+                        PENDING_WIN32_HOOKS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(pid);
+                    }
+                }
                 HostCommand::UpdateSettings {
                     flush_delay_ms,
                     codepage,
+                    max_buffer_size,
+                    max_cache_len,
                 } => {
-                    let params = build_luna_settings_params(flush_delay_ms, codepage);
+                    let params = build_luna_settings_params_from_host(HookHostSettings {
+                        codepage,
+                        flush_delay_ms,
+                        max_buffer_size: clamp_max_buffer_size(max_buffer_size),
+                        max_cache_len: clamp_max_cache_len(max_cache_len),
+                        ..HookHostSettings::default()
+                    });
                     unsafe {
                         (api.settings)(
                             params.text_thread_delay as c_int,

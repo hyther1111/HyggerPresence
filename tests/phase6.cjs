@@ -41,7 +41,7 @@ async function run() {
         return route.fulfill({ path: "dist" + (u.pathname === "/" ? "/index.html" : u.pathname) });
       return route.abort();
     });
-    await p.addInitScript(({ tables, profile, ratings, reading, tools }) => {
+    await p.addInitScript(({ tables, profile, ratings, reading, tools, hookParity }) => {
       let config = {
         theme: reading ? location.search.slice(1) || "dark" : "m3e_dark",
         language: "en",
@@ -104,11 +104,111 @@ async function run() {
         game_key: "v1", progress_mode: "chinese_chars_only", progress_mode_explicit: false,
         unique_chars_read: 12500, progress_percent: null, target_chars: null, cn_ratio: 0.5,
       };
-      const hook = {
-        settings: { enabled: true, codepage: 936, pause_hotkey: "", flush_delay_ms: 200 },
-        active_codepage: 936, analytics, install_status: { status: "installed", version: "1" },
-        threads: [], saved_hook_codes: [], state: "idle",
+      const defaultHost = {
+        codepage: 936,
+        flush_delay_ms: 200,
+        max_buffer_size: 3000,
+        max_cache_len: 1000,
+        max_output_len: 1000,
+        inject_delay_ms: 0,
+        win32_generic_hooks: false,
       };
+      const hook = {
+        settings: {
+          enabled: true,
+          auto_attach: true,
+          auto_copy: false,
+          auto_copy_lines: 1,
+          copy_paused: false,
+          pause_hotkey: "",
+          flush_delay_ms: 200,
+          dedup_repeated_chars: true,
+          merge_line_breaks: false,
+          remove_spaces: false,
+          drop_consecutive_duplicates: true,
+          codepage: 936,
+          count_skipped_in_progress: false,
+          max_buffer_size: 3000,
+          max_cache_len: 1000,
+          max_output_len: 1000,
+          inject_delay_ms: 0,
+          win32_generic_hooks: false,
+          auto_select_matching_contexts: false,
+        },
+        active_codepage: 936,
+        use_custom_hook_settings: false,
+        effective_host_settings: { ...defaultHost },
+        analytics,
+        install_status: { status: "installed", version: "1", installed_at: "", hook_dir: "" },
+        threads: [],
+        selected_thread_id: null,
+        selected_thread_ids: [],
+        selected_handles: [],
+        selected_thread_sig: null,
+        saved_selected_threads: [],
+        saved_hook_codes: [],
+        state: "idle",
+        target_game_key: "",
+        target_game_title: "",
+        target_exe_lower: "",
+        target_vndb_id: "",
+      };
+      if (hookParity) {
+        hook.state = "attached";
+        hook.attached_pid = 4242;
+        hook.target_arch = "x86";
+        hook.target_arch_label = "32-bit";
+        hook.target_game_key = "v1";
+        hook.target_game_title = "D.C.II";
+        hook.active_codepage = 932;
+        hook.settings.codepage = 932;
+        hook.effective_host_settings = { ...defaultHost, codepage: 932 };
+        hook.saved_hook_codes = ["EDNHS8@1CC90:DC2TYC.exe", "HSN-4@401000:DC2TYC.exe"];
+        hook.threads = [
+          {
+            handle: 1,
+            id: "4242:1cc90:1111:0",
+            pid: 4242,
+            addr: 0x1cc90,
+            ctx: 0x1111,
+            ctx2: 0,
+            hook_code: "EDNHS8@1CC90:DC2TYC.exe",
+            hook_name: "Circus1_2",
+            is_embed: true,
+            signature: "Circus1_2|EDNHS8@1CC90:DC2TYC.exe|1111|0",
+            last_text: "「おはよう、義之くん！」",
+            line_count: 3,
+          },
+          {
+            handle: 2,
+            id: "4242:1cc90:2222:2",
+            pid: 4242,
+            addr: 0x1cc90,
+            ctx: 0x2222,
+            ctx2: 2,
+            hook_code: "EDNHS8@1CC90:DC2TYC.exe",
+            hook_name: "Circus1_2",
+            is_embed: true,
+            signature: "Circus1_2|EDNHS8@1CC90:DC2TYC.exe|2222|2",
+            last_text: "「うん、おはよう朝倉！」",
+            line_count: 2,
+          },
+          {
+            handle: 3,
+            id: "4242:401000:0:0",
+            pid: 4242,
+            addr: 0x401000,
+            ctx: 0,
+            ctx2: 0,
+            hook_code: "HSN-4@401000:DC2TYC.exe",
+            hook_name: "TextOutA",
+            is_embed: false,
+            signature: "TextOutA|HSN-4@401000:DC2TYC.exe|0|0",
+            last_text: "Menu",
+            line_count: 1,
+          },
+        ];
+      }
       window.hookState = (patch, enabled = true) => {
         Object.assign(analytics, patch);
         hook.settings.enabled = enabled;
@@ -144,6 +244,85 @@ async function run() {
           if (cmd === "plugin:event|unlisten") listeners[args.event]?.delete(args.eventId);
           if (!tools && cmd === "wordcount_get_status") return {installed:false, version:null, supported_engines_count:0};
           if (cmd === "texthook_refresh_status_cmd") return structuredClone(hook.install_status);
+          if (hookParity) {
+            if (cmd === "texthook_state_cmd") return structuredClone(hook);
+            if (cmd === "texthook_logs_cmd") return [];
+            if (cmd === "texthook_history_page_cmd") {
+              return { game_key: "v1", entries: [], file_size_bytes: 0, total_lines: 0, total_lines_exact: true, has_more: false, next_before_offset: 0 };
+            }
+            if (cmd === "texthook_update_settings_cmd") {
+              hook.settings = { ...hook.settings, ...args.settings };
+              if (!hook.use_custom_hook_settings) {
+                hook.effective_host_settings = {
+                  codepage: hook.settings.codepage,
+                  flush_delay_ms: hook.settings.flush_delay_ms,
+                  max_buffer_size: hook.settings.max_buffer_size,
+                  max_cache_len: hook.settings.max_cache_len,
+                  max_output_len: hook.settings.max_output_len,
+                  inject_delay_ms: hook.settings.inject_delay_ms,
+                  win32_generic_hooks: hook.settings.win32_generic_hooks,
+                };
+                hook.active_codepage = hook.settings.codepage;
+              }
+              return structuredClone(hook);
+            }
+            if (cmd === "texthook_toggle_thread_cmd") {
+              const set = new Set(hook.selected_thread_ids);
+              const want = args.selected === null || args.selected === undefined ? !set.has(args.threadId) : Boolean(args.selected);
+              if (want) set.add(args.threadId); else set.delete(args.threadId);
+              hook.selected_thread_ids = hook.threads.filter((t) => set.has(t.id)).map((t) => t.id);
+              hook.selected_handles = hook.threads.filter((t) => set.has(t.id)).map((t) => t.handle);
+              hook.selected_thread_id = hook.selected_thread_ids[0] ?? null;
+              return structuredClone(hook);
+            }
+            if (cmd === "texthook_select_all_hookcode_cmd") {
+              const set = new Set(hook.selected_thread_ids);
+              for (const t of hook.threads) {
+                if (t.hook_code === args.hookCode) set.add(t.id);
+              }
+              hook.selected_thread_ids = hook.threads.filter((t) => set.has(t.id)).map((t) => t.id);
+              hook.selected_handles = hook.threads.filter((t) => set.has(t.id)).map((t) => t.handle);
+              hook.selected_thread_id = hook.selected_thread_ids[0] ?? null;
+              return structuredClone(hook);
+            }
+            if (cmd === "texthook_update_game_hook_settings_cmd") {
+              hook.use_custom_hook_settings = Boolean(args.useCustom);
+              if (args.useCustom && args.hostSettings) {
+                hook.effective_host_settings = { ...hook.effective_host_settings, ...args.hostSettings };
+                hook.active_codepage = hook.effective_host_settings.codepage;
+              } else if (!args.useCustom) {
+                hook.effective_host_settings = {
+                  codepage: hook.settings.codepage,
+                  flush_delay_ms: hook.settings.flush_delay_ms,
+                  max_buffer_size: hook.settings.max_buffer_size,
+                  max_cache_len: hook.settings.max_cache_len,
+                  max_output_len: hook.settings.max_output_len,
+                  inject_delay_ms: hook.settings.inject_delay_ms,
+                  win32_generic_hooks: hook.settings.win32_generic_hooks,
+                };
+                hook.active_codepage = hook.settings.codepage;
+              }
+              return structuredClone(hook);
+            }
+            if (cmd === "texthook_reset_game_hook_settings_cmd") {
+              hook.use_custom_hook_settings = false;
+              hook.effective_host_settings = {
+                codepage: hook.settings.codepage,
+                flush_delay_ms: hook.settings.flush_delay_ms,
+                max_buffer_size: hook.settings.max_buffer_size,
+                max_cache_len: hook.settings.max_cache_len,
+                max_output_len: hook.settings.max_output_len,
+                inject_delay_ms: hook.settings.inject_delay_ms,
+                win32_generic_hooks: hook.settings.win32_generic_hooks,
+              };
+              hook.active_codepage = hook.settings.codepage;
+              return structuredClone(hook);
+            }
+            if (cmd === "texthook_remove_hook_code_cmd") {
+              hook.saved_hook_codes = hook.saved_hook_codes.filter((c) => c !== args.hookCode);
+              return structuredClone(hook);
+            }
+          }
           if (tools) {
             if (auto && cmd === "updater_check_cmd")
               return {status:"ok",version:"3.0.0",is_newer:true,outcome:"game"};
@@ -261,7 +440,7 @@ async function run() {
           );
         },
       };
-    }, { tables: locales, tools: !!process.env.HYGGER_TOOLS_TEST, profile: !!benchmark, reading: !!process.env.HYGGER_READING_TEST, ratings: !!process.env.HYGGER_RATINGS_TEST });
+    }, { tables: locales, tools: !!process.env.HYGGER_TOOLS_TEST, profile: !!benchmark, reading: !!process.env.HYGGER_READING_TEST, ratings: !!process.env.HYGGER_RATINGS_TEST, hookParity: !!process.env.HYGGER_HOOK_PARITY_TEST });
     await p.goto("http://localhost/");
     const el = (s) => p.locator(s),
       nav = (i) => el(".btn-nav").nth(i).click(),
@@ -279,6 +458,71 @@ async function run() {
       assert.equal(errors.length, 0, errors.join("\n"));
     };
     await el(".library-table tbody tr").first().waitFor();
+    if (process.env.HYGGER_HOOK_PARITY_TEST) {
+      await nav(4);
+      await el(".th-thread-row").first().waitFor();
+      assert.equal(await el(".th-thread-row").count(), 3);
+      assert.equal(await el(".th-embed-badge").count(), 2);
+      await el(".th-ctx-badge").filter({ hasText: "ctx 0x1111" }).waitFor();
+      await el(".th-ctx-badge").filter({ hasText: "ctx 0x2222" }).waitFor();
+      await el(".th-ctx-badge").filter({ hasText: "ctx2 0x2" }).waitFor();
+
+      // Checkbox multi-select across two threads sharing the same hookcode
+      const checkboxes = el(".th-thread-checkbox");
+      await checkboxes.nth(0).check();
+      await el(".texthook-threads-card").getByText("1 selected", { exact: true }).waitFor();
+      await checkboxes.nth(1).check();
+      await el(".texthook-threads-card").getByText("2 selected", { exact: true }).waitFor();
+      await el(".texthook-subbar").getByText("2 threads selected").waitFor();
+      assert.ok(await checkboxes.nth(0).isChecked());
+      assert.ok(await checkboxes.nth(1).isChecked());
+
+      // Uncheck second, then click "Select all with same hookcode"
+      await checkboxes.nth(1).uncheck();
+      await el(".texthook-threads-card").getByText("1 selected", { exact: true }).waitFor();
+      await el(".th-select-same-btn").first().click();
+      await el(".texthook-threads-card").getByText("2 selected", { exact: true }).waitFor();
+      assert.equal((await calls("texthook_select_all_hookcode_cmd")).at(-1).hookCode, "EDNHS8@1CC90:DC2TYC.exe");
+
+      // Multiple saved custom hook codes visible & removable
+      assert.equal(await el(".th-code-chip").count(), 2);
+      await el(".th-code-chip-x").nth(1).click();
+      assert.equal(await el(".th-code-chip").count(), 1);
+
+      // Toggle auto-select new matching contexts
+      await p.getByRole("checkbox", { name: "Auto-select new contexts matching saved hookcodes" }).check();
+      assert.equal((await calls("texthook_update_settings_cmd")).at(-1).settings.auto_select_matching_contexts, true);
+
+      // Advanced HOOK Settings MUST be collapsed by default
+      const advToggle = el(".th-advanced-toggle");
+      assert.equal(await advToggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await el(".th-advanced-body").count(), 0);
+
+      // Expand Advanced HOOK Settings and test per-game override + Win32 generic hooks + Reset
+      await advToggle.click();
+      assert.equal(await advToggle.getAttribute("aria-expanded"), "true");
+      await el(".th-advanced-body").waitFor();
+
+      const customToggle = p.getByRole("checkbox", { name: "Use custom HOOK settings for this game" });
+      assert.ok(!(await customToggle.isChecked()));
+      await customToggle.check();
+      assert.ok(await customToggle.isChecked());
+      await advToggle.getByText("Per-game", { exact: true }).waitFor();
+      assert.equal((await calls("texthook_update_game_hook_settings_cmd")).at(-1).useCustom, true);
+
+      const win32Toggle = p.getByRole("checkbox", { name: "Win32 generic hooks (GDI / D3DX / String)" });
+      await win32Toggle.check();
+      assert.equal((await calls("texthook_update_game_hook_settings_cmd")).at(-1).hostSettings.win32_generic_hooks, true);
+
+      await click("Reset to Global Defaults");
+      assert.equal((await calls("texthook_reset_game_hook_settings_cmd")).length, 1);
+      assert.ok(!(await customToggle.isChecked()));
+      assert.equal(await advToggle.getByText("Per-game", { exact: true }).count(), 0);
+
+      await check("hook parity");
+      console.log("PASS multi-thread selection, hex/Embed badges, saved codes, and per-game Advanced HOOK Settings");
+      return;
+    }
     if (process.env.HYGGER_TOOLS_TEST) {
       const badge = n => el(".tool-count").filter({ hasText: String(n) }).waitFor({timeout: 8000});
       const card = key => el('[data-component="' + key + '"]');

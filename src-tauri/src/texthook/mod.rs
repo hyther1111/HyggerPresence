@@ -28,13 +28,14 @@ use crate::stats::StatsStore;
 use crate::texthook::clipboard::copy_text_to_clipboard;
 use crate::texthook::config::{
     detect_process_arch, load_profiles_from, normalize_auto_copy_lines, normalize_codepage,
-    profiles_file, save_profiles_to, GameHookProfile, ProcessArch, TextHookSettings,
+    profiles_file, save_profiles_to, GameHookProfile, HookHostSettings, ProcessArch,
+    SavedThreadMatcher, TextHookSettings,
 };
 use crate::texthook::history::{
     append_history_line, clear_history_file, default_history_dir, export_history_to_txt,
-    extend_history_line, PersistedHistoryEntry,
-    format_last_n_from_file, history_file_in, new_session_id, read_history_page_from_file,
-    safe_game_id, BurstGuard, HistoryAppendEvent, HistoryPage, DEFAULT_HISTORY_PAGE_LIMIT,
+    extend_history_line, format_last_n_from_file, history_file_in, new_session_id,
+    read_history_page_from_file, safe_game_id, BurstGuard, HistoryAppendEvent, HistoryPage,
+    PersistedHistoryEntry, DEFAULT_HISTORY_PAGE_LIMIT,
 };
 use crate::texthook::host_worker::{HostCommand, HostEvent};
 use crate::texthook::installer::{
@@ -43,8 +44,8 @@ use crate::texthook::installer::{
 };
 use crate::texthook::jiten::JitenLookupResult;
 use crate::texthook::pipeline::{
-    clean_text_line, LineAction, LineDeduplicator, ThreadCoalescer, ThreadKey,
-    ThreadSignature,
+    clean_text_line, exceeds_max_output_len, pre_cleanup_hard_cap, truncate_tail_chars, LineAction,
+    LineDeduplicator, ThreadCoalescer, ThreadKey, ThreadSignature,
 };
 use crate::texthook::stats::{
     clamp_cn_ratio, HookAnalyticsSnapshot, HookLogBuffer, HookLogEntry, ProgressMode,
@@ -52,7 +53,7 @@ use crate::texthook::stats::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -61,17 +62,50 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const RECENT_TAIL_CACHE_CAP: usize = 20;
-const MAX_THREAD_PREVIEW_CHARS: usize = 400;
 const ANALYTICS_DB_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 const ANALYTICS_UI_EMIT_INTERVAL: Duration = Duration::from_secs(1);
 
-fn truncate_preview(text: &str) -> String {
-    if text.chars().count() <= MAX_THREAD_PREVIEW_CHARS {
-        text.to_string()
-    } else {
-        let mut s: String = text.chars().take(MAX_THREAD_PREVIEW_CHARS).collect();
-        s.push('…');
-        s
+/// Cancellable generation gate for `inject_delay_ms` during auto-attach.
+/// Invalidated immediately if the game exits, PID changes, or the user detaches manually.
+#[derive(Debug, Default)]
+pub struct InjectDelayGate {
+    generation: u64,
+    pending: Option<(u64, u32, String)>,
+}
+
+impl InjectDelayGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin(&mut self, pid: u32, game_key: String) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.pending = Some((self.generation, pid, game_key));
+        self.generation
+    }
+
+    pub fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.pending = None;
+    }
+
+    pub fn is_valid(&self, generation: u64, pid: u32, game_key: &str) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(g, p, k)| *g == generation && *p == pid && k == game_key)
+    }
+
+    pub fn finish(&mut self, generation: u64, pid: u32, game_key: &str) -> bool {
+        if self.is_valid(generation, pid, game_key) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pending_pid(&self) -> Option<u32> {
+        self.pending.as_ref().map(|(_, p, _)| *p)
     }
 }
 
@@ -93,6 +127,7 @@ pub fn build_auto_copy_payload(recent_tail: &VecDeque<String>, count: usize) -> 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookThreadInfo {
+    pub handle: u64,
     pub id: String,
     pub pid: u32,
     pub addr: u64,
@@ -100,6 +135,7 @@ pub struct HookThreadInfo {
     pub ctx2: u64,
     pub hook_code: String,
     pub hook_name: String,
+    pub is_embed: bool,
     pub signature: String,
     pub last_text: String,
     #[serde(skip)]
@@ -122,9 +158,14 @@ pub struct TextHookSnapshot {
     pub target_vndb_id: String,
     pub threads: Vec<HookThreadInfo>,
     pub selected_thread_id: Option<String>,
+    pub selected_thread_ids: Vec<String>,
+    pub selected_handles: Vec<u64>,
     pub selected_thread_sig: Option<String>,
+    pub saved_selected_threads: Vec<SavedThreadMatcher>,
     pub saved_hook_codes: Vec<String>,
     pub active_codepage: u32,
+    pub use_custom_hook_settings: bool,
+    pub effective_host_settings: HookHostSettings,
     pub current_session_id: String,
     pub burst_throttled: bool,
     pub history_file_size_bytes: u64,
@@ -229,10 +270,11 @@ struct InnerState {
     target_exe_lower: String,
     target_vndb_id: String,
     saved_profile: GameHookProfile,
+    next_thread_handle: u64,
     threads: HashMap<ThreadKey, HookThreadInfo>,
     thread_order: Vec<ThreadKey>,
-    selected_thread: Option<ThreadKey>,
-    manually_selected: bool,
+    selected_threads: HashSet<ThreadKey>,
+    deselected_by_user: HashSet<ThreadKey>,
     coalescer: ThreadCoalescer,
     deduplicator: LineDeduplicator,
     last_persisted: Option<PersistedHistoryEntry>,
@@ -252,11 +294,13 @@ struct InnerState {
     error_code: String,
     auto_attached_key: Option<String>,
     last_auto_attempt_pid: Option<u32>,
+    inject_delay_gate: InjectDelayGate,
     epoch: Instant,
 }
 
 impl InnerState {
     fn new(hook_dir: &PathBuf, settings: TextHookSettings) -> Self {
+        let settings = settings.normalized();
         let now = Instant::now();
         let default_cp = settings.codepage;
         Self {
@@ -272,10 +316,11 @@ impl InnerState {
             target_exe_lower: String::new(),
             target_vndb_id: String::new(),
             saved_profile: GameHookProfile::default(),
+            next_thread_handle: 1,
             threads: HashMap::new(),
             thread_order: Vec::new(),
-            selected_thread: None,
-            manually_selected: false,
+            selected_threads: HashSet::new(),
+            deselected_by_user: HashSet::new(),
             coalescer: ThreadCoalescer::new(),
             deduplicator: LineDeduplicator::new(),
             last_persisted: None,
@@ -295,6 +340,7 @@ impl InnerState {
             error_code: String::new(),
             auto_attached_key: None,
             last_auto_attempt_pid: None,
+            inject_delay_gate: InjectDelayGate::new(),
             epoch: now,
         }
     }
@@ -322,8 +368,12 @@ impl InnerState {
         false
     }
 
+    fn effective_host_settings(&self) -> HookHostSettings {
+        self.saved_profile.effective_host_settings(&self.settings)
+    }
+
     fn effective_codepage(&self) -> u32 {
-        normalize_codepage(self.saved_profile.codepage.unwrap_or(self.settings.codepage))
+        self.effective_host_settings().codepage
     }
 
     fn push_recent_tail(&mut self, line: String) {
@@ -333,23 +383,108 @@ impl InnerState {
         self.recent_tail.push_back(line);
     }
 
-    fn consider_saved_thread(&mut self, key: ThreadKey, sig: &ThreadSignature) {
-        let Some(saved) = self.saved_profile.selected_thread_sig.as_deref() else {
-            return;
+    fn register_thread(
+        &mut self,
+        key: ThreadKey,
+        hook_name: String,
+        hook_code: String,
+    ) -> bool {
+        if self.threads.contains_key(&key) {
+            return false;
+        }
+        let handle = self.next_thread_handle;
+        self.next_thread_handle = self.next_thread_handle.saturating_add(1);
+        let sig = ThreadSignature::new(&hook_name, &hook_code, key.ctx, key.ctx2);
+        let is_embed = hook_code.starts_with('E');
+        let info = HookThreadInfo {
+            handle,
+            id: key.id_string(),
+            pid: key.pid,
+            addr: key.addr,
+            ctx: key.ctx,
+            ctx2: key.ctx2,
+            hook_code: hook_code.clone(),
+            hook_name: hook_name.clone(),
+            is_embed,
+            signature: sig.canonical(),
+            last_text: String::new(),
+            raw_preview: Arc::default(),
+            line_count: 0,
         };
-        if self.manually_selected {
+        self.thread_order.push(key);
+        self.threads.insert(key, info);
+        self.consider_saved_thread(key, &hook_name, &hook_code, key.ctx, key.ctx2);
+        true
+    }
+
+    fn consider_saved_thread(
+        &mut self,
+        key: ThreadKey,
+        hook_name: &str,
+        hook_code: &str,
+        ctx: u64,
+        ctx2: u64,
+    ) {
+        if self.deselected_by_user.contains(&key) {
             return;
         }
-        let Some(candidate) = sig.selection_rank(saved) else {
-            return;
-        };
-        let current = self.selected_thread.and_then(|k| self.threads.get(&k))
-            .and_then(|info| ThreadSignature::new(
-                &info.hook_name, &info.hook_code, info.ctx, info.ctx2,
-            ).selection_rank(saved));
-        if current.is_none_or(|rank| candidate > rank) {
-            self.selected_thread = Some(key);
-            self.deduplicator.reset_stream();
+        if self.saved_profile.matches_thread(
+            hook_name,
+            hook_code,
+            ctx,
+            ctx2,
+            self.settings.auto_select_matching_contexts,
+        ) {
+            self.selected_threads.insert(key);
+        }
+    }
+
+    fn sync_saved_threads_from_selection(&mut self) {
+        // Keep any existing `match_any_ctx: true` rule if at least one selected live thread still
+        // matches that `(hookname, hookcode)` pair.
+        let mut next_matchers: Vec<SavedThreadMatcher> = Vec::new();
+        let selected_infos: Vec<HookThreadInfo> = self
+            .thread_order
+            .iter()
+            .filter(|k| self.selected_threads.contains(k))
+            .filter_map(|k| self.threads.get(k).cloned())
+            .collect();
+
+        for existing in &self.saved_profile.selected_threads {
+            if existing.match_any_ctx
+                && selected_infos.iter().any(|info| {
+                    existing.matches(&info.hook_name, &info.hook_code, info.ctx, info.ctx2, false)
+                })
+            {
+                next_matchers.push(existing.clone());
+            }
+        }
+
+        for info in &selected_infos {
+            let covered = next_matchers.iter().any(|m| {
+                m.matches(&info.hook_name, &info.hook_code, info.ctx, info.ctx2, false)
+            });
+            if !covered {
+                next_matchers.push(SavedThreadMatcher {
+                    hookname: info.hook_name.clone(),
+                    hookcode: info.hook_code.clone(),
+                    ctx: info.ctx,
+                    ctx2: info.ctx2,
+                    match_any_ctx: false,
+                });
+            }
+        }
+
+        self.saved_profile.selected_threads = next_matchers;
+        self.saved_profile.selected_thread_sig = selected_infos.first().map(|i| i.signature.clone());
+    }
+
+    fn retruncate_thread_previews(&mut self, max_cache_len: usize) {
+        for info in self.threads.values_mut() {
+            let capped_last = truncate_tail_chars(&info.last_text, max_cache_len);
+            info.last_text = capped_last;
+            let capped_raw = truncate_tail_chars(&info.raw_preview, max_cache_len);
+            info.raw_preview = capped_raw.into();
         }
     }
 
@@ -396,13 +531,29 @@ impl InnerState {
             .filter_map(|k| self.threads.get(k).cloned())
             .collect();
 
-        let selected_thread_id = self.selected_thread.map(|k| k.id_string());
-        let selected_thread_sig = self
-            .selected_thread
-            .and_then(|k| self.threads.get(&k))
+        let selected_infos: Vec<&HookThreadInfo> = threads
+            .iter()
+            .filter(|info| {
+                let key = ThreadKey {
+                    pid: info.pid,
+                    addr: info.addr,
+                    ctx: info.ctx,
+                    ctx2: info.ctx2,
+                };
+                self.selected_threads.contains(&key)
+            })
+            .collect();
+
+        let selected_thread_ids: Vec<String> =
+            selected_infos.iter().map(|t| t.id.clone()).collect();
+        let selected_handles: Vec<u64> = selected_infos.iter().map(|t| t.handle).collect();
+        let selected_thread_id = selected_thread_ids.first().cloned();
+        let selected_thread_sig = selected_infos
+            .first()
             .map(|t| t.signature.clone())
             .or_else(|| self.saved_profile.selected_thread_sig.clone());
 
+        let effective_host = self.effective_host_settings();
         let now_ms = self.now_ms();
         TextHookSnapshot {
             install_status: self.install_status.clone(),
@@ -421,9 +572,14 @@ impl InnerState {
             target_vndb_id: self.target_vndb_id.clone(),
             threads,
             selected_thread_id,
+            selected_thread_ids,
+            selected_handles,
             selected_thread_sig,
+            saved_selected_threads: self.saved_profile.selected_threads.clone(),
             saved_hook_codes: self.saved_profile.custom_hook_codes.clone(),
-            active_codepage: self.effective_codepage(),
+            active_codepage: effective_host.codepage,
+            use_custom_hook_settings: self.saved_profile.use_custom_hook_settings,
+            effective_host_settings: effective_host,
             current_session_id: self.current_session_id.clone(),
             burst_throttled: self.burst_guard.is_throttled(now_ms),
             history_file_size_bytes: self.history_file_size_bytes,
@@ -960,47 +1116,79 @@ impl TextHookService {
         status
     }
 
-    pub fn update_settings(&self, mut next: TextHookSettings) -> TextHookSnapshot {
-        next.auto_copy_lines = normalize_auto_copy_lines(next.auto_copy_lines);
-        next.codepage = normalize_codepage(next.codepage);
+    pub fn update_settings(&self, next: TextHookSettings) -> TextHookSnapshot {
+        let next = next.normalized();
 
         let should_detach;
-        let worker_update: Option<(u64, u32)>;
+        let worker_update: Option<HookHostSettings>;
+        let insert_pc_hooks_pid: Option<u32>;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_effective_cp = st.effective_codepage();
-            let prev_delay = st.settings.flush_delay_ms;
+            let prev_host = st.effective_host_settings();
             should_detach = !next.enabled && st.attached_pid.is_some();
             let reformat = st.settings.dedup_repeated_chars != next.dedup_repeated_chars
                 || st.settings.merge_line_breaks != next.merge_line_breaks
                 || st.settings.remove_spaces != next.remove_spaces;
+            let auto_select_turned_on =
+                !st.settings.auto_select_matching_contexts && next.auto_select_matching_contexts;
             st.settings = next.clone();
-            let next_effective_cp = st.effective_codepage();
-            if next_effective_cp != prev_effective_cp {
+            let next_host = st.effective_host_settings();
+
+            if auto_select_turned_on {
+                let keys: Vec<(ThreadKey, String, String)> = st
+                    .thread_order
+                    .iter()
+                    .filter_map(|k| {
+                        st.threads
+                            .get(k)
+                            .map(|info| (*k, info.hook_name.clone(), info.hook_code.clone()))
+                    })
+                    .collect();
+                for (key, hn, hc) in keys {
+                    st.consider_saved_thread(key, &hn, &hc, key.ctx, key.ctx2);
+                }
+            }
+
+            if next_host.codepage != prev_host.codepage {
                 st.clear_thread_previews();
             } else if reformat {
-                let cfg = next.pipeline_config();
-                let selected = st.selected_thread;
+                let cfg = st.settings.pipeline_config_with_host(next_host);
+                let selected = st.selected_threads.clone();
                 let mut current = None;
                 for (key, info) in &mut st.threads {
                     let text = clean_text_line(&info.raw_preview, &cfg);
-                    info.last_text = truncate_preview(&text);
-                    if Some(*key) == selected {
+                    info.last_text = truncate_tail_chars(&text, next_host.max_cache_len);
+                    if selected.contains(key) {
                         current = Some(text);
                     }
                 }
                 if let Some(text) = current {
                     st.deduplicator.reformat_preview(text);
                 }
+            } else if next_host.max_cache_len < prev_host.max_cache_len {
+                st.retruncate_thread_previews(next_host.max_cache_len);
             }
-            worker_update = if next.enabled
-                && st.attached_pid.is_some()
-                && (prev_delay != next.flush_delay_ms || prev_effective_cp != next_effective_cp)
-            {
-                Some((next.flush_delay_ms, next_effective_cp))
+
+            let host_params_changed = prev_host.flush_delay_ms != next_host.flush_delay_ms
+                || prev_host.codepage != next_host.codepage
+                || prev_host.max_buffer_size != next_host.max_buffer_size
+                || prev_host.max_cache_len != next_host.max_cache_len;
+            worker_update = if next.enabled && st.attached_pid.is_some() && host_params_changed {
+                Some(next_host)
             } else {
                 None
             };
+            insert_pc_hooks_pid = if next.enabled
+                && !prev_host.win32_generic_hooks
+                && next_host.win32_generic_hooks
+            {
+                st.attached_pid
+            } else {
+                None
+            };
+            if !next.enabled || !next.auto_attach {
+                st.inject_delay_gate.cancel();
+            }
             if !next.enabled {
                 st.auto_attached_key = None;
                 st.last_auto_attempt_pid = None;
@@ -1008,11 +1196,18 @@ impl TextHookService {
         }
         if should_detach {
             self.detach();
-        } else if let Some((flush_delay_ms, codepage)) = worker_update {
-            self.send_worker_command(&HostCommand::UpdateSettings {
-                flush_delay_ms,
-                codepage,
-            });
+        } else {
+            if let Some(host) = worker_update {
+                self.send_worker_command(&HostCommand::UpdateSettings {
+                    flush_delay_ms: host.flush_delay_ms,
+                    codepage: host.codepage,
+                    max_buffer_size: host.max_buffer_size,
+                    max_cache_len: host.max_cache_len,
+                });
+            }
+            if let Some(pid) = insert_pc_hooks_pid {
+                self.send_worker_command(&HostCommand::InsertPcHooks { pid });
+            }
         }
         self.notify_state();
         self.snapshot()
@@ -1027,7 +1222,17 @@ impl TextHookService {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let has_game = !st.target_game_key.is_empty();
             let save_args = if has_game {
-                st.saved_profile.codepage = Some(cp);
+                if st.saved_profile.use_custom_hook_settings {
+                    let mut hs = st
+                        .saved_profile
+                        .host_settings
+                        .unwrap_or_else(|| st.effective_host_settings());
+                    hs.codepage = cp;
+                    st.saved_profile.host_settings = Some(hs.normalized());
+                    st.saved_profile.codepage = None;
+                } else {
+                    st.saved_profile.codepage = Some(cp);
+                }
                 Some((
                     st.target_game_key.clone(),
                     st.target_exe_lower.clone(),
@@ -1042,8 +1247,9 @@ impl TextHookService {
             if st.analytics.row.progress_mode_explicit == Some(false) {
                 st.analytics.row.progress_mode = ProgressMode::default_for_codepage(cp);
             }
+            let effective = st.effective_host_settings();
             let wu = if st.attached_pid.is_some() {
-                Some((st.settings.flush_delay_ms, cp))
+                Some(effective)
             } else {
                 None
             };
@@ -1053,15 +1259,115 @@ impl TextHookService {
         if let Some((k, exe, vndb, prof)) = save_profile_args {
             self.persist_active_profile(k, exe, vndb, prof);
         }
-        if let Some((flush_delay_ms, codepage)) = worker_update {
+        if let Some(host) = worker_update {
             self.send_worker_command(&HostCommand::UpdateSettings {
-                flush_delay_ms,
-                codepage,
+                flush_delay_ms: host.flush_delay_ms,
+                codepage: host.codepage,
+                max_buffer_size: host.max_buffer_size,
+                max_cache_len: host.max_cache_len,
             });
         }
         self.push_log("info", "rust", format!("Codepage changed to {cp}"));
         self.notify_state();
         (self.snapshot(), updated_global)
+    }
+
+    /// Update per-game custom HOOK host settings (all 7 LunaTranslator host settings)
+    /// for the currently active/targeted game, or toggle per-game override on/off.
+    pub fn update_game_hook_settings(
+        &self,
+        use_custom: bool,
+        host_settings: Option<HookHostSettings>,
+    ) -> Result<TextHookSnapshot, String> {
+        let (save_args, worker_update, insert_pc_hooks_pid, prev_cp, next_cp) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.target_game_key.is_empty() {
+                return Err("No active game selected for per-game HOOK settings.".to_string());
+            }
+            let prev_host = st.effective_host_settings();
+            st.saved_profile.use_custom_hook_settings = use_custom;
+            if use_custom {
+                let next_hs = host_settings
+                    .unwrap_or_else(|| {
+                        st.saved_profile
+                            .host_settings
+                            .unwrap_or(prev_host)
+                    })
+                    .normalized();
+                st.saved_profile.host_settings = Some(next_hs);
+                st.saved_profile.codepage = None;
+            } else {
+                // Turning off per-game override reverts immediately to global defaults.
+                st.saved_profile.codepage = None;
+            }
+            let next_host = st.effective_host_settings();
+            if next_host.codepage != prev_host.codepage {
+                st.clear_thread_previews();
+                if st.analytics.row.progress_mode_explicit == Some(false) {
+                    st.analytics.row.progress_mode =
+                        ProgressMode::default_for_codepage(next_host.codepage);
+                }
+            } else if next_host.max_cache_len < prev_host.max_cache_len {
+                st.retruncate_thread_previews(next_host.max_cache_len);
+            }
+            let host_params_changed = prev_host.flush_delay_ms != next_host.flush_delay_ms
+                || prev_host.codepage != next_host.codepage
+                || prev_host.max_buffer_size != next_host.max_buffer_size
+                || prev_host.max_cache_len != next_host.max_cache_len;
+            let wu = if st.attached_pid.is_some() && host_params_changed {
+                Some(next_host)
+            } else {
+                None
+            };
+            let pc_pid = if !prev_host.win32_generic_hooks && next_host.win32_generic_hooks {
+                st.attached_pid
+            } else {
+                None
+            };
+            (
+                (
+                    st.target_game_key.clone(),
+                    st.target_exe_lower.clone(),
+                    st.target_vndb_id.clone(),
+                    st.saved_profile.clone(),
+                ),
+                wu,
+                pc_pid,
+                prev_host.codepage,
+                next_host.codepage,
+            )
+        };
+
+        self.persist_active_profile(save_args.0, save_args.1, save_args.2, save_args.3);
+        if let Some(host) = worker_update {
+            self.send_worker_command(&HostCommand::UpdateSettings {
+                flush_delay_ms: host.flush_delay_ms,
+                codepage: host.codepage,
+                max_buffer_size: host.max_buffer_size,
+                max_cache_len: host.max_cache_len,
+            });
+        }
+        if let Some(pid) = insert_pc_hooks_pid {
+            self.send_worker_command(&HostCommand::InsertPcHooks { pid });
+        }
+        if prev_cp != next_cp {
+            self.push_log("info", "rust", format!("Codepage changed to {next_cp}"));
+        }
+        self.notify_state();
+        Ok(self.snapshot())
+    }
+
+    /// Clear per-game HOOK host setting overrides and revert to global defaults.
+    pub fn reset_game_hook_settings(&self) -> Result<TextHookSnapshot, String> {
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.target_game_key.is_empty() {
+                return Err("No active game selected for per-game HOOK settings.".to_string());
+            }
+            st.saved_profile.host_settings = None;
+            st.saved_profile.codepage = None;
+        }
+        self.update_game_hook_settings(false, None)
     }
 
     pub fn toggle_copy_paused(&self) -> bool {
@@ -1284,10 +1590,11 @@ impl TextHookService {
         };
 
         // Load per-game reading analytics + seen line hashes from `stats.db` for the target game.
-        let effective_cp_for_game = {
+        let effective_host_for_game = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            normalize_codepage(profile.codepage.unwrap_or(st.settings.codepage))
+            profile.effective_host_settings(&st.settings)
         };
+        let effective_cp_for_game = effective_host_for_game.codepage;
         let loaded_analytics = if !game_key.is_empty() {
             if let Some(store) = self.stats_store() {
                 let (row, seen) = store.load_hook_game_state(&game_key, effective_cp_for_game);
@@ -1308,7 +1615,7 @@ impl TextHookService {
         let log_title = game_title.clone();
         let saved_codes_count = profile.custom_hook_codes.len();
 
-        let (codepage, flush_delay_ms) = {
+        let effective_host = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if st.installing { return Err("LunaHook installation is already in progress".into()); }
             st.install_status = install_status;
@@ -1321,10 +1628,11 @@ impl TextHookService {
             st.target_exe_lower = exe_lower;
             st.target_vndb_id = vndb_id;
             st.saved_profile = profile.clone();
-            st.manually_selected = false;
+            st.next_thread_handle = 1;
             st.threads.clear();
             st.thread_order.clear();
-            st.selected_thread = None;
+            st.selected_threads.clear();
+            st.deselected_by_user.clear();
             st.coalescer.clear();
             st.deduplicator.reset();
             st.burst_guard.reset();
@@ -1339,19 +1647,20 @@ impl TextHookService {
             st.last_burst_logged_ms = 0;
             st.last_error.clear();
             st.error_code.clear();
-            let cp = st.effective_codepage();
-            (cp, st.settings.flush_delay_ms)
+            st.effective_host_settings()
         };
 
         self.push_log(
             "info",
             "rust",
             format!(
-                "Attaching PID {pid} ({}, {}) — {} (codepage {codepage}, {} saved H-code(s))",
+                "Attaching PID {pid} ({}, {}) — {} (codepage {}, {} saved H-code(s){})",
                 arch.label(),
                 arch.short_badge(),
                 if log_title.is_empty() { &game_key } else { &log_title },
-                saved_codes_count
+                effective_host.codepage,
+                saved_codes_count,
+                if effective_host.win32_generic_hooks { ", Win32 generic hooks ON" } else { "" }
             ),
         );
 
@@ -1451,8 +1760,11 @@ impl TextHookService {
         self.send_worker_command(&HostCommand::Attach {
             pid,
             arch,
-            codepage,
-            flush_delay_ms,
+            codepage: effective_host.codepage,
+            flush_delay_ms: effective_host.flush_delay_ms,
+            max_buffer_size: effective_host.max_buffer_size,
+            max_cache_len: effective_host.max_cache_len,
+            win32_generic_hooks: effective_host.win32_generic_hooks,
             custom_hook_codes: profile.custom_hook_codes,
         });
 
@@ -1463,7 +1775,8 @@ impl TextHookService {
     /// Cleanly detach from the current process and terminate the child host worker.
     pub fn detach(&self) {
         let prev_pid = {
-            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.inject_delay_gate.cancel();
             st.attached_pid
         };
         self.flush_analytics_now();
@@ -1474,9 +1787,11 @@ impl TextHookService {
             st.attaching = false;
             st.attached_pid = None;
             st.target_arch = None;
+            st.next_thread_handle = 1;
             st.threads.clear();
             st.thread_order.clear();
-            st.selected_thread = None;
+            st.selected_threads.clear();
+            st.deselected_by_user.clear();
             st.coalescer.clear();
             st.deduplicator.reset();
             st.last_persisted = None;
@@ -1538,29 +1853,9 @@ impl TextHookService {
                     ctx,
                     ctx2,
                 };
-                let sig = ThreadSignature::new(&hook_name, &hook_code, ctx, ctx2);
-                let sig_str = sig.canonical();
                 {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let info = HookThreadInfo {
-                        id: key.id_string(),
-                        pid,
-                        addr,
-                        ctx,
-                        ctx2,
-                        hook_code: hook_code.clone(),
-                        hook_name: hook_name.clone(),
-                        signature: sig_str,
-                        last_text: String::new(),
-                        raw_preview: Arc::default(),
-                        line_count: 0,
-                    };
-                    if !st.threads.contains_key(&key) {
-                        st.thread_order.push(key);
-                    }
-                    st.threads.insert(key, info);
-
-                    st.consider_saved_thread(key, &sig);
+                    st.register_thread(key, hook_name, hook_code);
                 }
                 self.notify_state();
             }
@@ -1581,9 +1876,8 @@ impl TextHookService {
                     st.threads.remove(&key);
                     st.thread_order.retain(|k| k != &key);
                     st.coalescer.remove_thread(&key);
-                    if st.selected_thread == Some(key) {
-                        st.selected_thread = None;
-                        st.manually_selected = false;
+                    st.deselected_by_user.remove(&key);
+                    if st.selected_threads.remove(&key) && st.selected_threads.is_empty() {
                         st.deduplicator.reset_stream();
                     }
                 }
@@ -1604,30 +1898,21 @@ impl TextHookService {
                     ctx,
                     ctx2,
                 };
-                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let now_ms = st.now_ms();
-                if !st.threads.contains_key(&key) {
-                    let sig = ThreadSignature::new(&hook_name, &hook_code, ctx, ctx2);
-                    st.thread_order.push(key);
-                    st.threads.insert(
-                        key,
-                        HookThreadInfo {
-                            id: key.id_string(),
-                            pid,
-                            addr,
-                            ctx,
-                            ctx2,
-                            hook_code,
-                            hook_name,
-                            signature: sig.canonical(),
-                            last_text: String::new(),
-                            raw_preview: Arc::default(),
-                            line_count: 0,
-                        },
-                    );
-                    st.consider_saved_thread(key, &sig);
+                let (force_flushed, registered_new) = {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let now_ms = st.now_ms();
+                    let registered_new = st.register_thread(key, hook_name, hook_code);
+                    let max_buffer_size = st.effective_host_settings().max_buffer_size;
+                    let force_flushed = st
+                        .coalescer
+                        .push_chunk_with_limit(key, &text, now_ms, max_buffer_size);
+                    (force_flushed, registered_new)
+                };
+                if let Some(raw_chunk) = force_flushed {
+                    self.process_flushed_items(vec![(key, raw_chunk)], copy_text_to_clipboard);
+                } else if registered_new {
+                    self.notify_state();
                 }
-                st.coalescer.push_chunk(key, &text, now_ms);
             }
             HostEvent::HostInfo { kind, message } => {
                 debug_log(&format!("texthook host: {message}"));
@@ -1669,11 +1954,29 @@ impl TextHookService {
     }
 
     fn flush_due_chunks(&self, copy: impl FnOnce(&str) -> Result<(), String>) {
+        let due = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.coalescer.pending_count() > 0 {
+                let now_ms = st.now_ms();
+                let flush_delay_ms = st.effective_host_settings().flush_delay_ms;
+                st.coalescer.collect_due(now_ms, flush_delay_ms)
+            } else {
+                Vec::new()
+            }
+        };
+        self.process_flushed_items(due, copy);
+    }
+
+    fn process_flushed_items(
+        &self,
+        due: Vec<(ThreadKey, String)>,
+        copy: impl FnOnce(&str) -> Result<(), String>,
+    ) {
         let mut to_copy: Option<String> = None;
         let mut state_dirty = false;
-        // Only one selected thread can flush per tick.
-        let mut pending_write = None;
+        let mut pending_writes: Vec<(String, String, String, bool)> = Vec::new();
         let mut replay_suppressed = false;
+        let mut output_len_dropped = false;
         let mut db_flush_batch = None;
         let mut burst_warn_to_log: Option<String> = None;
 
@@ -1689,80 +1992,110 @@ impl TextHookService {
                 state_dirty = true;
             }
 
-            if st.coalescer.pending_count() > 0 {
+            if !due.is_empty() {
                 let now_ms = st.now_ms();
-                let pipe_cfg = st.settings.pipeline_config();
-                let due = st.coalescer.collect_due(now_ms, pipe_cfg.flush_delay_ms);
+                let host = st.effective_host_settings();
+                let pipe_cfg = st.settings.pipeline_config_with_host(host);
+                let pre_cap = pre_cleanup_hard_cap(host.max_buffer_size, host.max_output_len);
 
-                if !due.is_empty() {
-                    for (key, raw_chunk) in due {
-                        let text = clean_text_line(&raw_chunk, &pipe_cfg);
-                        if text.is_empty() {
-                            continue;
-                        }
-                        if st.selected_thread != Some(key) {
-                            if let Some(info) = st.threads.get_mut(&key) {
-                                info.last_text = truncate_preview(&text);
-                                info.raw_preview = raw_chunk.into();
-                                info.line_count += 1;
-                                state_dirty = true;
-                            }
-                            continue;
-                        }
-
-                        let replace = match st.deduplicator.classify(&text, &pipe_cfg) {
-                            LineAction::Replay => {
-                                replay_suppressed = true;
-                                continue;
-                            }
-                            LineAction::Duplicate => continue,
-                            LineAction::Replace => true,
-                            LineAction::Append => false,
-                        };
-                        if !st.burst_guard.allow_write(now_ms) {
-                            state_dirty = true;
-                            if now_ms.saturating_sub(st.last_burst_logged_ms) >= 3500 {
-                                st.last_burst_logged_ms = now_ms;
-                                burst_warn_to_log = Some(
-                                    "Burst guard triggered (>20 lines/sec): throttling disk writes; check selected dialogue thread.".to_string(),
-                                );
-                            }
-                            continue;
-                        }
-
-                        st.deduplicator.remember(&text, replace);
+                for (key, raw_chunk) in due {
+                    // OOM protection: if raw exceeds `max(max_buffer_size, max_output_len * 8)`
+                    // when `max_output_len > 0`, drop before running cleanup/dedup.
+                    if pre_cap.is_some_and(|cap| raw_chunk.chars().count() > cap) {
+                        let tail = truncate_tail_chars(&raw_chunk, host.max_cache_len);
                         if let Some(info) = st.threads.get_mut(&key) {
-                            info.last_text = truncate_preview(&text);
-                            info.raw_preview = raw_chunk.into();
-                            if !replace {
-                                info.line_count += 1;
-                            }
+                            info.last_text = tail.clone();
+                            info.raw_preview = tail.into();
+                            state_dirty = true;
                         }
-                        let count_skipped = st.settings.count_skipped_in_progress;
-                        if replace {
-                            st.analytics.replace_last_line(&text, now_ms, count_skipped);
-                            st.recent_tail.pop_back();
-                        } else {
-                            st.analytics.observe_line(&text, now_ms, count_skipped);
+                        if st.selected_threads.contains(&key) {
+                            output_len_dropped = true;
                         }
-                        st.push_recent_tail(text.clone());
+                        continue;
+                    }
+
+                    let text = clean_text_line(&raw_chunk, &pipe_cfg);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let preview_text = truncate_tail_chars(&text, host.max_cache_len);
+                    let preview_raw = truncate_tail_chars(&raw_chunk, host.max_cache_len);
+
+                    if !st.selected_threads.contains(&key) {
+                        if let Some(info) = st.threads.get_mut(&key) {
+                            info.last_text = preview_text;
+                            info.raw_preview = preview_raw.into();
+                            info.line_count += 1;
+                            state_dirty = true;
+                        }
+                        continue;
+                    }
+
+                    // Drop sudden Skip/backlog dumps exceeding `max_output_len` AFTER cleanup/dedup.
+                    if exceeds_max_output_len(&text, host.max_output_len) {
+                        if let Some(info) = st.threads.get_mut(&key) {
+                            info.last_text = preview_text;
+                            info.raw_preview = preview_raw.into();
+                            state_dirty = true;
+                        }
+                        output_len_dropped = true;
+                        continue;
+                    }
+
+                    let replace = match st.deduplicator.classify(&text, &pipe_cfg) {
+                        LineAction::Replay => {
+                            replay_suppressed = true;
+                            continue;
+                        }
+                        LineAction::Duplicate => continue,
+                        LineAction::Replace => true,
+                        LineAction::Append => false,
+                    };
+                    if !st.burst_guard.allow_write(now_ms) {
                         state_dirty = true;
-                        st.last_ui_analytics_emit = now_inst;
-                        if st.settings.auto_copy && !st.settings.copy_paused {
-                            to_copy = Some(build_auto_copy_payload(
-                                &st.recent_tail, st.settings.auto_copy_lines,
-                            ));
+                        if now_ms.saturating_sub(st.last_burst_logged_ms) >= 3500 {
+                            st.last_burst_logged_ms = now_ms;
+                            burst_warn_to_log = Some(
+                                "Burst guard triggered (>20 lines/sec): throttling disk writes; check selected dialogue thread.".to_string(),
+                            );
                         }
-                        if !st.target_game_key.is_empty() {
-                            if st.current_session_id.is_empty() {
-                                st.current_session_id = new_session_id();
-                            }
-                            let previous = st.last_persisted.take().filter(|_| replace);
-                            pending_write = Some((
-                                st.target_game_key.clone(), st.current_session_id.clone(),
-                                text, previous,
-                            ));
+                        continue;
+                    }
+
+                    st.deduplicator.remember(&text, replace);
+                    if let Some(info) = st.threads.get_mut(&key) {
+                        info.last_text = preview_text;
+                        info.raw_preview = preview_raw.into();
+                        if !replace {
+                            info.line_count += 1;
                         }
+                    }
+                    let count_skipped = st.settings.count_skipped_in_progress;
+                    if replace {
+                        st.analytics.replace_last_line(&text, now_ms, count_skipped);
+                        st.recent_tail.pop_back();
+                    } else {
+                        st.analytics.observe_line(&text, now_ms, count_skipped);
+                    }
+                    st.push_recent_tail(text.clone());
+                    state_dirty = true;
+                    st.last_ui_analytics_emit = now_inst;
+                    if st.settings.auto_copy && !st.settings.copy_paused {
+                        to_copy = Some(build_auto_copy_payload(
+                            &st.recent_tail,
+                            st.settings.auto_copy_lines,
+                        ));
+                    }
+                    if !st.target_game_key.is_empty() {
+                        if st.current_session_id.is_empty() {
+                            st.current_session_id = new_session_id();
+                        }
+                        pending_writes.push((
+                            st.target_game_key.clone(),
+                            st.current_session_id.clone(),
+                            text,
+                            replace,
+                        ));
                     }
                 }
             }
@@ -1784,12 +2117,29 @@ impl TextHookService {
         if replay_suppressed {
             self.push_log("debug", "rust", "Suppressed LOG replay from recent dialogue");
         }
+        if output_len_dropped {
+            self.push_log(
+                "debug",
+                "rust",
+                "Dropped oversized line exceeding max_output_len",
+            );
+        }
         if let (Some((row, hashes, removed)), Some(store)) = (db_flush_batch, self.stats_store()) {
             let _ = store.save_hook_game_changes(&row, &hashes, &removed);
         }
 
-        // Tail-only history I/O outside the state lock.
-        if let Some((game_key, session_id, text, previous)) = pending_write {
+        // Tail-only history I/O outside the state lock (supports multiple threads flushing in one tick).
+        for (game_key, session_id, text, replace) in pending_writes {
+            let previous = if replace {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if st.target_game_key == game_key && st.current_session_id == session_id {
+                    st.last_persisted.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let path = history_file_in(&self.history_dir, &game_key);
             let result = match &previous {
                 Some(last) => extend_history_line(&path, last, &text),
@@ -1844,9 +2194,15 @@ impl TextHookService {
         *prev_down = down;
     }
 
-    /// Select a live dialogue thread by its `id` string and persist its signature for the active game.
-    pub fn select_thread(&self, thread_id: &str) -> Result<TextHookSnapshot, String> {
-        let save_args = {
+    /// Toggle (or explicitly set) a live dialogue thread in the multi-select set
+    /// and optionally persist the selected thread matchers for the active game.
+    pub fn toggle_thread(
+        &self,
+        thread_id: &str,
+        selected: Option<bool>,
+        remember: bool,
+    ) -> Result<TextHookSnapshot, String> {
+        let (save_args, log_msg) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let found = st
                 .threads
@@ -1856,24 +2212,130 @@ impl TextHookService {
             let Some((key, sig)) = found else {
                 return Err(format!("Thread {thread_id} not found"));
             };
-            st.selected_thread = Some(key);
-            st.manually_selected = true;
-            st.deduplicator.reset_stream();
+            let is_selected = match selected {
+                Some(v) => v,
+                None => !st.selected_threads.contains(&key),
+            };
+            if is_selected {
+                st.selected_threads.insert(key);
+                st.deselected_by_user.remove(&key);
+            } else {
+                st.selected_threads.remove(&key);
+                st.deselected_by_user.insert(key);
+            }
+            if st.selected_threads.len() <= 1 {
+                st.deduplicator.reset_stream();
+            }
             st.burst_guard.reset();
             st.analytics.reset_skip_detector();
-            st.saved_profile.selected_thread_sig = Some(sig.clone());
+
+            let save = if remember {
+                st.sync_saved_threads_from_selection();
+                Some((
+                    st.target_game_key.clone(),
+                    st.target_exe_lower.clone(),
+                    st.target_vndb_id.clone(),
+                    st.saved_profile.clone(),
+                ))
+            } else {
+                None
+            };
+            let action = if is_selected { "Selected" } else { "Deselected" };
             (
-                st.target_game_key.clone(),
-                st.target_exe_lower.clone(),
-                st.target_vndb_id.clone(),
-                st.saved_profile.clone(),
-                sig,
+                save,
+                format!(
+                    "{action} thread: {sig} ({} active)",
+                    st.selected_threads.len()
+                ),
             )
         };
-        self.persist_active_profile(save_args.0, save_args.1, save_args.2, save_args.3);
-        self.push_log("info", "rust", format!("Selected thread: {}", save_args.4));
+        if let Some((k, exe, vndb, prof)) = save_args {
+            self.persist_active_profile(k, exe, vndb, prof);
+        }
+        self.push_log("info", "rust", log_msg);
         self.notify_state();
         Ok(self.snapshot())
+    }
+
+    /// Select all live threads sharing `hook_code` (and optional `hook_name`) simultaneously,
+    /// and when `remember` is true save a `match_any_ctx: true` rule so newly spawned contexts
+    /// on the same hookcode are also captured automatically.
+    pub fn select_all_with_hookcode(
+        &self,
+        hook_code: &str,
+        hook_name: Option<&str>,
+        remember: bool,
+    ) -> Result<TextHookSnapshot, String> {
+        let code = hook_code.trim();
+        if code.is_empty() {
+            return Err("Hook code cannot be empty".to_string());
+        }
+        let name_filter = hook_name.map(str::trim).unwrap_or("");
+        let (save_args, matched_count) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut matched_keys = Vec::new();
+            let mut resolved_name = name_filter.to_string();
+            for &key in &st.thread_order {
+                if let Some(info) = st.threads.get(&key) {
+                    if info.hook_code.trim() == code
+                        && (name_filter.is_empty()
+                            || SavedThreadMatcher::hook_name_compatible(
+                                name_filter,
+                                &info.hook_name,
+                            ))
+                    {
+                        if resolved_name.is_empty() {
+                            resolved_name = info.hook_name.clone();
+                        }
+                        matched_keys.push(key);
+                    }
+                }
+            }
+            if matched_keys.is_empty() {
+                return Err(format!("No live threads found for hookcode {code}"));
+            }
+            for key in &matched_keys {
+                st.selected_threads.insert(*key);
+                st.deselected_by_user.remove(key);
+            }
+            st.burst_guard.reset();
+            st.analytics.reset_skip_detector();
+
+            let save = if remember {
+                st.saved_profile.add_selected_thread(SavedThreadMatcher {
+                    hookname: resolved_name,
+                    hookcode: code.to_string(),
+                    ctx: 0,
+                    ctx2: 0,
+                    match_any_ctx: true,
+                });
+                st.sync_saved_threads_from_selection();
+                Some((
+                    st.target_game_key.clone(),
+                    st.target_exe_lower.clone(),
+                    st.target_vndb_id.clone(),
+                    st.saved_profile.clone(),
+                ))
+            } else {
+                None
+            };
+            (save, matched_keys.len())
+        };
+        if let Some((k, exe, vndb, prof)) = save_args {
+            self.persist_active_profile(k, exe, vndb, prof);
+        }
+        self.push_log(
+            "info",
+            "rust",
+            format!("Selected all {matched_count} thread(s) with hookcode {code}"),
+        );
+        self.notify_state();
+        Ok(self.snapshot())
+    }
+
+    /// Backward-compatible wrapper: toggle a live dialogue thread and persist selection.
+    pub fn select_thread(&self, thread_id: &str) -> Result<TextHookSnapshot, String> {
+        self.toggle_thread(thread_id, None, true)
     }
 
     /// Insert a custom H-code / hook code into the currently attached game and optionally remember it.
@@ -2053,16 +2515,21 @@ impl TextHookService {
 
         match (active_game, primary_pid) {
             (None, _) | (_, None) => {
-                // Game exited: detach cleanly if we were attached.
-                if current_attached.is_some() || last_auto_key.is_some() {
-                    {
-                        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                // Game exited: cancel any pending delayed injection and detach cleanly if attached.
+                let had_pending = {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let pending = st.inject_delay_gate.pending_pid().is_some();
+                    st.inject_delay_gate.cancel();
+                    if current_attached.is_some() || last_auto_key.is_some() || pending {
                         st.auto_attached_key = None;
                         st.last_auto_attempt_pid = None;
                     }
-                    if current_attached.is_some() {
-                        self.detach();
-                    }
+                    pending
+                };
+                if current_attached.is_some() {
+                    self.detach();
+                } else if had_pending {
+                    self.push_log("info", "rust", "Cancelled pending delayed injection (game exited)");
                 }
             }
             (Some((game_key, title, exe_lower, vndb_id, profile)), Some(pid)) => {
@@ -2075,16 +2542,61 @@ impl TextHookService {
                 if last_attempt_pid == Some(pid) {
                     return;
                 }
-                {
+                let (generation, delay_ms) = {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     st.auto_attached_key = Some(game_key.clone());
                     st.last_auto_attempt_pid = Some(pid);
-                }
+                    let delay = profile.effective_host_settings(&st.settings).inject_delay_ms;
+                    let gen = st.inject_delay_gate.begin(pid, game_key.clone());
+                    (gen, delay)
+                };
                 let svc = Arc::clone(self);
                 let _ = std::thread::Builder::new()
                     .name("hp-texthook-auto".to_string())
                     .spawn(move || {
-                        let _ = svc.attach_pid(pid, game_key, title, exe_lower, vndb_id, Some(profile));
+                        if delay_ms > 0 {
+                            svc.push_log(
+                                "info",
+                                "rust",
+                                format!("Waiting {delay_ms} ms before auto-attaching PID {pid}..."),
+                            );
+                            let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                            while Instant::now() < deadline {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                                let still_valid = {
+                                    let st = svc.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.settings.enabled
+                                        && st.settings.auto_attach
+                                        && st.inject_delay_gate.is_valid(generation, pid, &game_key)
+                                };
+                                if !still_valid {
+                                    svc.push_log(
+                                        "info",
+                                        "rust",
+                                        format!("Cancelled delayed injection for PID {pid}"),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        let proceed = {
+                            let mut st = svc.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            st.settings.enabled
+                                && st.settings.auto_attach
+                                && st.inject_delay_gate.finish(generation, pid, &game_key)
+                        };
+                        if !proceed {
+                            return;
+                        }
+                        let _ = svc.attach_pid(
+                            pid,
+                            game_key,
+                            title,
+                            exe_lower,
+                            vndb_id,
+                            Some(profile),
+                        );
                     });
             }
         }
@@ -2159,7 +2671,7 @@ mod tests {
         {
             let mut st = svc.inner.lock().unwrap();
             st.target_game_key = "game".into();
-            st.selected_thread = Some(key);
+            st.selected_threads.insert(key);
             st.epoch = Instant::now() - Duration::from_secs(3);
         }
         let mut copied = Vec::new();
@@ -2206,7 +2718,7 @@ mod tests {
         {
             let mut st = svc.inner.lock().unwrap();
             st.target_game_key = "game".into();
-            st.selected_thread = Some(key);
+            st.selected_threads.insert(key);
         }
         let flush = |chunks: &[&str], seconds| {
             {
@@ -2262,6 +2774,372 @@ mod tests {
         assert_eq!(svc.snapshot().analytics.total_chars_read, before.analytics.total_chars_read + 3);
         assert!(std::fs::read_to_string(&path).unwrap().contains("雨の朝"));
         assert_eq!(svc.update_settings(before.settings).threads[0].last_text, "雨 の\n朝");
+    }
+
+    #[test]
+    fn multi_thread_same_hookcode_buffers_independently_without_interleaving() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"),
+            dir.path().to_owned(),
+            TextHookSettings {
+                enabled: true,
+                auto_copy: true,
+                auto_copy_lines: 5,
+                flush_delay_ms: 200,
+                ..Default::default()
+            },
+        );
+        let hc = "EDNHS8@1CC90:DC2TYC.exe";
+        let hn = "Circus1_2";
+        let t1 = ThreadKey { pid: 42, addr: 0x1CC90, ctx: 0x0045_1111, ctx2: 0x0001 };
+        let t2 = ThreadKey { pid: 42, addr: 0x1CC90, ctx: 0x0045_2222, ctx2: 0x0002 };
+
+        for key in [t1, t2] {
+            svc.handle_worker_event(HostEvent::ThreadCreated {
+                pid: key.pid,
+                addr: key.addr,
+                ctx: key.ctx,
+                ctx2: key.ctx2,
+                hook_code: hc.into(),
+                hook_name: hn.into(),
+            });
+        }
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "dc2".into();
+        }
+        let snap = svc.select_all_with_hookcode(hc, Some(hn), true).unwrap();
+        assert_eq!(snap.selected_thread_ids.len(), 2);
+        assert_eq!(snap.selected_handles, vec![1, 2]);
+        assert!(snap.threads.iter().all(|t| t.is_embed));
+        assert!(snap.saved_selected_threads.iter().any(|m| m.match_any_ctx && m.hookcode == hc));
+
+        // Interleaved incremental chunks from BOTH threads simultaneously!
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.coalescer.push_chunk(t1, "「おはよう、", 100);
+            st.coalescer.push_chunk(t2, "「うん、", 120);
+            st.coalescer.push_chunk(t1, "義之くん！」", 140);
+            st.coalescer.push_chunk(t2, "おはよう朝倉！」", 160);
+            st.epoch = Instant::now() - Duration::from_secs(2);
+        }
+        let mut copied = Vec::new();
+        svc.flush_due_chunks(|text| {
+            copied.push(text.to_string());
+            Ok(())
+        });
+
+        let history = svc.history_page(Some("dc2"), None, None).unwrap();
+        let lines: Vec<&str> = history.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(lines, vec!["「おはよう、義之くん！」", "「うん、おはよう朝倉！」"]);
+        assert_eq!(
+            copied.last().map(String::as_str),
+            Some("「おはよう、義之くん！」\n「うん、おはよう朝倉！」")
+        );
+
+        // Consecutive duplicate across two different threads is suppressed cleanly after cleanup.
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.coalescer.push_chunk(t1, "「うん、おはよう朝倉！」", 500);
+            st.epoch = Instant::now() - Duration::from_secs(4);
+        }
+        svc.flush_due_chunks(|_| Ok(()));
+        assert_eq!(svc.history_page(Some("dc2"), None, None).unwrap().entries.len(), 2);
+
+        // Newly spawned 3rd context on the same hookcode is auto-selected via saved `match_any_ctx`.
+        let t3 = ThreadKey { pid: 42, addr: 0x1CC90, ctx: 0x0045_3333, ctx2: 0x0003 };
+        svc.handle_worker_event(HostEvent::ThreadCreated {
+            pid: t3.pid,
+            addr: t3.addr,
+            ctx: t3.ctx,
+            ctx2: t3.ctx2,
+            hook_code: hc.into(),
+            hook_name: hn.into(),
+        });
+        assert_eq!(svc.snapshot().selected_thread_ids.len(), 3);
+    }
+
+    #[test]
+    fn auto_select_new_matching_context_setting_and_aslr_matching() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"),
+            dir.path().to_owned(),
+            TextHookSettings {
+                enabled: true,
+                auto_select_matching_contexts: false,
+                ..Default::default()
+            },
+        );
+        let hc = "EDNHS8@1CC90:DC2TYC.exe";
+        let hn = "Circus1_2";
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "dc2".into();
+            st.saved_profile.selected_threads.push(SavedThreadMatcher {
+                hookname: hn.into(),
+                hookcode: hc.into(),
+                ctx: 0x1111_00AB,
+                ctx2: 0x2222_00CD,
+                match_any_ctx: false,
+            });
+        }
+
+        // ASLR-shifted upper bits with matching low 16 bits auto-selects even when setting is off.
+        svc.handle_worker_event(HostEvent::ThreadCreated {
+            pid: 99,
+            addr: 0x7FF0_1CC90,
+            ctx: 0x9999_00AB,
+            ctx2: 0x8888_00CD,
+            hook_code: hc.into(),
+            hook_name: hn.into(),
+        });
+        assert_eq!(svc.snapshot().selected_thread_ids.len(), 1);
+
+        // Different low 16 bits does NOT auto-select while `auto_select_matching_contexts` is false.
+        svc.handle_worker_event(HostEvent::ThreadCreated {
+            pid: 99,
+            addr: 0x7FF0_1CC90,
+            ctx: 0x9999_00FF,
+            ctx2: 0x8888_00EE,
+            hook_code: hc.into(),
+            hook_name: hn.into(),
+        });
+        assert_eq!(svc.snapshot().selected_thread_ids.len(), 1);
+
+        // Enabling `auto_select_matching_contexts` immediately captures existing & future contexts!
+        let snap = svc.update_settings(TextHookSettings {
+            auto_select_matching_contexts: true,
+            ..svc.snapshot().settings
+        });
+        assert_eq!(snap.selected_thread_ids.len(), 2);
+
+        svc.handle_worker_event(HostEvent::ThreadCreated {
+            pid: 99,
+            addr: 0x7FF0_1CC90,
+            ctx: 0x9999_7777,
+            ctx2: 0x0,
+            hook_code: hc.into(),
+            hook_name: hn.into(),
+        });
+        assert_eq!(svc.snapshot().selected_thread_ids.len(), 3);
+    }
+
+    #[test]
+    fn max_buffer_size_force_flushes_and_max_cache_len_truncates_utf8_safely() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"),
+            dir.path().to_owned(),
+            TextHookSettings {
+                enabled: true,
+                flush_delay_ms: 10_000, // huge delay so ONLY max_buffer_size force-flush fires!
+                max_buffer_size: 64,
+                max_cache_len: 100,
+                max_output_len: 0, // unlimited
+                dedup_repeated_chars: false,
+                ..Default::default()
+            },
+        );
+        let key = ThreadKey { pid: 7, addr: 0x100, ctx: 1, ctx2: 0 };
+        svc.handle_worker_event(HostEvent::ThreadCreated {
+            pid: key.pid,
+            addr: key.addr,
+            ctx: key.ctx,
+            ctx2: key.ctx2,
+            hook_code: "HSN@100".into(),
+            hook_name: "Hook".into(),
+        });
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "utf8_game".into();
+            st.selected_threads.insert(key);
+        }
+
+        // Send 30-char multibyte Japanese chunks: 3rd chunk crosses 64 chars -> immediate force-flush!
+        let cjk_chunk = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ"; // 30 chars (90 bytes)
+        for _ in 0..2 {
+            svc.handle_worker_event(HostEvent::TextOutput {
+                pid: key.pid,
+                addr: key.addr,
+                ctx: key.ctx,
+                ctx2: key.ctx2,
+                hook_code: "HSN@100".into(),
+                hook_name: "Hook".into(),
+                text: cjk_chunk.into(),
+            });
+        }
+        assert_eq!(svc.history_page(Some("utf8_game"), None, None).unwrap().entries.len(), 0);
+
+        // 3rd chunk (90 chars >= 64) force-flushes immediately despite 10_000ms debounce!
+        svc.handle_worker_event(HostEvent::TextOutput {
+            pid: key.pid,
+            addr: key.addr,
+            ctx: key.ctx,
+            ctx2: key.ctx2,
+            hook_code: "HSN@100".into(),
+            hook_name: "Hook".into(),
+            text: cjk_chunk.into(),
+        });
+        let hist = svc.history_page(Some("utf8_game"), None, None).unwrap();
+        assert_eq!(hist.entries.len(), 1);
+        assert_eq!(hist.entries[0].text.chars().count(), 90);
+
+        // Now send a 150-char CJK+emoji string; preview must safely keep newest 100 chars.
+        let long_cjk = format!("{}🌸終わり", "漢字テスト".repeat(29)); // 145 + 4 = 149 chars
+        svc.handle_worker_event(HostEvent::TextOutput {
+            pid: key.pid,
+            addr: key.addr,
+            ctx: key.ctx,
+            ctx2: key.ctx2,
+            hook_code: "HSN@100".into(),
+            hook_name: "Hook".into(),
+            text: long_cjk.clone(),
+        });
+        let snap = svc.snapshot();
+        assert_eq!(snap.threads[0].last_text.chars().count(), 100);
+        assert!(snap.threads[0].last_text.ends_with("🌸終わり"));
+    }
+
+    #[test]
+    fn max_output_len_drops_skip_dumps_but_preserves_3x_deduped_line_and_supports_unlimited() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"),
+            dir.path().to_owned(),
+            TextHookSettings {
+                enabled: true,
+                flush_delay_ms: 0,
+                max_buffer_size: 3000,
+                max_output_len: 500,
+                dedup_repeated_chars: true,
+                ..Default::default()
+            },
+        );
+        let key = ThreadKey { pid: 8, addr: 0x200, ctx: 2, ctx2: 0 };
+        svc.handle_worker_event(HostEvent::ThreadCreated {
+            pid: key.pid,
+            addr: key.addr,
+            ctx: key.ctx,
+            ctx2: key.ctx2,
+            hook_code: "HSN@200".into(),
+            hook_name: "Hook".into(),
+        });
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "outlen_game".into();
+            st.selected_threads.insert(key);
+        }
+
+        // 1. A 3x-duplicated ~400-char line (~1200 raw chars -> ~400 clean chars <= 500) MUST be preserved!
+        let base_400: String = (0..25)
+            .map(|i| format!("第{i:02}話の台詞を確認しています。"))
+            .collect();
+        assert!(base_400.chars().count() >= 350 && base_400.chars().count() <= 450);
+        let tripled: String = base_400
+            .chars()
+            .flat_map(|c| std::iter::repeat_n(c, 3))
+            .collect();
+        assert!(tripled.chars().count() > 1000);
+        svc.process_flushed_items(vec![(key, tripled)], |_| Ok(()));
+        let hist = svc.history_page(Some("outlen_game"), None, None).unwrap();
+        assert_eq!(hist.entries.len(), 1);
+        assert_eq!(hist.entries[0].text, base_400);
+
+        // 2. A genuine non-periodic 600+ char Skip/backlog dump (> 500 clean chars) MUST be dropped!
+        let skip_dump: String = (0..45)
+            .map(|i| format!("ログ行{i:02}：春風が吹き抜ける坂道。"))
+            .collect();
+        let dump_len = skip_dump.chars().count();
+        assert!(dump_len > 600);
+        svc.process_flushed_items(vec![(key, skip_dump.clone())], |_| Ok(()));
+        assert_eq!(svc.history_page(Some("outlen_game"), None, None).unwrap().entries.len(), 1);
+
+        // 3. Setting `max_output_len = 0` (unlimited) allows the 600+ char line through!
+        let _ = svc.update_settings(TextHookSettings {
+            max_output_len: 0,
+            ..svc.snapshot().settings
+        });
+        svc.process_flushed_items(vec![(key, skip_dump.clone())], |_| Ok(()));
+        let hist2 = svc.history_page(Some("outlen_game"), None, None).unwrap();
+        assert_eq!(hist2.entries.len(), 2);
+        assert_eq!(hist2.entries[1].text.chars().count(), dump_len);
+    }
+
+    #[test]
+    fn inject_delay_gate_cancels_on_exit_pid_change_and_detach() {
+        let mut gate = InjectDelayGate::new();
+        let g1 = gate.begin(1001, "game_a".into());
+        assert!(gate.is_valid(g1, 1001, "game_a"));
+        assert_eq!(gate.pending_pid(), Some(1001));
+
+        // PID change invalidates previous pending delay immediately.
+        let g2 = gate.begin(1002, "game_a".into());
+        assert!(!gate.is_valid(g1, 1001, "game_a"));
+        assert!(!gate.finish(g1, 1001, "game_a"));
+        assert!(gate.is_valid(g2, 1002, "game_a"));
+
+        // Explicit cancel (game exit or manual detach) invalidates active delay.
+        gate.cancel();
+        assert!(!gate.is_valid(g2, 1002, "game_a"));
+        assert!(!gate.finish(g2, 1002, "game_a"));
+        assert_eq!(gate.pending_pid(), None);
+
+        // Normal completion consumes the gate once.
+        let g3 = gate.begin(2002, "game_b".into());
+        assert!(gate.finish(g3, 2002, "game_b"));
+        assert!(!gate.finish(g3, 2002, "game_b"));
+    }
+
+    #[test]
+    fn per_game_host_settings_override_and_reset_to_global_defaults() {
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let svc = TextHookService::with_dirs(
+            dir.path().join("hook"),
+            dir.path().to_owned(),
+            TextHookSettings {
+                enabled: true,
+                codepage: 932,
+                flush_delay_ms: 200,
+                max_buffer_size: 3000,
+                max_cache_len: 1000,
+                max_output_len: 1000,
+                inject_delay_ms: 0,
+                win32_generic_hooks: false,
+                ..Default::default()
+            },
+        );
+        {
+            let mut st = svc.inner.lock().unwrap();
+            st.target_game_key = "dc2".into();
+        }
+        assert!(!svc.snapshot().use_custom_hook_settings);
+        assert_eq!(svc.snapshot().effective_host_settings.codepage, 932);
+
+        // Enable custom per-game settings with all 7 overrides.
+        let custom = HookHostSettings {
+            codepage: 936,
+            flush_delay_ms: 350,
+            max_buffer_size: 4096,
+            max_cache_len: 2048,
+            max_output_len: 800,
+            inject_delay_ms: 1500,
+            win32_generic_hooks: true,
+        };
+        let snap = svc.update_game_hook_settings(true, Some(custom)).unwrap();
+        assert!(snap.use_custom_hook_settings);
+        assert_eq!(snap.effective_host_settings, custom);
+        assert_eq!(snap.active_codepage, 936);
+        // Global defaults remain untouched!
+        assert_eq!(snap.settings.codepage, 932);
+        assert!(!snap.settings.win32_generic_hooks);
+
+        // Reset to Global Defaults restores global values immediately.
+        let reset = svc.reset_game_hook_settings().unwrap();
+        assert!(!reset.use_custom_hook_settings);
+        assert_eq!(reset.effective_host_settings, reset.settings.host_settings());
+        assert_eq!(reset.active_codepage, 932);
     }
 }
 

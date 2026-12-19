@@ -112,6 +112,12 @@ pub fn default_config() -> Value {
             "drop_consecutive_duplicates": true,
             "codepage": 932,
             "count_skipped_in_progress": false,
+            "max_buffer_size": 3000,
+            "max_cache_len": 1000,
+            "max_output_len": 1000,
+            "inject_delay_ms": 0,
+            "win32_generic_hooks": false,
+            "auto_select_matching_contexts": false,
         },
     })
 }

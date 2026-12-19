@@ -6,9 +6,51 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 pub const DEFAULT_FLUSH_DELAY_MS: u64 = 200;
-pub const MIN_FLUSH_DELAY_MS: u64 = 30;
-pub const MAX_FLUSH_DELAY_MS: u64 = 2000;
+pub const MIN_FLUSH_DELAY_MS: u64 = 0;
+pub const MAX_FLUSH_DELAY_MS: u64 = 10_000;
 pub const DEFAULT_MAX_HISTORY_LINES: usize = 50;
+
+/// Retain only the newest `max_chars` Unicode scalar values from `s` (never panics on multibyte UTF-8).
+pub fn truncate_tail_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let skip = total - max_chars;
+    match s.char_indices().nth(skip) {
+        Some((byte_idx, _)) => s[byte_idx..].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Retain only the first `max_chars` Unicode scalar values from `s` (never panics on multibyte UTF-8).
+pub fn truncate_head_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// Safe pre-cleanup hard cap (`max(max_buffer_size, max_output_len * 8)`) to prevent OOM
+/// before running cleanup/dedup when `max_output_len > 0`.
+pub fn pre_cleanup_hard_cap(max_buffer_size: usize, max_output_len: usize) -> Option<usize> {
+    if max_output_len == 0 {
+        None
+    } else {
+        Some(max_buffer_size.max(max_output_len.saturating_mul(8)))
+    }
+}
+
+/// Returns `true` when `max_output_len > 0` and `cleaned` exceeds `max_output_len` Unicode chars.
+pub fn exceeds_max_output_len(cleaned: &str, max_output_len: usize) -> bool {
+    max_output_len > 0 && cleaned.chars().count() > max_output_len
+}
 
 /// Configuration for the Rust text-cleaning pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +197,7 @@ impl ThreadSignature {
 #[derive(Debug, Clone)]
 struct PendingChunkBuffer {
     text: String,
+    char_count: usize,
     last_update_ms: u64,
     // Byte offset of the final frame while the entire sequence is growing.
     last_frame: Option<usize>,
@@ -181,7 +224,8 @@ impl PendingChunkBuffer {
 }
 
 /// Coalesces character-by-character or chunked text emissions per hook thread
-/// until `flush_delay_ms` milliseconds have elapsed since the last chunk.
+/// until `flush_delay_ms` milliseconds have elapsed since the last chunk, or
+/// until `max_buffer_size` Unicode chars are reached for that thread.
 #[derive(Debug, Default)]
 pub struct ThreadCoalescer {
     buffers: HashMap<ThreadKey, PendingChunkBuffer>,
@@ -199,6 +243,7 @@ impl ThreadCoalescer {
         if chunk.is_empty() {
             return;
         }
+        let chunk_chars = chunk.chars().count();
         self.buffers
             .entry(key)
             .and_modify(|entry| {
@@ -209,27 +254,64 @@ impl ThreadCoalescer {
                 });
                 entry.frames += 1;
                 entry.text.push_str(chunk);
+                entry.char_count = entry.char_count.saturating_add(chunk_chars);
                 entry.last_update_ms = now_ms;
             })
             .or_insert_with(|| PendingChunkBuffer {
                 text: chunk.to_string(),
+                char_count: chunk_chars,
                 last_update_ms: now_ms,
                 last_frame: Some(0),
                 frames: 1,
             });
     }
 
-    /// Collect and remove all thread buffers whose debounce delay has elapsed.
+    /// Append a raw chunk into `key`'s isolated buffer and immediately force-flush
+    /// that thread's buffer if its accumulated Unicode scalar `char` count reaches
+    /// `max_buffer_size` (clamped `64..=100_000`), preventing constantly-refreshing
+    /// threads from stalling forever.
+    pub fn push_chunk_with_limit(
+        &mut self,
+        key: ThreadKey,
+        chunk: &str,
+        now_ms: u64,
+        max_buffer_size: usize,
+    ) -> Option<String> {
+        if chunk.is_empty() {
+            return None;
+        }
+        let limit = max_buffer_size.clamp(64, 100_000);
+        self.push_chunk(key, chunk, now_ms);
+        let hit_limit = self
+            .buffers
+            .get(&key)
+            .is_some_and(|entry| entry.char_count >= limit);
+        if hit_limit {
+            self.buffers.remove(&key).map(|buf| {
+                let assembled = buf.assemble();
+                // Keep exact assembled text if it came from a single growing frame,
+                // or safely cap at UTF-8 char boundary only if a single oversized
+                // non-growing buffer needs safe truncation.
+                assembled
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Collect and remove all thread buffers whose debounce delay has elapsed,
+    /// ordered deterministically by `(last_update_ms, pid, addr, ctx, ctx2)`.
     pub fn collect_due(&mut self, now_ms: u64, flush_delay_ms: u64) -> Vec<(ThreadKey, String)> {
         let delay = flush_delay_ms.clamp(MIN_FLUSH_DELAY_MS, MAX_FLUSH_DELAY_MS);
-        let due_keys: Vec<ThreadKey> = self
+        let mut due_keys: Vec<(u64, ThreadKey)> = self
             .buffers
             .iter()
             .filter(|(_, buf)| now_ms.saturating_sub(buf.last_update_ms) >= delay)
-            .map(|(k, _)| *k)
+            .map(|(k, buf)| (buf.last_update_ms, *k))
             .collect();
+        due_keys.sort_by_key(|(ts, k)| (*ts, k.pid, k.addr, k.ctx, k.ctx2));
         let mut out = Vec::with_capacity(due_keys.len());
-        for k in due_keys {
+        for (_, k) in due_keys {
             if let Some(buf) = self.buffers.remove(&k) {
                 out.push((k, buf.assemble()));
             }

@@ -41,7 +41,9 @@ use crate::stats::{
     DayGameStat, DayStat, GameStat, HeatmapStats, MonthStat, SessionRow, StatsStore, TotalStat,
 };
 use crate::store::DataSummary;
-use crate::texthook::config::{upsert_game_profile_in_list, GameHookProfile, TextHookSettings};
+use crate::texthook::config::{
+    upsert_game_profile_in_list, GameHookProfile, HookHostSettings, TextHookSettings,
+};
 use crate::texthook::history::{default_history_dir, HistoryPage};
 use crate::texthook::installer::{default_hook_dir, RuntimeInstallStatus};
 use crate::texthook::jiten;
@@ -1934,6 +1936,50 @@ fn texthook_select_thread_cmd(
 }
 
 #[tauri::command]
+fn texthook_toggle_thread_cmd(
+    thread_id: String,
+    selected: Option<bool>,
+    remember: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    state
+        .texthook
+        .toggle_thread(&thread_id, selected, remember.unwrap_or(true))
+}
+
+#[tauri::command]
+fn texthook_select_all_hookcode_cmd(
+    hook_code: String,
+    hook_name: Option<String>,
+    remember: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    state.texthook.select_all_with_hookcode(
+        &hook_code,
+        hook_name.as_deref(),
+        remember.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+fn texthook_update_game_hook_settings_cmd(
+    use_custom: bool,
+    host_settings: Option<HookHostSettings>,
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    state
+        .texthook
+        .update_game_hook_settings(use_custom, host_settings)
+}
+
+#[tauri::command]
+fn texthook_reset_game_hook_settings_cmd(
+    state: State<'_, AppState>,
+) -> Result<TextHookSnapshot, String> {
+    state.texthook.reset_game_hook_settings()
+}
+
+#[tauri::command]
 fn texthook_insert_hook_code_cmd(
     hook_code: String,
     remember: Option<bool>,
@@ -2749,6 +2795,10 @@ pub fn run() {
             texthook_attach_active_cmd,
             texthook_detach_cmd,
             texthook_select_thread_cmd,
+            texthook_toggle_thread_cmd,
+            texthook_select_all_hookcode_cmd,
+            texthook_update_game_hook_settings_cmd,
+            texthook_reset_game_hook_settings_cmd,
             texthook_insert_hook_code_cmd,
             texthook_remove_hook_code_cmd,
             texthook_toggle_pause_cmd,

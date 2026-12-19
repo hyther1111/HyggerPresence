@@ -17,13 +17,31 @@ pub const CODEPAGE_SHIFT_JIS: u32 = 932;
 pub const CODEPAGE_GBK: u32 = 936;
 pub const CODEPAGE_BIG5: u32 = 950;
 pub const CODEPAGE_UTF8: u32 = 65001;
+pub const CODEPAGE_LATIN1: u32 = 1252;
 pub const DEFAULT_CODEPAGE: u32 = CODEPAGE_SHIFT_JIS;
-pub const SUPPORTED_CODEPAGES: [u32; 4] = [
+pub const SUPPORTED_CODEPAGES: [u32; 5] = [
     CODEPAGE_SHIFT_JIS,
     CODEPAGE_GBK,
     CODEPAGE_BIG5,
     CODEPAGE_UTF8,
+    CODEPAGE_LATIN1,
 ];
+
+pub const DEFAULT_MAX_BUFFER_SIZE: usize = 3_000;
+pub const MIN_MAX_BUFFER_SIZE: usize = 64;
+pub const MAX_MAX_BUFFER_SIZE: usize = 100_000;
+
+pub const DEFAULT_MAX_CACHE_LEN: usize = 1_000;
+pub const MIN_MAX_CACHE_LEN: usize = 100;
+pub const MAX_MAX_CACHE_LEN: usize = 1_000_000;
+
+pub const DEFAULT_MAX_OUTPUT_LEN: usize = 1_000;
+pub const MIN_MAX_OUTPUT_LEN: usize = 0;
+pub const MAX_MAX_OUTPUT_LEN: usize = 100_000;
+
+pub const DEFAULT_INJECT_DELAY_MS: u64 = 0;
+pub const MIN_INJECT_DELAY_MS: u64 = 0;
+pub const MAX_INJECT_DELAY_MS: u64 = 30_000;
 
 pub const DEFAULT_AUTO_COPY_LINES: usize = 1;
 pub const ALLOWED_AUTO_COPY_LINES: [usize; 4] = [1, 3, 5, 10];
@@ -45,26 +63,154 @@ pub fn normalize_codepage(cp: u32) -> u32 {
     }
 }
 
+pub fn clamp_flush_delay_ms(ms: u64) -> u64 {
+    ms.clamp(MIN_FLUSH_DELAY_MS, MAX_FLUSH_DELAY_MS)
+}
+
+pub fn clamp_max_buffer_size(chars: usize) -> usize {
+    chars.clamp(MIN_MAX_BUFFER_SIZE, MAX_MAX_BUFFER_SIZE)
+}
+
+pub fn clamp_max_cache_len(chars: usize) -> usize {
+    chars.clamp(MIN_MAX_CACHE_LEN, MAX_MAX_CACHE_LEN)
+}
+
+pub fn clamp_max_output_len(chars: usize) -> usize {
+    chars.clamp(MIN_MAX_OUTPUT_LEN, MAX_MAX_OUTPUT_LEN)
+}
+
+pub fn clamp_inject_delay_ms(ms: u64) -> u64 {
+    ms.clamp(MIN_INJECT_DELAY_MS, MAX_INJECT_DELAY_MS)
+}
+
+fn default_codepage() -> u32 {
+    DEFAULT_CODEPAGE
+}
+
+fn default_flush_delay_ms() -> u64 {
+    DEFAULT_FLUSH_DELAY_MS
+}
+
+fn default_max_buffer_size() -> usize {
+    DEFAULT_MAX_BUFFER_SIZE
+}
+
+fn default_max_cache_len() -> usize {
+    DEFAULT_MAX_CACHE_LEN
+}
+
+fn default_max_output_len() -> usize {
+    DEFAULT_MAX_OUTPUT_LEN
+}
+
+fn default_inject_delay_ms() -> u64 {
+    DEFAULT_INJECT_DELAY_MS
+}
+
+fn default_auto_attach() -> bool {
+    true
+}
+
+fn default_dedup_repeated_chars() -> bool {
+    true
+}
+
+fn default_drop_consecutive_duplicates() -> bool {
+    true
+}
+
+fn default_pause_hotkey() -> String {
+    DEFAULT_PAUSE_HOTKEY.to_string()
+}
+
+/// All 7 LunaTranslator HOOK host settings (shared by global defaults and per-game overrides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookHostSettings {
+    #[serde(default = "default_codepage")]
+    pub codepage: u32,
+    #[serde(default = "default_flush_delay_ms")]
+    pub flush_delay_ms: u64,
+    #[serde(default = "default_max_buffer_size")]
+    pub max_buffer_size: usize,
+    #[serde(default = "default_max_cache_len")]
+    pub max_cache_len: usize,
+    #[serde(default = "default_max_output_len")]
+    pub max_output_len: usize,
+    #[serde(default = "default_inject_delay_ms")]
+    pub inject_delay_ms: u64,
+    #[serde(default)]
+    pub win32_generic_hooks: bool,
+}
+
+impl Default for HookHostSettings {
+    fn default() -> Self {
+        Self {
+            codepage: DEFAULT_CODEPAGE,
+            flush_delay_ms: DEFAULT_FLUSH_DELAY_MS,
+            max_buffer_size: DEFAULT_MAX_BUFFER_SIZE,
+            max_cache_len: DEFAULT_MAX_CACHE_LEN,
+            max_output_len: DEFAULT_MAX_OUTPUT_LEN,
+            inject_delay_ms: DEFAULT_INJECT_DELAY_MS,
+            win32_generic_hooks: false,
+        }
+    }
+}
+
+impl HookHostSettings {
+    pub fn normalized(self) -> Self {
+        Self {
+            codepage: normalize_codepage(self.codepage),
+            flush_delay_ms: clamp_flush_delay_ms(self.flush_delay_ms),
+            max_buffer_size: clamp_max_buffer_size(self.max_buffer_size),
+            max_cache_len: clamp_max_cache_len(self.max_cache_len),
+            max_output_len: clamp_max_output_len(self.max_output_len),
+            inject_delay_ms: clamp_inject_delay_ms(self.inject_delay_ms),
+            win32_generic_hooks: self.win32_generic_hooks,
+        }
+    }
+}
+
 /// User settings persisted under `config.json["texthook"]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextHookSettings {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_auto_attach")]
     pub auto_attach: bool,
+    #[serde(default)]
     pub auto_copy: bool,
     #[serde(default = "default_auto_copy_lines")]
     pub auto_copy_lines: usize,
+    #[serde(default)]
     pub copy_paused: bool,
+    #[serde(default = "default_pause_hotkey")]
     pub pause_hotkey: String,
+    #[serde(default = "default_flush_delay_ms")]
     pub flush_delay_ms: u64,
+    #[serde(default = "default_dedup_repeated_chars")]
     pub dedup_repeated_chars: bool,
     #[serde(default)]
     pub merge_line_breaks: bool,
     #[serde(default)]
     pub remove_spaces: bool,
+    #[serde(default = "default_drop_consecutive_duplicates")]
     pub drop_consecutive_duplicates: bool,
+    #[serde(default = "default_codepage")]
     pub codepage: u32,
     #[serde(default)]
     pub count_skipped_in_progress: bool,
+    #[serde(default = "default_max_buffer_size")]
+    pub max_buffer_size: usize,
+    #[serde(default = "default_max_cache_len")]
+    pub max_cache_len: usize,
+    #[serde(default = "default_max_output_len")]
+    pub max_output_len: usize,
+    #[serde(default = "default_inject_delay_ms")]
+    pub inject_delay_ms: u64,
+    #[serde(default)]
+    pub win32_generic_hooks: bool,
+    #[serde(default)]
+    pub auto_select_matching_contexts: bool,
 }
 
 fn default_auto_copy_lines() -> usize {
@@ -87,11 +233,42 @@ impl Default for TextHookSettings {
             drop_consecutive_duplicates: true,
             codepage: DEFAULT_CODEPAGE,
             count_skipped_in_progress: false,
+            max_buffer_size: DEFAULT_MAX_BUFFER_SIZE,
+            max_cache_len: DEFAULT_MAX_CACHE_LEN,
+            max_output_len: DEFAULT_MAX_OUTPUT_LEN,
+            inject_delay_ms: DEFAULT_INJECT_DELAY_MS,
+            win32_generic_hooks: false,
+            auto_select_matching_contexts: false,
         }
     }
 }
 
 impl TextHookSettings {
+    pub fn normalized(mut self) -> Self {
+        self.auto_copy_lines = normalize_auto_copy_lines(self.auto_copy_lines);
+        self.pause_hotkey = self.pause_hotkey.trim().to_string();
+        self.codepage = normalize_codepage(self.codepage);
+        self.flush_delay_ms = clamp_flush_delay_ms(self.flush_delay_ms);
+        self.max_buffer_size = clamp_max_buffer_size(self.max_buffer_size);
+        self.max_cache_len = clamp_max_cache_len(self.max_cache_len);
+        self.max_output_len = clamp_max_output_len(self.max_output_len);
+        self.inject_delay_ms = clamp_inject_delay_ms(self.inject_delay_ms);
+        self
+    }
+
+    pub fn host_settings(&self) -> HookHostSettings {
+        HookHostSettings {
+            codepage: self.codepage,
+            flush_delay_ms: self.flush_delay_ms,
+            max_buffer_size: self.max_buffer_size,
+            max_cache_len: self.max_cache_len,
+            max_output_len: self.max_output_len,
+            inject_delay_ms: self.inject_delay_ms,
+            win32_generic_hooks: self.win32_generic_hooks,
+        }
+        .normalized()
+    }
+
     pub fn from_config(config: &Value) -> Self {
         let mut out = Self::default();
         let Some(obj) = config.get("texthook").and_then(Value::as_object) else {
@@ -116,7 +293,7 @@ impl TextHookSettings {
             out.pause_hotkey = v.trim().to_string();
         }
         if let Some(v) = obj.get("flush_delay_ms").and_then(Value::as_u64) {
-            out.flush_delay_ms = v.clamp(MIN_FLUSH_DELAY_MS, MAX_FLUSH_DELAY_MS);
+            out.flush_delay_ms = clamp_flush_delay_ms(v);
         }
         if let Some(v) = obj.get("dedup_repeated_chars").and_then(Value::as_bool) {
             out.dedup_repeated_chars = v;
@@ -132,30 +309,60 @@ impl TextHookSettings {
         if let Some(v) = obj.get("count_skipped_in_progress").and_then(Value::as_bool) {
             out.count_skipped_in_progress = v;
         }
+        if let Some(v) = obj.get("max_buffer_size").and_then(Value::as_u64) {
+            out.max_buffer_size = clamp_max_buffer_size(v as usize);
+        }
+        if let Some(v) = obj.get("max_cache_len").and_then(Value::as_u64) {
+            out.max_cache_len = clamp_max_cache_len(v as usize);
+        }
+        if let Some(v) = obj.get("max_output_len").and_then(Value::as_u64) {
+            out.max_output_len = clamp_max_output_len(v as usize);
+        }
+        if let Some(v) = obj.get("inject_delay_ms").and_then(Value::as_u64) {
+            out.inject_delay_ms = clamp_inject_delay_ms(v);
+        }
+        if let Some(v) = obj.get("win32_generic_hooks").and_then(Value::as_bool) {
+            out.win32_generic_hooks = v;
+        }
+        if let Some(v) = obj.get("auto_select_matching_contexts").and_then(Value::as_bool) {
+            out.auto_select_matching_contexts = v;
+        }
         out
     }
 
     pub fn to_value(&self) -> Value {
+        let s = self.clone().normalized();
         json!({
-            "enabled": self.enabled,
-            "auto_attach": self.auto_attach,
-            "auto_copy": self.auto_copy,
-            "auto_copy_lines": normalize_auto_copy_lines(self.auto_copy_lines),
-            "copy_paused": self.copy_paused,
-            "pause_hotkey": self.pause_hotkey,
-            "flush_delay_ms": self.flush_delay_ms.clamp(MIN_FLUSH_DELAY_MS, MAX_FLUSH_DELAY_MS),
-            "dedup_repeated_chars": self.dedup_repeated_chars,
-            "merge_line_breaks": self.merge_line_breaks,
-            "remove_spaces": self.remove_spaces,
-            "drop_consecutive_duplicates": self.drop_consecutive_duplicates,
-            "codepage": normalize_codepage(self.codepage),
-            "count_skipped_in_progress": self.count_skipped_in_progress,
+            "enabled": s.enabled,
+            "auto_attach": s.auto_attach,
+            "auto_copy": s.auto_copy,
+            "auto_copy_lines": s.auto_copy_lines,
+            "copy_paused": s.copy_paused,
+            "pause_hotkey": s.pause_hotkey,
+            "flush_delay_ms": s.flush_delay_ms,
+            "dedup_repeated_chars": s.dedup_repeated_chars,
+            "merge_line_breaks": s.merge_line_breaks,
+            "remove_spaces": s.remove_spaces,
+            "drop_consecutive_duplicates": s.drop_consecutive_duplicates,
+            "codepage": s.codepage,
+            "count_skipped_in_progress": s.count_skipped_in_progress,
+            "max_buffer_size": s.max_buffer_size,
+            "max_cache_len": s.max_cache_len,
+            "max_output_len": s.max_output_len,
+            "inject_delay_ms": s.inject_delay_ms,
+            "win32_generic_hooks": s.win32_generic_hooks,
+            "auto_select_matching_contexts": s.auto_select_matching_contexts,
         })
     }
 
     pub fn pipeline_config(&self) -> PipelineConfig {
+        self.pipeline_config_with_host(self.host_settings())
+    }
+
+    pub fn pipeline_config_with_host(&self, host: HookHostSettings) -> PipelineConfig {
+        let host = host.normalized();
         PipelineConfig {
-            flush_delay_ms: self.flush_delay_ms.clamp(MIN_FLUSH_DELAY_MS, MAX_FLUSH_DELAY_MS),
+            flush_delay_ms: host.flush_delay_ms,
             dedup_repeated_chars: self.dedup_repeated_chars,
             merge_line_breaks: self.merge_line_breaks,
             remove_spaces: self.remove_spaces,
@@ -168,17 +375,204 @@ impl TextHookSettings {
 
 // ====================== PER-GAME HOOK PROFILES ======================
 
+/// Persistent multi-context thread matcher stored per game.
+/// Matches ASLR-stable low-16-bit `(ctx & 0xFFFF, ctx2 & 0xFFFF)` by default, or any
+/// context on the same `(hookname, hookcode)` when `match_any_ctx` is true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedThreadMatcher {
+    #[serde(default, alias = "hook_name")]
+    pub hookname: String,
+    #[serde(default, alias = "hook_code")]
+    pub hookcode: String,
+    #[serde(default)]
+    pub ctx: u64,
+    #[serde(default)]
+    pub ctx2: u64,
+    #[serde(default)]
+    pub match_any_ctx: bool,
+}
+
+impl SavedThreadMatcher {
+    pub fn from_legacy_sig(sig: &str) -> Option<Self> {
+        let trimmed = sig.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = trimmed.splitn(4, '|');
+        let hookname = parts.next().unwrap_or("").trim().to_string();
+        let hookcode = parts.next().unwrap_or("").trim().to_string();
+        if hookcode.is_empty() {
+            return None;
+        }
+        let ctx = parts
+            .next()
+            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+        let ctx2 = parts
+            .next()
+            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+        Some(Self {
+            hookname,
+            hookcode,
+            ctx,
+            ctx2,
+            match_any_ctx: false,
+        })
+    }
+
+    pub fn canonical_sig(&self) -> String {
+        format!(
+            "{}|{}|{:x}|{:x}",
+            self.hookname.trim(),
+            self.hookcode.trim(),
+            self.ctx,
+            self.ctx2
+        )
+    }
+
+    pub fn hook_name_compatible(saved_name: &str, live_name: &str) -> bool {
+        let a = saved_name.trim();
+        let b = live_name.trim();
+        if a.is_empty() || a == b {
+            return true;
+        }
+        a.starts_with("UserHook") && b.starts_with("UserHook")
+    }
+
+    /// Clean-room equivalent of LunaTranslator's multi-context thread matching across restarts:
+    /// compares `hookcode`, compatible `hookname` (exact or `UserHook*`), and ASLR-stable
+    /// low 16 bits of `(ctx, ctx2)` unless `match_any_ctx` or `auto_select_matching_contexts` is enabled.
+    pub fn matches(
+        &self,
+        live_hook_name: &str,
+        live_hook_code: &str,
+        live_ctx: u64,
+        live_ctx2: u64,
+        auto_select_matching_contexts: bool,
+    ) -> bool {
+        let saved_code = self.hookcode.trim();
+        if saved_code.is_empty() || saved_code != live_hook_code.trim() {
+            return false;
+        }
+        if !Self::hook_name_compatible(&self.hookname, live_hook_name) {
+            return false;
+        }
+        if self.match_any_ctx || auto_select_matching_contexts {
+            return true;
+        }
+        (self.ctx & 0xFFFF) == (live_ctx & 0xFFFF) && (self.ctx2 & 0xFFFF) == (live_ctx2 & 0xFFFF)
+    }
+
+    pub fn same_rule(&self, other: &Self) -> bool {
+        self.hookcode.trim() == other.hookcode.trim()
+            && self.hookname.trim() == other.hookname.trim()
+            && self.match_any_ctx == other.match_any_ctx
+            && (self.match_any_ctx
+                || ((self.ctx & 0xFFFF) == (other.ctx & 0xFFFF)
+                    && (self.ctx2 & 0xFFFF) == (other.ctx2 & 0xFFFF)))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum LegacySelectedThread {
+    Sig(String),
+    Matcher(SavedThreadMatcher),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct GameHookProfileWire {
+    #[serde(default)]
+    selected_thread_sig: Option<String>,
+    #[serde(default)]
+    selected_thread: Option<LegacySelectedThread>,
+    #[serde(default)]
+    selected_threads: Vec<SavedThreadMatcher>,
+    #[serde(default)]
+    custom_hook_code: Option<String>,
+    #[serde(default)]
+    custom_hook_codes: Vec<String>,
+    #[serde(default)]
+    codepage: Option<u32>,
+    #[serde(default)]
+    use_custom_hook_settings: bool,
+    #[serde(default)]
+    host_settings: Option<HookHostSettings>,
+}
+
 /// Per-game remembered text-hook configuration stored directly inside `games.json`
 /// under `game["texthook"]` (and optionally mirrored in `texthook_profiles.json` for
 /// standalone persistence / fallback).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "GameHookProfileWire")]
 pub struct GameHookProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_thread_sig: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_threads: Vec<SavedThreadMatcher>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_hook_codes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codepage: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_custom_hook_settings: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_settings: Option<HookHostSettings>,
+}
+
+impl From<GameHookProfileWire> for GameHookProfile {
+    fn from(wire: GameHookProfileWire) -> Self {
+        let mut out = Self {
+            selected_thread_sig: wire
+                .selected_thread_sig
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            selected_threads: Vec::new(),
+            custom_hook_codes: Vec::new(),
+            codepage: wire.codepage.filter(|&cp| cp > 0),
+            use_custom_hook_settings: wire.use_custom_hook_settings,
+            host_settings: wire.host_settings.map(HookHostSettings::normalized),
+        };
+        for m in wire.selected_threads {
+            out.add_selected_thread(m);
+        }
+        // Migrate legacy `selected_thread` (v2.4.7 string or struct) with zero loss.
+        if let Some(legacy) = wire.selected_thread {
+            match legacy {
+                LegacySelectedThread::Sig(s) => {
+                    if let Some(m) = SavedThreadMatcher::from_legacy_sig(&s) {
+                        out.add_selected_thread(m);
+                    }
+                    if out.selected_thread_sig.is_none() && !s.trim().is_empty() {
+                        out.selected_thread_sig = Some(s.trim().to_string());
+                    }
+                }
+                LegacySelectedThread::Matcher(m) => {
+                    if out.selected_thread_sig.is_none() && !m.hookcode.trim().is_empty() {
+                        out.selected_thread_sig = Some(m.canonical_sig());
+                    }
+                    out.add_selected_thread(m);
+                }
+            }
+        }
+        // Migrate legacy `selected_thread_sig` when `selected_threads` was empty.
+        if out.selected_threads.is_empty() {
+            if let Some(ref sig) = out.selected_thread_sig {
+                if let Some(m) = SavedThreadMatcher::from_legacy_sig(sig) {
+                    out.add_selected_thread(m);
+                }
+            }
+        }
+        // Migrate legacy single `custom_hook_code` into `custom_hook_codes`.
+        if let Some(single) = wire.custom_hook_code {
+            out.add_hook_code(&single);
+        }
+        for code in wire.custom_hook_codes {
+            out.add_hook_code(&code);
+        }
+        out
+    }
 }
 
 impl GameHookProfile {
@@ -204,8 +598,87 @@ impl GameHookProfile {
             .map(str::trim)
             .unwrap_or("")
             .is_empty()
+            && self.selected_threads.is_empty()
             && self.custom_hook_codes.is_empty()
             && self.codepage.is_none()
+            && !self.use_custom_hook_settings
+            && self.host_settings.is_none()
+    }
+
+    pub fn add_selected_thread(&mut self, mut matcher: SavedThreadMatcher) -> bool {
+        matcher.hookname = matcher.hookname.trim().to_string();
+        matcher.hookcode = matcher.hookcode.trim().to_string();
+        if matcher.hookcode.is_empty() {
+            return false;
+        }
+        if matcher.match_any_ctx {
+            self.selected_threads.retain(|existing| {
+                !(existing.hookcode.trim() == matcher.hookcode
+                    && SavedThreadMatcher::hook_name_compatible(
+                        &existing.hookname,
+                        &matcher.hookname,
+                    ))
+            });
+            self.selected_threads.push(matcher);
+            return true;
+        }
+        if self
+            .selected_threads
+            .iter()
+            .any(|existing| existing.same_rule(&matcher) || (existing.match_any_ctx && existing.matches(&matcher.hookname, &matcher.hookcode, matcher.ctx, matcher.ctx2, false)))
+        {
+            return false;
+        }
+        self.selected_threads.push(matcher);
+        true
+    }
+
+    pub fn matches_thread(
+        &self,
+        hook_name: &str,
+        hook_code: &str,
+        ctx: u64,
+        ctx2: u64,
+        auto_select_matching_contexts: bool,
+    ) -> bool {
+        if !self.selected_threads.is_empty() {
+            return self.selected_threads.iter().any(|m| {
+                m.matches(
+                    hook_name,
+                    hook_code,
+                    ctx,
+                    ctx2,
+                    auto_select_matching_contexts,
+                )
+            });
+        }
+        if let Some(ref sig) = self.selected_thread_sig {
+            if let Some(m) = SavedThreadMatcher::from_legacy_sig(sig) {
+                return m.matches(
+                    hook_name,
+                    hook_code,
+                    ctx,
+                    ctx2,
+                    auto_select_matching_contexts,
+                );
+            }
+        }
+        false
+    }
+
+    /// Resolve effective 7 LunaTranslator host settings for this game against global defaults.
+    pub fn effective_host_settings(&self, global: &TextHookSettings) -> HookHostSettings {
+        let mut base = global.host_settings();
+        if self.use_custom_hook_settings {
+            if let Some(custom) = self.host_settings {
+                return custom.normalized();
+            }
+        }
+        // Preserve legacy v2.4.7 per-game codepage override if present.
+        if let Some(cp) = self.codepage {
+            base.codepage = normalize_codepage(cp);
+        }
+        base.normalized()
     }
 
     pub fn add_hook_code(&mut self, code: &str) -> bool {
