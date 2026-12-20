@@ -272,6 +272,8 @@ export type LibrarySortBy =
 export type LibrarySortDir = "asc" | "desc";
 
 export interface UiConfig {
+  font_family?: string;
+  font_apply_all?: boolean;
   sidebar_collapsed?: boolean;
   library_view?: "list" | "grid";
   library_filter?: string;

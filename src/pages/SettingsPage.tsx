@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -20,6 +21,7 @@ import {
   type MessageDialogState,
 } from "../components/Dialogs";
 import { useI18n } from "../i18n";
+import { fontStack, recommendedFonts } from "../lib/fonts";
 import { usePointerReorder } from "../lib/pointerReorder";
 import {
   DEFAULT_PRESENCE,
@@ -178,6 +180,47 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   const [presenceTab, setPresenceTab] = useState(0);
 
   // ---- General state ----
+  const [fontFamily, setFontFamily] = useState(config.ui?.font_family ?? "");
+  const [fontApplyAll, setFontApplyAll] = useState(config.ui?.font_apply_all ?? false);
+  const [installedFonts, setInstalledFonts] = useState<string[] | null>(null);
+  const fontsRequested = useRef(false);
+  useEffect(() => {
+    if (!active || fontsRequested.current) return;
+    fontsRequested.current = true;
+    void invoke<string[]>("list_system_fonts_cmd")
+      .then((fonts) => setInstalledFonts(Array.isArray(fonts) ? fonts : []))
+      .catch(() => setInstalledFonts([]));
+  }, [active]);
+
+  const savedFont = config.ui?.font_family;
+  const fontOptions = useMemo(() => {
+    const installed = new Map(installedFonts?.map((name) => [name.toLowerCase(), name]));
+    const pinned = recommendedFonts.flatMap((name) => installed.get(name.toLowerCase()) ?? []);
+    const choices = installedFonts?.length ? installedFonts : recommendedFonts;
+    const missing = savedFont && (!installedFonts || !choices.includes(savedFont));
+    return (
+      <>
+        <option value="">{tr("Auto (Default)")}</option>
+        {missing && (
+          <option value={savedFont}>
+            {installed.size && !installed.has(savedFont.toLowerCase())
+              ? fmtTr(tr("%s (not installed)"), savedFont) : savedFont}
+          </option>
+        )}
+        {pinned.length > 0 && (
+          <optgroup label={tr("Recommended CJK")}>
+            {pinned.map((name) => <option key={name} value={name}>{name}</option>)}
+          </optgroup>
+        )}
+        {installedFonts && (
+          <optgroup label={installed.size ? tr("All installed fonts") : tr("Common Windows fonts")}>
+            {choices.map((name) => <option key={name} value={name}>{name}</option>)}
+          </optgroup>
+        )}
+      </>
+    );
+  }, [installedFonts, savedFont, tr]);
+
   const [clientId, setClientId] = useState(config.client_id || "");
   const [closeToTray, setCloseToTray] = useState(config.close_to_tray !== false);
   const [startWindows, setStartWindows] = useState(false);
@@ -289,6 +332,8 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   // Hydrate form fields from config once loaded (and whenever reloadData updates config)
   const syncFromConfig = useCallback(
     (cfg: AppConfig) => {
+      setFontFamily(cfg.ui?.font_family ?? "");
+      setFontApplyAll(cfg.ui?.font_apply_all ?? false);
       setClientId(cfg.client_id || "");
       setCloseToTray(cfg.close_to_tray !== false);
       setDebugLog(Boolean(cfg.debug_log));
@@ -917,6 +962,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
 
     const nextConfig: AppConfig = {
       ...configRef.current,
+      ui: { ...configRef.current.ui, font_family: fontFamily, font_apply_all: fontApplyAll },
       client_id: clientId.trim(),
       debug_log: debugLog,
       close_to_tray: closeToTray,
@@ -1182,6 +1228,40 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                 <div className="help">
                   {tr("Switches the interface language immediately \u2014 no restart needed.")}
                 </div>
+              </div>
+
+              <div className="settings-field-group settings-font">
+                <label className="settings-label" htmlFor="ui-font">{tr("Font")}</label>
+                <select
+                  id="ui-font"
+                  className="select"
+                  value={fontFamily}
+                  onWheel={(e) => e.currentTarget.blur()}
+                  onChange={(e) => setFontFamily(e.target.value)}
+                >
+                  {fontOptions}
+                </select>
+                <label className="checkbox-label" data-disabled={!fontFamily}>
+                  <input
+                    type="checkbox"
+                    className="checkbox"
+                    disabled={!fontFamily}
+                    checked={fontApplyAll}
+                    aria-describedby="font-hint"
+                    onChange={(e) => setFontApplyAll(e.target.checked)}
+                  />
+                  <span>{tr("Also apply to English / Latin UI")}</span>
+                </label>
+                <div id="font-hint" className="help">
+                  {tr("Leave unchecked to change only CJK text and keep English and numbers in Segoe UI.")}
+                </div>
+                <output
+                  className="font-preview"
+                  aria-label={tr("Font preview")}
+                  style={{ fontFamily: fontStack(language, fontFamily, fontApplyAll) }}
+                >
+                  {tr("終のステラ · 繁體中文 / 简体中文 · Reading 12,345 chars/hr")}
+                </output>
               </div>
 
               <div className="settings-field-group" style={{ marginTop: 14 }}>

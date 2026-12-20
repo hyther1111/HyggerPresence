@@ -116,6 +116,18 @@ fn parse_time_input_cmd(text: String) -> i64 {
 }
 
 #[tauri::command]
+async fn list_system_fonts_cmd() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(desktop::list_installed_fonts)
+            .await
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+#[tauri::command]
 fn load_config_cmd() -> Value {
     store::load_config()
 }
@@ -2776,6 +2788,7 @@ pub fn run() {
             format_time_cmd,
             parse_time_input_cmd,
             load_config_cmd,
+            list_system_fonts_cmd,
             save_config_cmd,
             update_config_section_cmd,
             load_games_cmd,

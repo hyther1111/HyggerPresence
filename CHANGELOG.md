@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.11 - 2026-12-20
+
+- **Choose a local font** in Settings → General. Preview Japanese, Traditional Chinese, Simplified Chinese, English and numbers before saving. Keep Segoe UI for English and numbers, or apply your font to the whole interface.
+- **Auto** now prefers Japanese fonts for titles like 終のステラ in the English interface. Traditional and Simplified Chinese interfaces keep their respective Chinese fonts first for CJK text.
+- **Text Hook** matches dialogue history and thread previews to the game’s Japanese, Traditional Chinese or Simplified Chinese codepage in Auto mode. UTF-8 follows the interface font, and a custom font takes precedence.
+
 ## 2.4.10 - 2026-12-20
 
 - **Folder import** keeps your results open while you add unsure games one by one. Cancel or press Escape to return to the same tab. Saving moves the game to Imported with a Manual badge and updates both counts.

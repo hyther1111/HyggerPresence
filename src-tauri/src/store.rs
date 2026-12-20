@@ -66,7 +66,29 @@ fn normalize_sort_dir(val: Option<&Value>) -> &'static str {
     }
 }
 
+fn sanitize_font_family(value: &Value) -> String {
+    let name = value.as_str().unwrap_or("").trim();
+    if name.starts_with('@') || name.chars().any(|c| {
+        c.is_control() || matches!(c, '"' | '\'' | '\\' | ';' | '{' | '}' | '\u{2028}' | '\u{2029}')
+    }) {
+        return String::new();
+    }
+    name.chars().take(128).collect::<String>().trim_end().to_owned()
+}
+
+fn normalize_font_fields(ui: &mut Map<String, Value>) {
+    if let Some(family) = ui.get_mut("font_family") {
+        *family = Value::String(sanitize_font_family(family));
+    }
+    if let Some(all) = ui.get_mut("font_apply_all") {
+        *all = Value::Bool(all.as_bool().unwrap_or(false));
+    }
+}
+
 fn normalize_ui_config(ui: &mut Map<String, Value>) {
+    ui.entry("font_family").or_insert(json!(""));
+    ui.entry("font_apply_all").or_insert(json!(false));
+    normalize_font_fields(ui);
     let cw = clamp_cover_width(ui.get("cover_width"));
     ui.insert("cover_width".to_string(), json!(cw));
     let sb = normalize_sort_by(ui.get("sort_by"));
@@ -76,6 +98,7 @@ fn normalize_ui_config(ui: &mut Map<String, Value>) {
 }
 
 fn sanitize_ui_fields_if_present(ui: &mut Map<String, Value>) {
+    normalize_font_fields(ui);
     if ui.contains_key("cover_width") {
         let cw = clamp_cover_width(ui.get("cover_width"));
         ui.insert("cover_width".to_string(), json!(cw));
@@ -149,6 +172,8 @@ pub fn default_config() -> Value {
         "record_time": true,
         "window": {},
         "ui": {
+            "font_family": "",
+            "font_apply_all": false,
             "cover_width": COVER_WIDTH_DEFAULT,
             "sort_by": SORT_BY_DEFAULT,
             "sort_dir": SORT_DIR_DEFAULT,
@@ -1102,6 +1127,40 @@ pub fn ensure_startup_entry(config: &mut Value) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir_in;
+
+    #[test]
+    fn ui_fonts_default_sanitize_and_round_trip() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test_tmp");
+        fs::create_dir_all(&base).unwrap();
+        let dir = tempdir_in(base).unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"ui":{"cover_width":190}}"#).unwrap();
+        let mut cfg = load_config_from(&path);
+        assert_eq!(cfg["ui"]["font_family"], "");
+        assert_eq!(cfg["ui"]["font_apply_all"], false);
+
+        cfg["ui"]["font_family"] = json!("  微軟正黑體 UI  ");
+        cfg["ui"]["font_apply_all"] = json!(true);
+        save_config_to(&path, &cfg).unwrap();
+        let saved = load_config_from(&path);
+        assert_eq!(saved["ui"]["font_family"], "微軟正黑體 UI");
+        assert_eq!(saved["ui"]["font_apply_all"], true);
+        assert_eq!(saved["ui"]["cover_width"], 190);
+
+        for bad in ["x\";color:red", "'quoted'", "a;b", "x{y}", "a\nb", "a\0b", "a\\b", "@Meiryo"] {
+            let patch = json!({"font_family": bad, "font_apply_all": "false"});
+            let raw = json!({"ui": patch});
+            write_json_atomic(&path, &raw).unwrap();
+            let loaded = load_config_from(&path);
+            assert_eq!(loaded["ui"]["font_family"], "");
+            assert_eq!(loaded["ui"]["font_apply_all"], false);
+            save_config_to(&path, &raw).unwrap();
+            assert_eq!(read_json_value(&path)["ui"]["font_family"], "");
+            update_config_section_in(&path, "ui", &patch).unwrap();
+            assert_eq!(read_json_value(&path)["ui"]["font_family"], "");
+        }
+        assert_eq!(sanitize_font_family(&json!("字".repeat(150))), "字".repeat(128));
+    }
 
     #[test]
     fn test_shortcut_stores_tray_argument() {

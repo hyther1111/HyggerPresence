@@ -46,7 +46,7 @@ async function run() {
         theme: reading ? location.search.slice(1) || "dark" : "m3e_dark",
         language: "en",
         auto_check: tools,
-        ui: {},
+        ui: location.search === "?missing-font" ? {font_family: "Absent Family"} : {},
         vndb: { api_token: "fixture", enable_search: true, enable_list_sync: Boolean(libEnhance) },
       };
       const auto = tools && location.search === "?auto";
@@ -250,6 +250,10 @@ async function run() {
           },
         ];
       }
+      window.setHookCodepage = (cp) => {
+        hook.active_codepage = cp;
+        window.emit("texthook://state", structuredClone(hook));
+      };
       window.hookState = (patch, enabled = true) => {
         Object.assign(analytics, patch);
         hook.settings.enabled = enabled;
@@ -389,7 +393,8 @@ async function run() {
             if (cmd === "texthook_state_cmd") return structuredClone(hook);
             if (cmd === "texthook_logs_cmd") return [];
             if (cmd === "texthook_history_page_cmd") {
-              return { game_key: "v1", entries: [], file_size_bytes: 0, total_lines: 0, total_lines_exact: true, has_more: false, next_before_offset: 0 };
+              const entries = [{id: 1, ts: 1700000000, session: "a", text: "終のステラ"}];
+              return { game_key: "v1", entries, file_size_bytes: 20, total_lines: 1, total_lines_exact: true, has_more: false, next_before_offset: 0 };
             }
             if (cmd === "texthook_validate_filter_regex_cmd") {
               if (args.pattern === "(?i)hello") return null; // Rust inline flags
@@ -548,6 +553,8 @@ async function run() {
           return (
             {
               save_custom_cover_file_cmd: "C:\\Fixture\\full.png",
+              list_system_fonts_cmd: location.search === "?no-fonts" ? null
+                : ["Arial", "Fixture Sans", "Meiryo UI", "Yu Gothic UI"],
               load_config_cmd: config,
               reload_data_cmd:{config,games,summary:{games:9,sessions:121},engine_state:{record_time:true,presence_enabled:true}},
               import_legacy_cmd:["games.json"],
@@ -558,7 +565,7 @@ async function run() {
               load_games_cmd: structuredClone(games),
               startup_enabled_cmd: false,
               startup_status_cmd: { enabled: false, target: "", exists: false, current_exe: "" },
-              app_info: { app_dir: "Fixture", version: "2.4.10" },
+              app_info: { app_dir: "Fixture", version: "2.4.11" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -627,6 +634,18 @@ async function run() {
       assert.equal(errors.length, 0, errors.join("\n"));
     };
     await el(".library-table tbody tr").first().waitFor();
+    assert.equal((await calls("list_system_fonts_cmd")).length, 0);
+    const stacks = {
+      en: '"Segoe UI", "Yu Gothic UI", "Meiryo UI", "Microsoft JhengHei UI", "Microsoft YaHei UI", sans-serif',
+      zh_TW: '"Segoe UI", "Microsoft JhengHei UI", "Yu Gothic UI", "Meiryo UI", "Microsoft YaHei UI", sans-serif',
+      zh_CN: '"Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI", "Meiryo UI", "Microsoft JhengHei UI", sans-serif',
+    };
+    const fontPicker = el("#ui-font");
+    const applyAll = el(".settings-font input");
+    const preview = el(".font-preview");
+    const saveSettings = () => el(".settings-save-bar button").click();
+    const appFont = () => p.evaluate(() => document.documentElement.style.getPropertyValue("--app-font"));
+    const computedFont = (locator) => locator.evaluate((node) => getComputedStyle(node).fontFamily);
     if (process.env.HYGGER_LIBRARY_ENHANCEMENTS_TEST) {
       const rowTitles = () =>
         el(".library-table tbody tr td:first-child").allInnerTexts();
@@ -1242,7 +1261,39 @@ async function run() {
       await patInput.fill("(?i)hello");
       await srRow.locator(".th-regex-error").waitFor({ state: "detached" });
 
+      const checkDialogue = async (cp, expected) => {
+        await p.evaluate((code) => window.setHookCodepage(code), cp);
+        await p.waitForFunction((stack) =>
+          [".th-thread-preview", ".th-history-text"].every((selector) => {
+            const node = document.querySelector(selector);
+            return node && getComputedStyle(node).fontFamily === stack;
+          }), expected);
+      };
+      await checkDialogue(950, stacks.zh_TW);
+      await checkDialogue(932, stacks.en);
+      await checkDialogue(936, stacks.zh_CN);
+      await checkDialogue(65001, stacks.en);
+      await nav(5);
+      await fontPicker.selectOption("Fixture Sans");
+      await saveSettings();
+      await nav(4);
+      await checkDialogue(950, stacks.en.replace('"Segoe UI"', '"Segoe UI", "Fixture Sans"'));
       await check("hook parity");
+
+      for (const scenario of ["missing-font", "no-fonts"]) {
+        await p.goto("http://localhost/?" + scenario);
+        await el(".library-table tbody tr").first().waitFor();
+        await nav(5);
+        await fontPicker.locator("optgroup").first().waitFor({ state: "attached" });
+        if (scenario === "missing-font") {
+          assert.equal(await fontPicker.inputValue(), "Absent Family");
+          await fontPicker.selectOption("");
+          await fontPicker.selectOption("Absent Family");
+        } else {
+          await fontPicker.selectOption("Yu Gothic UI");
+        }
+      }
+      console.log("PASS Text Hook codepage fonts, custom override, unavailable font and preset fallback");
       console.log("PASS multi-thread selection, hex/Embed badges, saved codes, per-game Advanced HOOK Settings, and 18-filter chain UI");
       return;
     }
@@ -1733,6 +1784,41 @@ async function run() {
     await el(".shot-folder").first().waitFor();
     await save("shots");
     await nav(5);
+    await fontPicker.locator("optgroup").first().waitFor({state: "attached"});
+    assert.equal((await calls("list_system_fonts_cmd")).length, 1);
+    assert.equal(await fontPicker.inputValue(), "");
+    assert.equal(await applyAll.isDisabled(), true);
+    assert.deepEqual(await fontPicker.locator("optgroup").evaluateAll((groups) =>
+      groups.map((group) => [group.label, ...Array.from(group.children, (o) => o.value)])), [
+      ["Recommended CJK", "Yu Gothic UI", "Meiryo UI"],
+      ["All installed fonts", "Arial", "Fixture Sans", "Meiryo UI", "Yu Gothic UI"],
+    ]);
+    assert.equal(await appFont(), stacks.en);
+    assert.match(await preview.innerText(), /終のステラ.*繁體中文.*简体中文.*Reading 12,345/);
+    await fontPicker.selectOption("Fixture Sans");
+    const cjkOnly = stacks.en.replace('"Segoe UI"', '"Segoe UI", "Fixture Sans"');
+    const full = '"Fixture Sans", ' + stacks.en;
+    assert.equal(await computedFont(preview), cjkOnly);
+    assert.equal(await appFont(), stacks.en);
+    await saveSettings();
+    assert.equal(await appFont(), cjkOnly);
+    assert.equal((await calls("save_config_cmd")).at(-1).config.ui.font_apply_all, false);
+    await applyAll.check();
+    assert.equal(await computedFont(preview), full);
+    assert.equal(await appFont(), cjkOnly);
+    await saveSettings();
+    assert.equal(await appFont(), full);
+    assert.equal(await computedFont(el("body")), full);
+    const fontEvents = (await calls("plugin:event|emit")).filter((args) => args.event === "config://font");
+    assert.equal(fontEvents.at(-1).payload, full);
+    const savedUI = (await calls("save_config_cmd")).at(-1).config.ui;
+    assert.equal(savedUI.font_family, "Fixture Sans");
+    assert.equal(savedUI.font_apply_all, true);
+    await applyAll.uncheck();
+    await fontPicker.selectOption("");
+    await saveSettings();
+    assert.equal(await appFont(), stacks.en);
+    console.log("PASS lazy font picker, CJK and full UI drafts, persistence and Auto reset");
     for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
       await el("select:has(option[value=dark])").first().selectOption(theme);
       for (const lang of Object.keys(locales)) {
@@ -1741,6 +1827,31 @@ async function run() {
           (t) => document.querySelector(".btn-nav")?.textContent.includes(t),
           locales[lang].Library || "Library",
         );
+        assert.equal(await appFont(), stacks[lang]);
+        assert.equal(await computedFont(preview), stacks[lang]);
+        for (const mode of ["auto", "cjk", "full"]) {
+          if (mode === "cjk") await fontPicker.selectOption("Yu Gothic UI");
+          if (mode === "full") {
+            await applyAll.check();
+            assert.equal(await computedFont(preview), '"Yu Gothic UI", ' + stacks[lang]);
+          }
+          for (const [width, height] of [[1120, 780], [940, 640]]) {
+            await p.setViewportSize({width, height});
+            await preview.scrollIntoViewIfNeeded();
+            const overflow = await el(".settings-page").evaluate((page) => {
+              const nodes = [page, ...page.querySelectorAll(
+                ".settings-tab-pane, .settings-scroll-body, .settings-field-group, .settings-font > *, .settings-save-bar"
+              )];
+              return nodes.filter((n) => n.scrollWidth > n.clientWidth ||
+                (!n.matches(".settings-scroll-body") && n.scrollHeight > n.clientHeight))
+                .map((n) => [n.className, n.scrollWidth - n.clientWidth, n.scrollHeight - n.clientHeight]);
+            });
+            assert.deepEqual(overflow, [], [theme, lang, mode, width, height, JSON.stringify(overflow)].join(" "));
+          }
+        }
+        await applyAll.uncheck();
+        await fontPicker.selectOption("");
+        assert.equal(await appFont(), stacks[lang]);
         for (let i = 0; i < 6; i++) {
           await nav(i);
           await check(theme + lang + " page " + i);

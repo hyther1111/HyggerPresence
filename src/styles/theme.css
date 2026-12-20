@@ -29,7 +29,7 @@
   --yellow: #facc15;
 
   --edge: 16px;
-  --font-ui: "Segoe UI", "Microsoft JhengHei UI", "Meiryo UI", sans-serif;
+  --font-ui: var(--app-font, "Segoe UI", "Yu Gothic UI", "Meiryo UI", "Microsoft JhengHei UI", "Microsoft YaHei UI", sans-serif);
   --font-mono: Consolas, "Courier New", monospace;
 }
 
@@ -3007,6 +3007,27 @@ body.is-pointer-reordering * {
   gap: 7px;
 }
 
+.settings-font {
+  margin-top: 14px;
+  min-width: 0;
+}
+
+.settings-font .select {
+  width: min(100%, 320px);
+  min-width: 0;
+}
+
+.font-preview {
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface2);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .settings-label {
   color: var(--text);
   font-weight: 500;
@@ -5766,6 +5787,11 @@ body.tray-popup-mode #root {
   font-weight: 700;
   background: var(--accent);
   color: var(--on-accent);
+}
+
+.th-history-text,
+.th-thread-preview {
+  font-family: var(--dialogue-font, var(--font-ui));
 }
 
 .th-thread-preview {

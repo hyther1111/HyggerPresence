@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import { ToolBadge, useToolUpdates } from "../components/ToolUpdates";
 import { ReadingRates } from "../components/Wordcount";
 import { languageLabel, publishReading, readingKey, useWordcountRevision } from "../lib/reading";
+import { dialogueFonts } from "../lib/fonts";
 import { fmtTr } from "../lib/format";
 import { MessageDialog } from "../components/Dialogs";
 import type {
@@ -26,6 +27,7 @@ import type {
 
 interface TextHookPageProps {
   openUpdates: () => void;
+  autoFont: boolean;
   configuredEnabled: boolean;
   onSettings: (settings: TextHookConfig) => void;
   active: boolean;
@@ -218,7 +220,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function TextHookPage({ openUpdates, active, engineState, flash, configuredEnabled, onSettings }: TextHookPageProps) {
+export function TextHookPage({ openUpdates, active, engineState, flash, autoFont, configuredEnabled, onSettings }: TextHookPageProps) {
   const { tr } = useI18n();
 
   const { pending, clear, local } = useToolUpdates();
@@ -1221,7 +1223,10 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   }, [history.length, historyTotalLines, historyTotalExact, historyFileBytes]);
 
   return (
-    <div className="texthook-page">
+    <div
+      className="texthook-page"
+      style={{ "--dialogue-font": autoFont ? dialogueFonts[activeCodepage] : undefined } as React.CSSProperties}
+    >
       {/* Top Status & Primary Controls Card */}
       <div className="card texthook-header-card">
         <div className="texthook-header-row">

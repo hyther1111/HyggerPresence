@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { applyThemeToDocument, resolveThemePalette } from "../theme";
+import { fontStack } from "../lib/fonts";
+import type { AppConfig } from "../types";
 
 interface TrayMenuLabels {
   menu_label?: string;
@@ -64,6 +66,28 @@ function statusDotColor(statusState: string): string {
 
 export function TrayMenuApp() {
   const [state, setState] = useState<TrayMenuState>(DEFAULT_STATE);
+  const [appFont, setAppFont] = useState(() => fontStack());
+
+  useEffect(() => {
+    // The popup may be created after the main window's initial font event.
+    let initial = true;
+    const subscription = listen<string>("config://font", ({ payload }) => {
+      initial = false;
+      setAppFont(payload);
+    });
+    void invoke<AppConfig>("load_config_cmd").then((cfg) => {
+      if (initial && cfg) setAppFont(fontStack(cfg.language, cfg.ui?.font_family, cfg.ui?.font_apply_all));
+    }).catch(() => {});
+    return () => {
+      initial = false;
+      void subscription.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    document.documentElement.style.setProperty("--app-font", appFont);
+  }, [appFont]);
+
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -115,6 +139,7 @@ export function TrayMenuApp() {
     const measured = Math.ceil(el.getBoundingClientRect().height) + 20;
     void invoke("tray_menu_resize_cmd", { height: measured }).catch(() => {});
   }, [
+    appFont,
     state.pending_update,
     state.game_title,
     state.status_label,

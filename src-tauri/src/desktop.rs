@@ -499,9 +499,62 @@ pub fn pick_folder(
         .next()
 }
 
+#[cfg(windows)]
+pub fn list_installed_fonts() -> Vec<String> {
+    use std::collections::BTreeMap;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+    };
+
+    unsafe extern "system" fn collect(
+        font: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        data: LPARAM,
+    ) -> i32 {
+        // GDI calls us synchronously with the map passed below and a borrowed LOGFONTW.
+        let names = &mut *(data.0 as *mut BTreeMap<String, String>);
+        let face = &(*font).lfFaceName;
+        let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+        if let Ok(family) = String::from_utf16(&face[..end]) {
+            let name = family.trim();
+            if !name.is_empty() && !name.starts_with('@') {
+                names.entry(name.to_lowercase()).or_insert_with(|| name.to_owned());
+            }
+        }
+        1
+    }
+
+    let mut names = BTreeMap::<String, String>::new();
+    let filter = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    unsafe {
+        let screen = HWND::default();
+        let dc = GetDC(screen);
+        if !dc.is_invalid() {
+            let data = LPARAM(&mut names as *mut _ as isize);
+            EnumFontFamiliesExW(dc, &filter, Some(collect), data, 0);
+            ReleaseDC(screen, dc);
+        }
+    }
+    names.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_fonts_are_sorted_unique_horizontal_families() {
+        let fonts = list_installed_fonts();
+        assert!(!fonts.is_empty());
+        assert!(fonts.iter().all(|f| !f.trim().is_empty() && !f.starts_with('@')));
+        assert!(fonts.windows(2).all(|pair| pair[0].to_lowercase() < pair[1].to_lowercase()));
+    }
 
     #[test]
     fn test_read_le_profiles_parses_xml() {

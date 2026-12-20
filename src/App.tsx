@@ -1,7 +1,8 @@
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { fontStack } from "./lib/fonts";
 import { preferences, type Component, type Preferences } from "./lib/updates";
 import { ToolBanner, ToolUpdates, useToolChecks } from "./components/ToolUpdates";
 import { Sidebar as SidebarView } from "./components/Sidebar";
@@ -51,9 +52,18 @@ interface ReloadDataResult {
 }
 
 export default function App() {
-  const { tr, setLanguage, reloadTranslations } = useI18n();
+  const { tr, language, setLanguage, reloadTranslations } = useI18n();
 
   const [config, setConfig] = useState<AppConfig>({});
+  const appFont = useMemo(
+    () => fontStack(language, config.ui?.font_family, config.ui?.font_apply_all),
+    [language, config.ui?.font_family, config.ui?.font_apply_all],
+  );
+  useLayoutEffect(() => {
+    document.documentElement.style.setProperty("--app-font", appFont);
+    void emit("config://font", appFont).catch(() => {});
+  }, [appFont]);
+
   const [themeKey, setThemeKey] = useState<ThemeKey>("dark");
   const [m3eSeed, setM3eSeed] = useState<string>(M3E_SEED_DEFAULT);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
@@ -578,6 +588,7 @@ export default function App() {
           <section className="page-panel page-panel-scroll" data-active={activeTab === 4 ? "true" : "false"}>
             <TextHookPage
               openUpdates={openUpdates}
+              autoFont={!config.ui?.font_family}
               configuredEnabled={!!config.texthook?.enabled}
               onSettings={syncTextHookSettings}
               active={refreshTab === 4}
