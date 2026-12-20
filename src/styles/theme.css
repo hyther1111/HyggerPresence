@@ -2554,6 +2554,26 @@ body.is-pointer-reordering * {
   margin-inline-start: auto;
 }
 
+.reading-speed::before { content: var(--speed-prefix, ""); }
+.reading-speed::after { content: var(--speed-suffix, ""); }
+.reading-meta > .reading-speed { white-space: normal; }
+
+.rate-summary, .reading-rates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  align-items: baseline;
+  font-size: 8.5pt;
+  font-variant-numeric: tabular-nums;
+  color: var(--subtext);
+}
+
+.rate-summary { justify-content: space-between; overflow-wrap: anywhere; }
+.reading-rates b { color: var(--text); white-space: nowrap; }
+.th-metric-box .reading-rates { display: grid; gap: 2px; }
+.th-metric-box .reading-rates > span { display: flex; justify-content: space-between; gap: 10px; }
+.th-metric-sub .reading-rates { font-size: inherit; }
+
 .reading-language {
   padding: 1px 6px;
   border-radius: 999px;
@@ -3153,6 +3173,10 @@ body.is-pointer-reordering * {
   justify-content: center;
   z-index: var(--z-modal);
   animation: modalFadeIn 140ms ease-out both;
+}
+
+.modal-backdrop:has(.folder-import-modal[inert]) {
+  z-index: calc(var(--z-modal) - 1);
 }
 
 .modal-dialog {

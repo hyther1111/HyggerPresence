@@ -147,6 +147,10 @@ pub(crate) struct Scan {
     has_runtime_cn_patch: bool,
     #[serde(alias = "total_chars_no_punct")]
     chars_no_punct: u64,
+    #[serde(alias = "total_chars_all", alias = "total_chars")]
+    chars_all: Option<u64>,
+    jp_chars_all: Option<u64>,
+    cn_chars_all: Option<u64>,
     #[serde(alias = "unique_chars_no_punct")]
     unique_chars: u64,
     jp_chars_no_punct: u64,
@@ -164,6 +168,10 @@ struct LanguageCount {
     code: String,
     chars_no_punct: u64,
     unique_chars: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed_cph: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed_with_punct_cph: Option<u64>,
 }
 
 fn language_code(label: &str) -> Option<&'static str> {
@@ -192,6 +200,8 @@ fn add_count(counts: &mut Vec<LanguageCount>, code: &str, total: u64, unique: u6
             code: code.into(),
             chars_no_punct: total,
             unique_chars: unique,
+            speed_cph: None,
+            speed_with_punct_cph: None,
         });
     }
 }
@@ -298,6 +308,28 @@ impl Scan {
         });
         self.language_counts = counts;
         self
+    }
+
+    // Whole-script estimate only. Do not pair a translated script with
+    // punctuation counts belonging to a different language.
+    fn set_script_rates(&mut self, seconds: f64) {
+        use crate::texthook::stats::compute_reading_speed_cph;
+        let single = self.language_counts.len() == 1;
+        let primary = language_code(&self.language);
+        for count in &mut self.language_counts {
+            let n = count.chars_no_punct;
+            let all = match count.code.as_str() {
+                "jp" if n == self.jp_chars_no_punct => self.jp_chars_all,
+                code if chinese(code) && n == self.cn_chars_no_punct => self.cn_chars_all,
+                _ => None,
+            }.or_else(|| {
+                (n == self.chars_no_punct && (single || primary == Some(count.code.as_str())))
+                    .then_some(self.chars_all).flatten()
+            });
+            count.speed_cph = compute_reading_speed_cph(n, seconds);
+            count.speed_with_punct_cph = all.filter(|&a| a >= n && count.speed_cph.is_some())
+                .and_then(|a| compute_reading_speed_cph(a, seconds));
+        }
     }
 
     fn needs_vfs(&self) -> bool {
@@ -648,6 +680,10 @@ pub(crate) fn resolve_game_dir_from_path(raw: &Path) -> Result<PathBuf, String> 
     if raw.is_dir() {
         return game_path(raw);
     }
+    if crate::desktop::shortcut::is_link(raw) {
+        let folder = crate::desktop::shortcut::resolve(raw).folder.ok_or("Game directory not found")?;
+        return game_path(&folder);
+    }
     let parent = raw.parent().ok_or("Missing game directory")?;
     game_path(parent)
 }
@@ -845,10 +881,7 @@ fn auto_scan(
     {
         return Ok(false);
     }
-    let Some(parent) = exe.parent() else {
-        return Ok(false);
-    };
-    let path = game_path(parent)?;
+    let path = resolve_game_dir_from_path(exe)?;
     if path.parent().is_none()
         || path.to_string_lossy().starts_with(r"\\")
         || cached(dir, &path).is_some()
@@ -1041,7 +1074,7 @@ pub(crate) async fn wordcount_game_context(
     let service = state.engine_service.clone();
     worker(move |dir| {
         let game_dir = resolve_game_dir_from_path(Path::new(&exe))?;
-        let result = cached(dir, &game_dir);
+        let mut result = cached(dir, &game_dir);
         let needs_vfs = result.as_ref().is_some_and(Scan::needs_vfs);
         let pid = if needs_vfs {
             let mut pids = service
@@ -1054,21 +1087,26 @@ pub(crate) async fn wordcount_game_context(
         } else {
             None
         };
-        let cp = {
+        let (cp, seconds) = {
             let eng = service.engine.lock().unwrap_or_else(|e| e.into_inner());
-            eng.games
+            let game = eng.games
                 .iter()
                 .find(|g| {
                     paths_equal(
                         Path::new(crate::engine::game_str(g, "exe")),
                         Path::new(&exe),
                     )
-                })
-                .and_then(|g| g.pointer("/texthook/codepage"))
+                });
+            let cp = game.and_then(|g| g.pointer("/texthook/codepage"))
                 .or_else(|| eng.config.pointer("/texthook/codepage"))
                 .and_then(|v| v.as_u64())
-                .unwrap_or(CODEPAGE_SHIFT_JIS as u64) as u32
+                .unwrap_or(CODEPAGE_SHIFT_JIS as u64) as u32;
+            let seconds = game.and_then(|g| g.get("total_seconds")).and_then(|v| v.as_f64()).unwrap_or_default();
+            (cp, seconds)
         };
+        if let Some(scan) = &mut result {
+            scan.set_script_rates(seconds);
+        }
         let auto_language = result
             .as_ref()
             .and_then(|s| select_count(&s.language_counts, None, cp))
@@ -1186,6 +1224,20 @@ mod tests {
         serde_json::from_value::<Scan>(json)
             .unwrap()
             .with_languages()
+    }
+
+    #[test]
+    fn paired_and_legacy_scan_rates() {
+        for all in [None, Some(2400)] {
+            let mut data = json!({"chars_no_punct":2000});
+            if let Some(n) = all { data["chars_all"] = json!(n); }
+            let mut scan = parsed(data);
+            scan.set_script_rates(1800.0);
+            assert_eq!(scan.language_counts[0].speed_cph, Some(4000));
+            assert_eq!(scan.language_counts[0].speed_with_punct_cph, all.map(|n| n*2));
+            scan.set_script_rates(0.0);
+            assert_eq!(scan.language_counts[0].speed_cph, None);
+        }
     }
 
     fn multilingual() -> Scan {
@@ -1699,6 +1751,15 @@ mod tests {
         ));
         drop(scan_lock);
         update.try_lock().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shortcut_and_batch_game_dirs() {
+        let (_tmp, link, exe, _) = crate::desktop::shortcut::fixture();
+        let dir = exe.parent().unwrap();
+        assert_eq!(resolve_game_dir_from_path(&link).unwrap(), dir);
+        assert_eq!(resolve_game_dir_from_path(&dir.join("play.bat")).unwrap(), dir);
     }
 
     #[test]

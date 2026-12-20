@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useI18n } from "../i18n";
 import { ToolBadge, useToolUpdates } from "../components/ToolUpdates";
+import { ReadingRates, readingRates } from "../components/Wordcount";
 import { languageLabel, publishReading, readingKey, useWordcountRevision } from "../lib/reading";
 import { fmtTr } from "../lib/format";
 import { MessageDialog } from "../components/Dialogs";
@@ -592,6 +593,24 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   useEffect(() => {
     publishReading(enabled ? analytics : null);
   }, [enabled, analytics]);
+
+  // The detection hero uses the same published reading snapshot. Supply
+  // localized affixes for its existing numeric speed via the theme.
+  const { plain, full } = readingRates(enabled ? analytics : null);
+  useEffect(() => {
+    if (plain == null) return;
+    const style = document.documentElement.style;
+    style.setProperty("--speed-prefix", JSON.stringify(tr("Without punctuation") + " "));
+    if (full != null) {
+      style.setProperty("--speed-suffix", JSON.stringify(
+        " · " + tr("With punctuation") + " " + full.toLocaleString() + " " + tr("chars/hr"),
+      ));
+    }
+    return () => {
+      style.removeProperty("--speed-prefix");
+      style.removeProperty("--speed-suffix");
+    };
+  }, [plain, full, tr]);
 
   useEffect(() => {
     if (analytics) {
@@ -1419,21 +1438,12 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                 )}
               >
                 <span className="th-metric-label">{tr("Reading Speed")}</span>
-                <span className="th-metric-value">
-                  {analytics?.session_speed_cph != null
-                    ? `${analytics.session_speed_cph.toLocaleString()} ${tr("chars/hr")}`
-                    : analytics?.overall_speed_cph != null
-                      ? `${analytics.overall_speed_cph.toLocaleString()} ${tr("chars/hr")}`
-                      : "—"}
-                </span>
-                {analytics?.session_speed_cph != null &&
-                  analytics?.overall_speed_cph != null &&
-                  analytics.overall_speed_cph !== analytics.session_speed_cph && (
+                {plain != null ? <ReadingRates plain={plain} full={full} /> : "—"}
+                {analytics?.session_speed_cph != null && analytics.overall_speed_cph != null &&
+                  (analytics.overall_speed_cph !== plain || analytics.overall_speed_with_punct_cph !== full) && (
                     <span className="th-metric-sub">
-                      {fmtTr(
-                        tr("Avg %s chars/hr"),
-                        analytics.overall_speed_cph.toLocaleString(),
-                      )}
+                      {tr("Average")}
+                      <ReadingRates plain={analytics.overall_speed_cph} full={analytics.overall_speed_with_punct_cph} />
                     </span>
                   )}
               </div>

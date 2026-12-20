@@ -1284,5 +1284,16 @@
   "Done": "Done",
   "No items in this category.": "No items in this category.",
   "Parent folder": "Parent folder",
-  "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified.": "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified."
+  "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified.": "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified.",
+  "Game file": "Game file",
+  "Select game file": "Select game file",
+  "Path to the game (.exe, .lnk, .bat)": "Path to the game (.exe, .lnk, .bat)",
+  "Folder only — click Browse… to choose a game file (.exe, .lnk, .bat).": "Folder only — click Browse… to choose a game file (.exe, .lnk, .bat).",
+  "Without punctuation": "Without punctuation",
+  "With punctuation": "With punctuation",
+  "Average": "Average",
+  "Estimated speed (full script ÷ playtime)": "Estimated speed (full script ÷ playtime)",
+  "Show the game file in Explorer": "Show the game file in Explorer",
+  "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?": "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?",
+  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?"
 }

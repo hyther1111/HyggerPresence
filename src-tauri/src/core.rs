@@ -15,7 +15,7 @@ use std::sync::{LazyLock, Mutex};
 // ====================== CONFIG CONSTANTS ======================
 
 /// Match `hp2/core.py:39` (bump on every release to match the GitHub tag).
-pub const APP_VERSION: &str = "2.4.9";
+pub const APP_VERSION: &str = "2.4.10";
 pub const GITHUB_REPO: &str = "hyther1111/HyggerPresence";
 
 pub const DATA_DIR_NAME: &str = "HyggerPresence";

@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useI18n } from "../i18n";
 import { fmtTr } from "../lib/format";
-import type { FolderImportReport, UnsureFolderItem } from "../types";
+import { AddGameDialog } from "./GameDialogs";
+import type { AppConfig, GameEntry, FolderImportReport, UnsureFolderItem } from "../types";
 import { ModalShell } from "./Dialogs";
 
 interface FolderImportProgressPayload {
@@ -38,11 +39,13 @@ function formatUnsureReason(item: UnsureFolderItem, tr: (s: string) => string): 
 
 export function FolderImportDialog({
   onImported,
-  onAddManually,
+  config,
+  onAdd,
   onClose,
 }: {
   onImported: () => Promise<void>;
-  onAddManually: (folderPath: string, cleanedTitle: string) => void;
+  config: AppConfig;
+  onAdd: (game: GameEntry) => Promise<void>;
   onClose: () => void;
 }) {
   const { tr } = useI18n();
@@ -56,6 +59,7 @@ export function FolderImportDialog({
     folder_name: "",
   });
   const [report, setReport] = useState<FolderImportReport | null>(null);
+  const [manual, setManual] = useState<UnsureFolderItem | null>(null);
   const [activeTab, setActiveTab] = useState<ResultTab>("imported");
   const [error, setError] = useState("");
 
@@ -128,6 +132,7 @@ export function FolderImportDialog({
   };
 
   const handleClose = () => {
+    if (manual) return;
     if (scanning) {
       stopScan();
       return;
@@ -141,8 +146,9 @@ export function FolderImportDialog({
       : 0;
 
   return (
+    <>
     <ModalShell title={tr("Import from folder")} width={680} onClose={handleClose}>
-      <div className="col folder-import-modal" style={{ gap: 12 }}>
+      <div inert={!!manual} className="col folder-import-modal" style={{ gap: 12 }}>
         {!report && (
           <>
             <div className="sub" style={{ lineHeight: 1.45 }}>
@@ -318,7 +324,7 @@ export function FolderImportDialog({
                             </div>
                             <div className="folder-import-match">
                               <span>{item.title}</span>
-                              <span className="sub"> ({item.vndb_id})</span>
+                              {item.vndb_id && <span className="sub"> ({item.vndb_id})</span>}
                             </div>
                           </div>
                           <span
@@ -326,7 +332,7 @@ export function FolderImportDialog({
                             data-kind={item.path_kind}
                             title={item.assigned_path}
                           >
-                            {item.path_kind === "auto_exe"
+                            {item.path_kind === "manual" ? tr("Manual") : item.path_kind === "auto_exe"
                               ? tr("Auto .exe")
                               : tr("Folder only")}
                           </span>
@@ -355,12 +361,7 @@ export function FolderImportDialog({
                           <button
                             type="button"
                             className="btn folder-import-manual-btn"
-                            onClick={() =>
-                              onAddManually(
-                                item.folder_path,
-                                item.cleaned_query || item.folder_name,
-                              )
-                            }
+                            onClick={() => setManual(item)}
                           >
                             {tr("Add manually\u2026")}
                           </button>
@@ -418,5 +419,30 @@ export function FolderImportDialog({
         )}
       </div>
     </ModalShell>
+    {manual && (
+      <AddGameDialog
+        config={config}
+        initialExe={manual.folder_path}
+        initialSearchQuery={manual.cleaned_query || manual.folder_name}
+        onClose={() => setManual(null)}
+        onAdd={async (game) => {
+          await onAdd(game);
+          setReport(prev => prev && ({
+            ...prev,
+            unsure: prev.unsure.filter(item => item.folder_path !== manual.folder_path),
+            imported: [...prev.imported, {
+              folder_name: manual.folder_name,
+              folder_path: manual.folder_path,
+              assigned_path: game.exe || "",
+              path_kind: "manual",
+              vndb_id: game.vndb_id || "",
+              title: game.title || game.original || manual.folder_name,
+              exe_count: 0,
+            }],
+          }));
+        }}
+      />
+    )}
+    </>
   );
 }

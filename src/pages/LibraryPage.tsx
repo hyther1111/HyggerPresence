@@ -694,6 +694,11 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   const [notesTooltip, setNotesTooltip] = useState("");
   const notesTimerRef = useRef<number | null>(null);
 
+  const addGame = async (game: GameEntry) => {
+    await onSaveGames([...gamesRef.current, game]);
+    void onRefreshEngine();
+  };
+
   // Context menu & modals
   const [menuState, setMenuState] = useState<{
     x: number;
@@ -702,7 +707,6 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
   } | null>(null);
   const [dialog, setDialog] = useState<MessageDialogState | null>(null);
   const [showAddDialog, setShowAddDialog] = useState(false);
-  const [addPrefill, setAddPrefill] = useState<{ exe: string; searchQuery: string } | null>(null);
   const [showFolderImport, setShowFolderImport] = useState(false);
   const [editingGame, setEditingGame] = useState<GameEntry | null>(null);
   const [coverPickerGame, setCoverPickerGame] = useState<GameEntry | null>(null);
@@ -1416,7 +1420,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
         setDialog({
           title: tr("Start"),
           message: tr(
-            "This game does not have an executable linked yet.\n\nOpen the editor to pick its .exe now?",
+            "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?",
           ),
           kind: "confirm",
           onConfirm: () => setEditingGame(game),
@@ -1433,7 +1437,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
           setDialog({
             title: tr("Start"),
             message: tr(
-              "This game is linked to a folder only \u2014 no executable (.exe) is selected yet.\n\nOpen Game Details to pick its .exe now?",
+              "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?",
             ),
             kind: "confirm",
             onConfirm: () => setEditingGame(game),
@@ -2413,10 +2417,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
         <button
           type="button"
           className="btn library-tb-btn"
-          onClick={() => {
-            setAddPrefill(null);
-            setShowAddDialog(true);
-          }}
+          onClick={() => setShowAddDialog(true)}
         >
           {tr("Add game")}
         </button>
@@ -2461,7 +2462,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
         <button
           type="button"
           className="btn library-tb-btn"
-          title={tr("Show the game's .exe in Explorer")}
+          title={tr("Show the game file in Explorer")}
           onClick={() => void openInFolderOf(selectedGame)}
         >
           {tr("Open in folder")}
@@ -2501,16 +2502,8 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
       {showAddDialog && (
         <AddGameDialog
           config={config}
-          initialExe={addPrefill?.exe}
-          initialSearchQuery={addPrefill?.searchQuery}
-          onAdd={(newGame) => {
-            const next = [...gamesRef.current, newGame];
-            void onSaveGames(next).then(() => onRefreshEngine());
-          }}
-          onClose={() => {
-            setShowAddDialog(false);
-            setAddPrefill(null);
-          }}
+          onAdd={addGame}
+          onClose={() => setShowAddDialog(false)}
         />
       )}
 
@@ -2519,11 +2512,8 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
           onImported={async () => {
             await onRefreshEngine();
           }}
-          onAddManually={(folderPath, cleanedTitle) => {
-            setShowFolderImport(false);
-            setAddPrefill({ exe: folderPath, searchQuery: cleanedTitle });
-            setShowAddDialog(true);
-          }}
+          config={config}
+          onAdd={addGame}
           onClose={() => setShowFolderImport(false)}
         />
       )}

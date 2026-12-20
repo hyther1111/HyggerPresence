@@ -13,7 +13,7 @@ Automatic Discord Rich Presence, playtime tracking, multi-platform VN ratings, r
    - Paste it in **Settings → General → Discord Application ID** and click **Save**.
    *(Playtime tracking, statistics, routes, and screenshots all work even without a Discord ID.)*
 3. Add a game in **Library → Add game**:
-   - Pick the game's `.exe`.
+   - Pick the game's `.exe`, Windows shortcut (`.lnk`), or batch file (`.bat`).
    - Search for the title directly using **Search VNDB** (or paste a VNDB link/ID like `v2002`), then click **Add**.
 4. Launch the game — Hygger Presence detects it automatically, tracks your active reading time, and updates your Discord profile.
 
@@ -35,7 +35,7 @@ Automatic Discord Rich Presence, playtime tracking, multi-platform VN ratings, r
 - **Manual + VNDB Dual Source Tracking:** Games can carry both `Manual` and `On VNDB List` flags, so turning VNDB sync off keeps your manual titles (including manual entries that are also on your VNDB list).
 - **VNDB Search:** Search visual novels by title (English, Japanese, or romaji) directly inside **Add game** and **Game Details**.
 - **VNDB API Token *(Optional)*:** Link a personal token from [vndb.org/u/tokens](https://vndb.org/u/tokens) under **Settings → VNDB & Ratings** to unlock optional, individually toggleable features:
-  - **VNDB Library Sync:** Import your entire VNDB list (Playing, Finished, Stalled, Dropped, Wishlist) into your Library with a **Stop** button for long jobs. Unlinked entries can be attached to a local `.exe` anytime.
+  - **VNDB Library Sync:** Import your entire VNDB list (Playing, Finished, Stalled, Dropped, Wishlist) into your Library with a **Stop** button for long jobs. Unlinked entries can be linked to a local `.exe`, `.lnk`, or `.bat` anytime.
   - **Inline VNDB List Management:** Edit your VNDB list entry directly inside **Game Details** — change labels, cast integer votes (`1`–`10`), pick start/finish dates via calendar popups, edit personal notes, attach releases, or open VNDB to vote playtime.
   - **Auto-Mark "Playing":** Automatically set a game's status to *Playing* on VNDB when launched (requires `listwrite` permission; never overwrites *Finished* titles).
 
@@ -49,8 +49,12 @@ Fetch scores and rankings across major visual novel databases concurrently (indi
 Double-click any game (or click **Edit**) to open **Game Details** in one clean view:
 - **Start** button with normal launch and configured launcher presets right in the header.
 - Dedicated platform rating cards for **VNDB (Weighted / Average)**, **Bangumi**, and **ErogameScape (Median / Average)**.
-- Original & romanized titles, `.exe` path, collapsible advanced fields (extra process names, Bangumi/EGS IDs), total playtime, and cover picker.
+- Original & romanized titles, game path, collapsible advanced fields (extra process names, Bangumi/EGS IDs), total playtime, and cover picker.
 - Embedded **VNDB List** card and inline **Routes** editor with read-order tracking, categories, drag-and-drop reordering, and cumulative totals.
+
+When using a shortcut, select the shortcut itself to preserve its launch arguments. For a batch file, keep it in the game folder. **Open in folder** selects the file you picked. **Word Count** scans the resolved game folder.
+
+**Reading speed** shows characters per hour both without and with punctuation. Text Hook and Statistics use active hooked reading time. Word Count divides the full script by playtime, so its estimate is most useful after finishing a game. A missing punctuation count leaves only the available rate visible.
 
 ### Discord Rich Presence & Variables
 Customize **Reading**, **Paused**, and **Idle** templates independently under **Settings → Presence**, with live previews on the **Detection** page.
@@ -115,7 +119,7 @@ npm install
 npm run tauri dev
 ```
 
-To build the standalone single-file executable (`outputs/v2.4.9/HyggerPresence.exe`):
+To build the standalone single-file executable (`outputs/v2.4.10/HyggerPresence.exe`):
 
 ```bash
 npm run build:release

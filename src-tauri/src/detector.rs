@@ -5,6 +5,7 @@
 //! exclusive folder rule, and focus resolution (including ancestor PIDs & emulator pause).
 
 use crate::core::{debug_log, IDLE_THRESHOLD, PROCESS_SNAPSHOT_MAX_AGE};
+use crate::desktop::shortcut;
 use crate::emulators::{
     emulator_key_from_exe, entry_emulator_key, inspect_eden_pid, inspect_ryujinx_pid,
     is_emulator_entry, is_known_emulator_exe, match_vita3k_game, normalize_ryujinx_title_id,
@@ -219,6 +220,93 @@ pub struct Detector {
     last_emu_log_sig: Option<EmuLogSig>,
     lib_names_sig: Vec<String>,
     lib_names_cache: HashSet<String>,
+}
+
+// Only shortcuts and scripts use this matcher. Never infer a match from a
+// shared basename: wrappers frequently launch a different game process.
+struct IndirectGame {
+    exe: Option<String>,
+    prefix: Option<String>,
+    blocked: bool,
+    aliases: HashSet<String>,
+    link: bool,
+}
+
+impl IndirectGame {
+    fn new(path: &Path, aliases: HashSet<String>) -> Self {
+        let target = shortcut::resolve(path);
+        let exe = target.exe.as_deref().map(norm_path_key);
+        let prefix = target
+            .folder
+            .as_deref()
+            .map(norm_path_key)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{s}{}", std::path::MAIN_SEPARATOR));
+        Self {
+            blocked: exe.as_deref().is_some_and(is_known_emulator_exe),
+            exe,
+            prefix,
+            aliases,
+            link: shortcut::is_link(path),
+        }
+    }
+
+    fn score(&self, name: &str, path: Option<&Path>) -> i32 {
+        if self.blocked || is_known_emulator_exe(name) {
+            return 0;
+        }
+        let alias = self.aliases.contains(name);
+        if shortcut::is_helper(name) && !(self.link && alias) {
+            return 0;
+        }
+        if let Some(path) = path.map(norm_path_key) {
+            if self.exe.as_ref() == Some(&path) {
+                return 100;
+            }
+            if !alias
+                && name.ends_with(".exe")
+                && self
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|base| path.starts_with(base))
+            {
+                return 60;
+            }
+        }
+        if alias {
+            70
+        } else {
+            0
+        }
+    }
+
+    fn matches(
+        &self,
+        env: &dyn SystemEnv,
+        procs: &[ProcEntry],
+        paths: &mut HashMap<u32, Option<PathBuf>>,
+    ) -> (i32, HashSet<u32>) {
+        let mut best = 0;
+        let mut pids = HashSet::new();
+        if self.blocked {
+            return (best, pids);
+        }
+        for entry in procs {
+            let name = &entry.name_lower;
+            if shortcut::is_helper(name) && !(self.link && self.aliases.contains(name)) {
+                continue;
+            }
+            let path = paths
+                .entry(entry.pid)
+                .or_insert_with(|| env.process_exe(entry.pid));
+            let score = self.score(name, path.as_deref());
+            if score > 0 {
+                best = best.max(score);
+                pids.insert(entry.pid);
+            }
+        }
+        (best, pids)
+    }
 }
 
 impl Default for Detector {
@@ -453,6 +541,9 @@ impl Detector {
         if self.env.is_dir(&path) {
             return Some(path);
         }
+        if shortcut::is_indirect(&path) {
+            return shortcut::resolve(&path).folder;
+        }
         path.parent().map(Path::to_path_buf)
     }
 
@@ -484,6 +575,11 @@ impl Detector {
         };
         if self.is_folder_only_entry(game) {
             return false;
+        }
+        let path = Path::new(Self::game_exe(game));
+        if shortcut::is_indirect(path) {
+            let name = path_basename_lower(&pexe.to_string_lossy());
+            return IndirectGame::new(path, HashSet::new()).score(&name, Some(pexe)) > 0;
         }
         let Some(folder) = self.game_folder(game) else {
             return false;
@@ -565,6 +661,10 @@ impl Detector {
         }
         if raw_exe.is_empty() && extra_names.is_empty() {
             return HashSet::new();
+        }
+        if shortcut::is_indirect(Path::new(raw_exe)) {
+            return IndirectGame::new(Path::new(raw_exe), extra_names)
+                .matches(self.env.as_ref(), &procs, &mut HashMap::new()).1;
         }
         let target_path = self.resolved(raw_exe);
         let target_name = path_basename_lower(raw_exe);
@@ -741,6 +841,16 @@ impl Detector {
             if raw_exe.is_empty() && extra_names.is_empty() {
                 continue;
             }
+            if !folder_only && shortcut::is_indirect(Path::new(raw_exe)) {
+                let (score, pids) = IndirectGame::new(Path::new(raw_exe), extra_names)
+                    .matches(self.env.as_ref(), &procs, &mut exe_of);
+                if score > best_score && !pids.is_empty() {
+                    best = Some(idx);
+                    best_score = score;
+                    best_pids = pids;
+                }
+                continue;
+            }
             let target_name = if folder_only {
                 String::new()
             } else {
@@ -830,7 +940,7 @@ impl Detector {
                 let Some(path) = paths[idx].as_deref() else {
                     continue;
                 };
-                if self.env.is_dir(path) {
+                if self.env.is_dir(path) || shortcut::is_indirect(path) {
                     continue;
                 }
                 let Some(folder) = path.parent() else {
@@ -895,7 +1005,18 @@ impl Detector {
     pub fn library_names(&mut self, games: &[Value]) -> &HashSet<String> {
         let sig: Vec<String> = games
             .iter()
-            .map(|g| Self::game_exe(g).to_string())
+            .map(|g| {
+                let raw = Self::game_exe(g);
+                let path = Path::new(raw);
+                if shortcut::is_indirect(path) {
+                    // A link may be retargeted without editing its library entry.
+                    let modified = shortcut::is_link(path)
+                        .then(|| fs::metadata(path).and_then(|m| m.modified()).ok());
+                    format!("{raw}|{modified:?}|{:?}", g.get("process_names"))
+                } else {
+                    raw.to_string()
+                }
+            })
             .collect();
         if self.lib_names_sig == sig && !self.lib_names_cache.is_empty() {
             return &self.lib_names_cache;
@@ -906,6 +1027,20 @@ impl Detector {
                 for extra in Self::game_extra_names(g) {
                     names.insert(extra);
                 }
+                continue;
+            }
+            let path = Path::new(Self::game_exe(g));
+            if shortcut::is_indirect(path) {
+                let target = shortcut::resolve(path);
+                if let Some(exe) = target.exe {
+                    names.insert(path_basename_lower(&exe.to_string_lossy()));
+                }
+                if let Some(dir) = target.folder {
+                    names.extend(self.env.folder_exe_names(&dir).iter()
+                        .filter(|name| !shortcut::is_helper(name)).cloned());
+                }
+                names.extend(Self::game_extra_names(g).into_iter()
+                    .filter(|name| shortcut::is_link(path) || !shortcut::is_helper(name)));
                 continue;
             }
             let n = path_basename_lower(Self::game_exe(g));
@@ -957,6 +1092,9 @@ impl Detector {
         let extra_names = Self::game_extra_names(game);
         if self.is_folder_only_entry(game) {
             return !pname.is_empty() && extra_names.contains(&pname);
+        }
+        if shortcut::is_indirect(Path::new(raw_exe)) {
+            return IndirectGame::new(Path::new(raw_exe), extra_names).score(&pname, pexe.as_deref()) > 0;
         }
         let target_path = self.resolved(raw_exe);
         let target_name = path_basename_lower(raw_exe);
@@ -1093,5 +1231,122 @@ impl Detector {
             return "Idle";
         }
         "Reading"
+    }
+}
+#[cfg(all(test, windows))]
+mod indirect_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Processes(Mutex<Vec<PathBuf>>);
+    impl SystemEnv for Processes {
+        fn snapshot_processes(&self) -> Arc<Vec<ProcEntry>> {
+            Arc::new(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| ProcEntry {
+                        pid: i as u32 + 1,
+                        ppid: 0,
+                        name_lower: path_basename_lower(&p.to_string_lossy()),
+                    })
+                    .collect(),
+            )
+        }
+        fn process_exe(&self, pid: u32) -> Option<PathBuf> {
+            self.0.lock().unwrap().get(pid as usize - 1).cloned()
+        }
+        fn resolve_path(&self, raw: &str) -> Option<PathBuf> {
+            Some(raw.into())
+        }
+        fn cached_proc_name(&self, _: u32) -> String {
+            String::new()
+        }
+        fn get_foreground_pid(&self) -> Option<u32> {
+            Some(1)
+        }
+        fn foreground_window_title(&self) -> String {
+            String::new()
+        }
+        fn visible_window_titles_for_pid(&self, _: u32) -> Vec<String> {
+            vec![]
+        }
+        fn get_ancestor_pids(&self, _: u32) -> Vec<u32> {
+            vec![]
+        }
+        fn folder_exe_names(&self, _: &Path) -> Arc<HashSet<String>> {
+            Arc::default()
+        }
+        fn inspect_ryujinx(&self, _: u32, _: &str) -> Option<EmulatorMatchInfo> {
+            None
+        }
+        fn inspect_eden(&self, _: u32, _: &str) -> Option<EmulatorMatchInfo> {
+            None
+        }
+        fn effective_idle_seconds(&self) -> f64 {
+            0.0
+        }
+        fn pid_exists(&self, pid: u32) -> bool {
+            self.process_exe(pid).is_some()
+        }
+    }
+
+    #[test]
+    fn outside_wrapper_link_game_handoff() {
+        let (tmp, link, exe, wrapper) = shortcut::fixture();
+        let games = [json!({"exe":link})];
+        let dir = exe.parent().unwrap();
+        let env = Arc::new(Processes(Mutex::new(vec![
+            exe.clone(),
+            wrapper,
+            tmp.path().join("game.exe"),
+        ])));
+        let mut detector = Detector::new(env.clone());
+        assert_eq!(detector.game_folder(&games[0]).as_deref(), Some(dir));
+        assert_eq!(
+            detector.find_active_game(&games),
+            Some((0, HashSet::from([1])))
+        );
+        assert!(!detector.pid_matches_game(&games, 2, 0));
+        *env.0.lock().unwrap() = vec![dir.join("AlphaROMdiE.exe"), dir.join("bin/game2.exe")];
+        assert_eq!(
+            detector.find_active_game(&games),
+            Some((0, HashSet::from([2])))
+        );
+        assert_eq!(detector.get_game_pids(&games, 0), HashSet::from([2]));
+        assert!(detector.pid_matches_game(&games, 2, 0));
+        assert!(!detector.pid_matches_game(&games, 1, 0));
+        let alias = [json!({"exe":link, "process_names":["AlphaROMdiE.exe"]})];
+        assert!(detector.pid_matches_game(&alias, 1, 0));
+    }
+
+    #[test]
+    fn batch_ignores_shell_and_helpers() {
+        let dir = Path::new(r"C:\Fixture\VN");
+        let games = [json!({"exe":dir.join("play.BAT"),"process_names":["cmd.exe"]})];
+        let env = Arc::new(Processes(Mutex::new(
+            [
+                "game.exe",
+                "cmd.exe",
+                "conhost.exe",
+                "pwsh.exe",
+                "crashpad_handler.exe",
+                "LEProc.exe",
+            ]
+            .iter()
+            .map(|s| dir.join(s))
+            .collect(),
+        )));
+        let mut detector = Detector::new(env.clone());
+        assert_eq!(
+            detector.find_active_game(&games),
+            Some((0, HashSet::from([1])))
+        );
+        assert_eq!(detector.get_game_pids(&games, 0), HashSet::from([1]));
+        env.0.lock().unwrap().remove(0);
+        assert_eq!(detector.find_active_game(&games), None);
+        assert!(!detector.is_game_running(&games, 0));
     }
 }

@@ -1284,5 +1284,16 @@
   "Done": "完成",
   "No items in this category.": "此分类暂无项目。",
   "Parent folder": "父文件夹",
-  "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified.": "系统会将第一层子文件夹名称与 VNDB 进行严格匹配，绝不会修改您的游戏文件夹。"
+  "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified.": "系统会将第一层子文件夹名称与 VNDB 进行严格匹配，绝不会修改您的游戏文件夹。",
+  "Game file": "游戏文件",
+  "Select game file": "选择游戏文件",
+  "Path to the game (.exe, .lnk, .bat)": "游戏路径（.exe、.lnk、.bat）",
+  "Folder only — click Browse… to choose a game file (.exe, .lnk, .bat).": "仅文件夹 — 点击「浏览…」选择游戏文件（.exe、.lnk、.bat）。",
+  "Without punctuation": "不含标点",
+  "With punctuation": "含标点",
+  "Average": "平均",
+  "Estimated speed (full script ÷ playtime)": "预估阅读速度（全文字数 ÷ 游玩时间）",
+  "Show the game file in Explorer": "在文件资源管理器中显示游戏文件",
+  "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?": "此游戏仅关联了文件夹。\n\n要打开游戏详情选择游戏文件（.exe、.lnk、.bat）吗？",
+  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "尚未关联游戏文件。\n\n要打开编辑器选择文件（.exe、.lnk、.bat）吗？"
 }

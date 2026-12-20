@@ -5,6 +5,8 @@ import { ColorPickerDialog, MessageDialog, type MessageDialogState } from "../co
 import { ContextMenu } from "../components/ContextMenu";
 import { AllSessionsDialog } from "../components/AllSessionsDialog";
 import { DatePicker } from "../components/DatePicker";
+import { readingKey, useReading } from "../lib/reading";
+import { ReadingRates, readingRates } from "../components/Wordcount";
 import { ReadingHeatmap } from "../components/ReadingHeatmap";
 import { useI18n } from "../i18n";
 import { fmtTr, formatTime } from "../lib/format";
@@ -26,7 +28,7 @@ import {
   type UiSave,
 } from "../lib/statistics";
 import type { ThemePalette } from "../theme";
-import type { AppConfig, GameEntry } from "../types";
+import type { AppConfig, GameEntry, HookAnalyticsSnapshot } from "../types";
 
 const loadShareDialog = () => import("../components/ShareDialog");
 
@@ -149,6 +151,7 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
   const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof readStats>>>();
   const [revision, bump] = useState(0);
   const [selected, select] = useState("");
+  const [savedRates, setSavedRates] = useState<HookAnalyticsSnapshot | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; game: GameStat } | null>(null);
   const [sessions, setSessions] = useState<GameStat | null>();
   const [share, setShare] = useState(false);
@@ -183,6 +186,20 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
   });
   const cache = useRef("");
   const heatmapCache = useRef("");
+  const current = games.find(g => currentId ? g.vndb_id === currentId : currentTitle && g.title === currentTitle);
+  const rateGame = games.find(g => selected && (g.vndb_id || "") + "-" + g.title === selected) ?? current;
+  const rateKey = readingKey(rateGame);
+  const liveRates = useReading(active ? rateKey : "");
+  const rates = readingRates(liveRates ?? (savedRates?.game_key === rateKey ? savedRates : null));
+  useEffect(() => {
+    if (!active || !rateKey || liveRates) return;
+    let cancelled = false;
+    void invoke<HookAnalyticsSnapshot>("texthook_analytics_cmd", {
+      gameKey: rateKey, exe: rateGame?.exe || "", codepageHint: null,
+    }).then(data => { if (!cancelled) setSavedRates(data); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [active, rateKey, rateGame?.exe, !!liveRates, statsRevision]);
+
   const { pending } = usePlayback(active && !!currentTitle && dayFrom <= today && today <= dayTo);
   const label = key === "custom" ? dayFrom + " → " + dayTo : tr(presets[key] || "30 days");
   const setPeriod = (name: string, dates?: Range) =>
@@ -402,6 +419,12 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
           </div>
         ))}
       </div>
+      {rateGame && rates.plain != null && (
+        <div className="card rate-summary stats-rates">
+          <span>{tr("Reading Speed")} · {rateGame.title}</span>
+          <ReadingRates {...rates} />
+        </div>
+      )}
       <div className="card stats-chart">
         <div className="row">
           <div className="caps" style={{ marginRight: "auto" }}>

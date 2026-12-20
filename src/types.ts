@@ -324,11 +324,13 @@ export interface HookAnalyticsSnapshot {
   session_skipped_lines: number;
   session_reading_seconds: number;
   session_speed_cph: number | null;
+  session_speed_with_punct_cph: number | null;
   total_chars_read: number;
   unique_chars_read: number;
   skipped_lines: number;
   hook_reading_seconds: number;
   overall_speed_cph: number | null;
+  overall_speed_with_punct_cph: number | null;
   skip_active: boolean;
   progress_mode: ProgressMode;
   progress_mode_explicit: boolean;

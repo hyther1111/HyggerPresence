@@ -4,6 +4,9 @@
 //! - Opening URLs, revealing `.exe` files in Explorer, opening `%APPDATA%\HyggerPresence`
 //! - Native Windows COM `IFileOpenDialog` file / multi-file / folder pickers
 
+#[path = "shortcut.rs"]
+pub(crate) mod shortcut;
+
 use crate::emulators::{entry_emulator_key, is_emulator_entry, normalize_vita3k_title_id};
 use crate::screenshot;
 use regex::Regex;
@@ -108,6 +111,22 @@ pub fn launch_game(game: &Value, launcher: Option<&Value>) -> Result<(), String>
                 return Ok(());
             }
         }
+    }
+
+    #[cfg(windows)]
+    if shortcut::is_indirect(&exe) {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        // Let Shell read the original link, including its arguments, flags and Start In.
+        let file = to_wide(raw_exe);
+        let dir = to_wide(&cwd.to_string_lossy());
+        let start = if shortcut::is_link(&exe) { PCWSTR::null() } else { PCWSTR(dir.as_ptr()) };
+        let result = unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(file.as_ptr()), PCWSTR::null(), start, SW_SHOWNORMAL)
+        }.0 as isize;
+        return if result > 32 { Ok(()) } else { Err(format!("ShellExecute failed ({result})")) };
     }
 
     // Normal launch (PC or emulator with auto-boot arguments)
@@ -337,7 +356,7 @@ fn run_com_file_dialog(
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
         FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        FOS_NODEREFERENCELINKS, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
 
     // Run on a dedicated STA thread so COM apartment model never conflicts with Tokio/Tauri.
@@ -355,6 +374,9 @@ fn run_com_file_dialog(
                 opts |= FOS_PICKFOLDERS;
             } else {
                 opts |= FOS_FILEMUSTEXIST;
+                if filters.iter().any(|f| f.pattern.split(';').any(|p| p.eq_ignore_ascii_case("*.lnk"))) {
+                    opts |= FOS_NODEREFERENCELINKS;
+                }
             }
             if multi_select {
                 opts |= FOS_ALLOWMULTISELECT;

@@ -1284,5 +1284,16 @@
   "Done": "完成",
   "No items in this category.": "此分類沒有項目。",
   "Parent folder": "上層資料夾",
-  "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified.": "系統會將第一層子資料夾名稱與 VNDB 進行嚴格比對，絕不會修改您的遊戲資料夾。"
+  "Immediate subfolders are matched strictly against VNDB by title. Your game folders are never modified.": "系統會將第一層子資料夾名稱與 VNDB 進行嚴格比對，絕不會修改您的遊戲資料夾。",
+  "Game file": "遊戲檔案",
+  "Select game file": "選擇遊戲檔案",
+  "Path to the game (.exe, .lnk, .bat)": "遊戲路徑（.exe、.lnk、.bat）",
+  "Folder only — click Browse… to choose a game file (.exe, .lnk, .bat).": "僅資料夾 — 點選「瀏覽…」選擇遊戲檔案（.exe、.lnk、.bat）。",
+  "Without punctuation": "不含標點",
+  "With punctuation": "含標點",
+  "Average": "平均",
+  "Estimated speed (full script ÷ playtime)": "預估閱讀速度（全文字數 ÷ 遊玩時間）",
+  "Show the game file in Explorer": "在檔案總管中顯示遊戲檔案",
+  "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?": "此遊戲只連結了資料夾。\n\n要開啟遊戲詳情選擇遊戲檔案（.exe、.lnk、.bat）嗎？",
+  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "尚未連結遊戲檔案。\n\n要開啟編輯器選擇檔案（.exe、.lnk、.bat）嗎？"
 }

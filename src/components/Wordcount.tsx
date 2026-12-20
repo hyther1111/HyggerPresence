@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import { useToolUpdates } from "./ToolUpdates";
 import { languageLabel, useWordcountRevision } from "../lib/reading";
-import type { CountLanguage } from "../types";
+import type { CountLanguage, HookAnalyticsSnapshot } from "../types";
 import { fmtTr } from "../lib/format";
 
 interface EngineStatus {
@@ -16,7 +16,7 @@ interface EngineStatus {
 interface Scan {
   chars_no_punct: number;
   engine: string;
-  language_counts: { code: CountLanguage; chars_no_punct: number; unique_chars: number }[];
+  language_counts: { code: CountLanguage; chars_no_punct: number; unique_chars: number; speed_cph?: number; speed_with_punct_cph?: number }[];
   status: string;
   source?: string;
   has_runtime_cn_patch: boolean;
@@ -34,6 +34,23 @@ interface GameContext {
 
 const status = () => invoke<EngineStatus>("wordcount_get_status");
 const install = () => invoke<EngineStatus>("wordcount_install_or_update");
+
+export function readingRates(data?: HookAnalyticsSnapshot | null) {
+  return data?.session_speed_cph != null
+    ? { plain: data.session_speed_cph, full: data.session_speed_with_punct_cph }
+    : { plain: data?.overall_speed_cph, full: data?.overall_speed_with_punct_cph };
+}
+
+export function ReadingRates({ plain, full }: { plain?: number | null; full?: number | null }) {
+  const { tr } = useI18n();
+  if (plain == null) return null;
+  return (
+    <span className="reading-rates">
+      <span>{tr("Without punctuation")} <b>{plain.toLocaleString()} {tr("chars/hr")}</b></span>
+      {full != null && <span>{tr("With punctuation")} <b>{full.toLocaleString()} {tr("chars/hr")}</b></span>}
+    </span>
+  );
+}
 
 export function GameWordcount({ exe, vndbId }: { exe: string; vndbId?: string }) {
   const { clear } = useToolUpdates();
@@ -162,6 +179,12 @@ export function GameWordcount({ exe, vndbId }: { exe: string; vndbId?: string })
           </button>
         )}
       </div>
+      {result?.status === "Supported" && displayed?.speed_cph != null && (
+        <div className="rate-summary wordcount-rates">
+          <span>{tr("Estimated speed (full script ÷ playtime)")}</span>
+          <ReadingRates plain={displayed.speed_cph} full={displayed.speed_with_punct_cph} />
+        </div>
+      )}
       {prompt && <div className="help" role="status">{tr("Install VN Wordcount Engine to scan this game.")}</div>}
       {game?.needs_vfs && !game.pid && <div className="help">{tr("Start this Kirikiri game to scan encrypted scripts.")}</div>}
       {error && <div className="help selectable-text" role="alert">{tr("Error")} · {tr(error)}</div>}

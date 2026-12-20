@@ -266,11 +266,16 @@ async function run() {
         },
         unregisterCallback: () => {},
         invoke: async (cmd, args = {}, opts = {}) => {
+          if (libEnhance && cmd === "vndb_parse_id_cmd") return args.input;
+          if (libEnhance && cmd === "pick_file_cmd") {
+            logs.push([cmd, args]);
+            return "C:\\Fixture\\Desktop\\Manual Link.lnk";
+          }
           if (cmd === "pick_file_cmd") return "C:\\Fixture\\picked.png";
           if (cmd === "pick_folder_cmd") return "C:\\Fixture\\GalgameShelf";
           if (cmd === "launch_game_cmd") {
             const pth = String(args?.game?.exe || "");
-            if (pth && !pth.toLowerCase().endsWith(".exe")) throw "DIR_ONLY";
+            if (pth && !/\.(exe|lnk|bat|cmd)$/i.test(pth)) throw "DIR_ONLY";
             return null;
           }
           if (cmd === "folder_import_scan_cmd") {
@@ -312,8 +317,8 @@ async function run() {
             );
             return {
               root_dir: args.rootDir,
-              scanned: 4,
-              total_folders: 4,
+              scanned: 5,
+              total_folders: 5,
               cancelled: false,
               imported: [
                 {
@@ -344,6 +349,10 @@ async function run() {
                   cleaned_query: "AmbiguousTitle",
                   reason_code: "ambiguous",
                   reason_detail: "Ambiguous A / Ambiguous B",
+                },
+                {
+                  folder_name: "UnsureTwo", folder_path: "C:\\Fixture\\GalgameShelf\\UnsureTwo",
+                  cleaned_query: "UnsureTwo", reason_code: "low_confidence",
                 },
               ],
               already_in_library: [
@@ -501,7 +510,8 @@ async function run() {
             if (cmd === "wordcount_game_context") return {
               wordcount_lang: selected, auto_language: "zh_cn", game_dir: "C:\\Fixture",
               result: { status: "Supported", source: "known_db", engine: "Ren'Py", notes: [], language_counts: [
-                {code:"jp",chars_no_punct:100000}, {code:"zh_cn",chars_no_punct:50000}, {code:"zh_tw",chars_no_punct:50010}
+                {code:"jp",chars_no_punct:100000}, {code:"zh_cn",chars_no_punct:50000,speed_cph:40000,speed_with_punct_cph:48000},
+                {code:"zh_tw",chars_no_punct:50010,speed_cph:40008}
               ] },
             };
             if (cmd === "wordcount_set_language") {
@@ -548,13 +558,13 @@ async function run() {
               load_games_cmd: structuredClone(games),
               startup_enabled_cmd: false,
               startup_status_cmd: { enabled: false, target: "", exists: false, current_exe: "" },
-              app_info: { app_dir: "Fixture", version: "2.4.9" },
+              app_info: { app_dir: "Fixture", version: "2.4.10" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
               i18n_get_table_cmd: tables[lang],
               i18n_languages_cmd: Object.keys(tables).map((code) => ({ code, label: code })),
-              engine_state_cmd: {
+              engine_state_cmd: window.readingState ?? {
                 record_time: true,
                 presence_enabled: true,
                 rpc_error: "rpc: offline",
@@ -1032,7 +1042,7 @@ async function run() {
       await click("Start import");
       await el(".folder-import-tabs").waitFor();
       await el(".folder-import-tab").nth(0).filter({ hasText: "Imported (2)" }).waitFor();
-      await el(".folder-import-tab").nth(1).filter({ hasText: "Unsure / Skipped (1)" }).waitFor();
+      await el(".folder-import-tab").nth(1).filter({ hasText: "Unsure / Skipped (2)" }).waitFor();
       await el(".folder-import-tab").nth(2).filter({ hasText: "Already in Library (1)" }).waitFor();
       await el('.folder-import-badge[data-kind="auto_exe"]').filter({ hasText: "Auto .exe" }).waitFor();
       await el('.folder-import-badge[data-kind="folder_only"]').filter({ hasText: "Folder only" }).waitFor();
@@ -1053,7 +1063,41 @@ async function run() {
         await el('.modal-dialog input[placeholder*="Search by title"]').inputValue(),
         "AmbiguousTitle",
       );
+      const unsure = el(".folder-import-tab").nth(1);
+      const imported = el(".folder-import-tab").first();
+      const list = el(".folder-import-list");
+      const original = await list.textContent();
+      assert.equal(await el(".modal-dialog").count(), 2);
       await esc();
+      await el(".folder-import-modal:not([inert])").waitFor();
+      assert.equal(await unsure.getAttribute("aria-selected"), "true");
+      assert.equal(await list.textContent(), original);
+      await el(".folder-import-manual-btn").first().click();
+      await click("Cancel");
+      assert.equal(await list.textContent(), original);
+      await el(".folder-import-manual-btn").first().click();
+      await click("Browse…");
+      assert.equal((await calls("pick_file_cmd")).at(-1).filters[0].pattern, "*.exe;*.lnk;*.bat");
+      await el('input[placeholder*="v64038"]').fill("v903");
+      await click("Add");
+      await unsure.filter({hasText: "Unsure / Skipped (1)"}).waitFor();
+      assert.equal(await imported.textContent(), "Imported (3)");
+      assert.equal(await unsure.getAttribute("aria-selected"), "true");
+      assert.doesNotMatch(await list.textContent(), /AmbiguousTitle/);
+      await el(".folder-import-manual-btn").click();
+      await el('input[placeholder*="Path to the game"]').fill("C:\\Fixture\\VN\\Play.bat");
+      await click("Add");
+      await unsure.filter({hasText: "Unsure / Skipped (0)"}).waitFor();
+      assert.equal(await imported.textContent(), "Imported (4)");
+      await imported.click();
+      const manualRows = el('.folder-import-row[data-path-kind="manual"]');
+      assert.equal(await manualRows.count(), 2);
+      assert.match(await manualRows.first().innerText(), /Manual Link.*v903/s);
+      assert.match(await manualRows.last().innerText(), /Play.*Manual/s);
+      assert.doesNotMatch(await manualRows.last().innerText(), /\(\)/);
+      assert.deepEqual((await calls("save_games_cmd")).at(-1).games.slice(-2).map(g=>g.exe),
+        ["C:\\Fixture\\Desktop\\Manual Link.lnk", "C:\\Fixture\\VN\\Play.bat"]);
+      await click("Done");
 
       // Verify newly imported MultiExe VN (folder-only) appears in library and triggers friendly DIR_ONLY dialog on Start
       await el(".library-table tbody tr").filter({ hasText: "MultiExe VN" }).first().click();
@@ -1063,6 +1107,8 @@ async function run() {
       await click("Yes");
       await el(".modal-dialog").getByText("Game Details", { exact: true }).waitFor();
       await el(".modal-dialog").getByText(/Folder only — click Browse/i).waitFor();
+      await el(".form-grid").getByRole("button", {name:"Browse…",exact:true}).first().click();
+      assert.equal((await calls("pick_file_cmd")).at(-1).filters[0].pattern, "*.exe;*.lnk;*.bat");
       await esc();
 
       // 5. All 4 themes x 3 locales in Grid view at both 940x640 and 1120x780 -> single-row header, 0 overflow, 0 errors
@@ -1391,7 +1437,7 @@ async function run() {
         await p.goto("http://localhost/?" + theme);
         await el(".library-table tbody tr").first().waitFor();
         await nav(1);
-        await p.evaluate(() => window.emit("engine://state", {
+        await p.evaluate(() => window.emit("engine://state", window.readingState = {
           sequence: 10, status: "Reading", sampled_at: Date.now()/1000,
           game:{title:"Alpha",exe:"C:\\Fixture\\Alpha.exe",vndb_id:"v1"},
           preview:{title:"Alpha",status:"Reading"},record_time:true,presence_enabled:true,
@@ -1407,7 +1453,8 @@ async function run() {
         await hero.filter({hasText:"Unique Chars"}).waitFor();
         assert.equal(await hero.locator('[role="progressbar"]').count(), 0);
         await p.evaluate(() => window.hookState({progress_mode:"local_scan", progress_language:"zh_cn",
-          is_estimated:true, target_chars:50000, progress_percent:25, session_speed_cph:16000}));
+          is_estimated:true, target_chars:50000, progress_percent:25, session_speed_cph:16000, session_speed_with_punct_cph:19000,
+          overall_speed_cph:14000, overall_speed_with_punct_cph:17000}));
         await hero.filter({hasText:"~Est."}).waitFor();
         assert.match(await hero.textContent(), /25\.0%.*12,500 \/ 50,000.*ZH-CN.*Local Scan.*16,000 chars\/hr/);
         await check(theme);
@@ -1421,6 +1468,8 @@ async function run() {
         await el('[data-testid="wordcount-known-db-badge"]').filter({hasText:"Known DB"}).waitFor();
         await el(".wordcount-language").selectOption("zh_tw");
         await el(".wordcount-row").filter({hasText:"50,010 characters (ZH-TW)"}).waitFor();
+        assert.match(await el(".wordcount-rates").innerText(), /40,008/);
+        assert.doesNotMatch(await el(".wordcount-rates").innerText(), /With punctuation|NaN/);
         await el(".wordcount-language").selectOption("jp");
         await el(".wordcount-row").filter({hasText:"100,000 characters (JP)"}).waitFor();
         await esc();
@@ -1434,6 +1483,43 @@ async function run() {
         await hero.filter({hasText:"Unique Chars"}).waitFor();
         await p.evaluate(() => window.hookState({unique_chars_read:14000}));
         await hero.filter({hasText:"14,000"}).waitFor();
+        for (const vp of [{ width:940, height:640 }, { width:1120, height:780 }]) {
+          await p.setViewportSize(vp);
+          for (const [lang, t] of Object.entries(locales)) {
+            const label = [theme, lang, vp.width].join(" ");
+            const verifyRates = async (selector, plain, full) => {
+              const box = el(selector);
+              await box.filter({hasText:t["Without punctuation"]}).waitFor();
+              const text = await box.innerText();
+              for (const expected of [t["Without punctuation"],t["With punctuation"],plain,full,t["chars/hr"]]) {
+                assert.ok(text.includes(expected), label + " " + selector + " " + text);
+              }
+              assert.equal(await box.evaluate(b => [b, ...b.querySelectorAll("span,b")].some(
+                e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth)), false, label + " " + selector);
+              await check(label);
+            };
+            await nav(5);
+            await el("select:has(option[value=en])").first().selectOption(lang);
+            await nav(4);
+            await verifyRates(".th-metric-box > .reading-rates", "16,000","19,000");
+            await verifyRates(".th-metric-sub .reading-rates", "14,000","17,000");
+            await nav(2);
+            await el(".stats-game").filter({hasText:"Alpha"}).click();
+            await verifyRates(".stats-rates", "16,000","19,000");
+            await nav(0);
+            await el(".library-table tbody tr").first().dblclick();
+            await el(".wordcount-language").selectOption("zh_cn");
+            await verifyRates(".wordcount-rates", "40,000","48,000");
+            await esc();
+            await nav(1);
+            const affixes = await hero.locator(".reading-speed").evaluate(e =>
+              ["::before", "::after"].map(side => getComputedStyle(e, side).content));
+            assert.ok(affixes[0].includes(t["Without punctuation"]) &&
+              affixes[1].includes(t["With punctuation"]) && affixes[1].includes("19,000"), label);
+            await check(label);
+          }
+        }
+        await p.setViewportSize({width:940,height:640});
         await p.evaluate(() => window.hookState({}, false));
         await hero.waitFor({state:"detached"});
         await check(theme);

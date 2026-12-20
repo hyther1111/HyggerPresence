@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.10 - 2026-12-20
+
+- **Folder import** keeps your results open while you add unsure games one by one. Cancel or press Escape to return to the same tab. Saving moves the game to Imported with a Manual badge and updates both counts.
+- **Windows shortcuts and batch files** can now be selected in Add Game and Game Details. Shortcuts preserve launch arguments and working directories, including AlphaROMdiE and Locale Emulator setups. Detection follows the game when it switches executables in the same folder. Word Count can find the game from a shortcut stored elsewhere.
+- **Reading speed** now shows rates without and with punctuation in Detection, Text Hook, Statistics, and Word Count. Word Count estimates speed from the full script and playtime. Older records show only the rate their data supports.
+
 ## 2.4.9 - 2026-12-20
 
 **In short:** Major **Library & Visual Backlog Shelf** upgrade across two steps — customizable responsive cover grid width, visual-only multi-mode sorting with drag-to-reorder protection, and expanded Library filters (Step 1), plus clean folder-only (`is_dir()`) entry support and a strictly read-only **Folder-Title VN Auto-Import** workflow with high-confidence VNDB matching (Step 2).

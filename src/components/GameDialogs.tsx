@@ -59,7 +59,7 @@ export function AddGameDialog({
   config: AppConfig;
   initialExe?: string;
   initialSearchQuery?: string;
-  onAdd: (game: GameEntry) => void;
+  onAdd: (game: GameEntry) => Promise<void>;
   onClose: () => void;
 }) {
   const { tr } = useI18n();
@@ -96,9 +96,9 @@ export function AddGameDialog({
 
   const browseExe = async () => {
     const picked = await invoke<string | null>("pick_file_cmd", {
-      title: tr("Select game executable"),
+      title: tr("Select game file"),
       initialDir: exe.trim() || null,
-      filters: [{ name: tr("Executable"), pattern: "*.exe" }],
+      filters: [{ name: tr("Game file"), pattern: "*.exe;*.lnk;*.bat" }],
     }).catch(() => null);
     if (picked) onExeChange(picked);
   };
@@ -176,7 +176,7 @@ export function AddGameDialog({
       }
     }
 
-    const fallbackTitle = basename(rawExe).replace(/\.exe$/i, "") || vndbId || tr("Untitled");
+    const fallbackTitle = basename(rawExe).replace(/\.(exe|lnk|bat|cmd)$/i, "") || vndbId || tr("Untitled");
     const game: GameEntry = {
       exe: rawExe,
       vndb_id: vndbId,
@@ -236,21 +236,25 @@ export function AddGameDialog({
       }
     }
 
-    setAdding(false);
-    onAdd(game);
-    onClose();
+    try {
+      await onAdd(game);
+      onClose();
+    } catch (err) {
+      setStatusMsg(String(err));
+      setAdding(false);
+    }
   };
 
   return (
-    <ModalShell title={tr("Add game")} width={620} onClose={onClose}>
+    <ModalShell title={tr("Add game")} width={620} onClose={() => { if (!adding) onClose(); }}>
       <div className="col" style={{ gap: 10 }}>
         <div className="form-grid">
-          <label className="form-label">{tr("Executable")}</label>
+          <label className="form-label">{tr("Game file")}</label>
           <input
             type="text"
             className="input"
             value={exe}
-            placeholder={tr("Path to the game's .exe file")}
+            placeholder={tr("Path to the game (.exe, .lnk, .bat)")}
             onChange={(e) => onExeChange(e.target.value)}
           />
           <button type="button" className="btn" onClick={() => void browseExe()}>
@@ -479,9 +483,9 @@ export function GameEditorDialog({
 
   const browseExe = async () => {
     const picked = await invoke<string | null>("pick_file_cmd", {
-      title: tr("Select game executable"),
+      title: tr("Select game file"),
       initialDir: (draft.exe || "").trim() || null,
-      filters: [{ name: tr("Executable"), pattern: "*.exe" }],
+      filters: [{ name: tr("Game file"), pattern: "*.exe;*.lnk;*.bat" }],
     }).catch(() => null);
     if (picked) {
       const detected = emulatorKeyFromExe(picked);
@@ -742,12 +746,12 @@ export function GameEditorDialog({
             />
             <div />
 
-            <label className="form-label">{tr("Executable")}</label>
+            <label className="form-label">{tr("Game file")}</label>
             <input
               type="text"
               className="input"
               value={draft.exe || ""}
-              placeholder={tr("Path to the game's .exe file")}
+              placeholder={tr("Path to the game (.exe, .lnk, .bat)")}
               onChange={(e) => setDraft((prev) => ({ ...prev, exe: e.target.value }))}
             />
             <button type="button" className="btn" onClick={() => void browseExe()}>
@@ -759,7 +763,7 @@ export function GameEditorDialog({
                 <div />
                 <div className="help" style={{ gridColumn: "2 / -1", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span>
-                    {tr("Folder only \u2014 click Browse\u2026 to pick the game's .exe when ready to play.")}
+                    {tr("Folder only \u2014 click Browse\u2026 to choose a game file (.exe, .lnk, .bat).")}
                   </span>
                   <button
                     type="button"

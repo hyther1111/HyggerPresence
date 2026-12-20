@@ -187,6 +187,12 @@ impl StatsStore {
         )? {
             conn.execute_batch("ALTER TABLE hook_game_stats ADD COLUMN progress_mode_explicit INTEGER")?;
         }
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hook_game_stats') WHERE name='chars_all')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("ALTER TABLE hook_game_stats ADD COLUMN chars_all INTEGER")?;
+        }
         Ok(conn)
     }
 
@@ -778,7 +784,7 @@ impl StatsStore {
         conn.query_row(
             "SELECT game_key, total_chars_read, unique_chars_read, skipped_lines, \
              hook_reading_seconds, progress_mode, cn_ratio, custom_target_chars, \
-             jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit \
+             jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit, COALESCE(chars_all, CASE WHEN total_chars_read=0 THEN 0 END) \
              FROM hook_game_stats WHERE game_key = ?1",
             params![key],
             |row| {
@@ -791,6 +797,7 @@ impl StatsStore {
                     hook_reading_seconds: row.get::<_, f64>(4)?.max(0.0),
                     progress_mode: ProgressMode::from_str_lossy(&mode_str),
                     progress_mode_explicit: row.get(12)?,
+                    chars_all: row.get(13)?,
                     cn_ratio: clamp_cn_ratio(row.get::<_, f64>(6)?),
                     custom_target_chars: row.get::<_, i64>(7)?.max(0) as u64,
                     jiten_chars: row.get::<_, i64>(8)?.max(0) as u64,
@@ -829,7 +836,7 @@ impl StatsStore {
             .query_row(
                 "SELECT game_key, total_chars_read, unique_chars_read, skipped_lines, \
                  hook_reading_seconds, progress_mode, cn_ratio, custom_target_chars, \
-                 jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit \
+                 jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit, COALESCE(chars_all, CASE WHEN total_chars_read=0 THEN 0 END) \
                  FROM hook_game_stats WHERE game_key = ?1",
                 params![key],
                 |r| {
@@ -842,6 +849,7 @@ impl StatsStore {
                         hook_reading_seconds: r.get::<_, f64>(4)?.max(0.0),
                         progress_mode: ProgressMode::from_str_lossy(&mode_str),
                         progress_mode_explicit: r.get(12)?,
+                        chars_all: r.get(13)?,
                         cn_ratio: clamp_cn_ratio(r.get::<_, f64>(6)?),
                         custom_target_chars: r.get::<_, i64>(7)?.max(0) as u64,
                         jiten_chars: r.get::<_, i64>(8)?.max(0) as u64,
@@ -907,10 +915,11 @@ impl StatsStore {
             "INSERT INTO hook_game_stats(
                  game_key, total_chars_read, unique_chars_read, skipped_lines,
                  hook_reading_seconds, progress_mode, cn_ratio, custom_target_chars,
-                 jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 jiten_chars, jiten_url, jiten_title, jiten_fetched_at, progress_mode_explicit, chars_all
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(game_key) DO UPDATE SET
                  total_chars_read = excluded.total_chars_read,
+                 chars_all = excluded.chars_all,
                  unique_chars_read = excluded.unique_chars_read,
                  skipped_lines = excluded.skipped_lines,
                  hook_reading_seconds = excluded.hook_reading_seconds,
@@ -936,6 +945,7 @@ impl StatsStore {
                 row.jiten_title,
                 row.jiten_fetched_at,
                 row.progress_mode_explicit,
+                row.chars_all,
             ],
         ) {
             debug_log(&format!("hook stats upsert failed: {err}"));
@@ -1018,6 +1028,7 @@ impl StatsStore {
              ) VALUES (?1, 0, 0, 0, 0.0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(game_key) DO UPDATE SET
                  total_chars_read = 0,
+                 chars_all = 0,
                  unique_chars_read = 0,
                  skipped_lines = 0,
                  hook_reading_seconds = 0.0,

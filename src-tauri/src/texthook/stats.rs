@@ -96,13 +96,16 @@ pub fn clamp_cn_ratio(ratio: f64) -> f64 {
 /// iteration marks (`々`, `ゝ`, `ゞ`, `ヽ`, `ヾ`), and CJK ideographs.
 #[inline]
 pub fn is_jiten_countable_char(ch: char) -> bool {
-    if ch.is_control()
-        || ch.is_whitespace()
-        || matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
-    {
-        return false;
-    }
-    ch.is_alphanumeric()
+    is_visible_char(ch) && ch.is_alphanumeric()
+}
+
+fn is_visible_char(ch: char) -> bool {
+    !ch.is_control() && !ch.is_whitespace()
+        && !matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+}
+
+fn count_with_punctuation(text: &str) -> u64 {
+    text.chars().filter(|&ch| is_visible_char(ch)).count() as u64
 }
 
 /// Normalize a cleaned dialogue line for counting and duplicate-aware hashing:
@@ -215,6 +218,10 @@ impl SkipDetector {
 pub struct HookGameStatsRow {
     pub game_key: String,
     pub total_chars_read: u64,
+    // None means historical lines cannot be recounted. Never mix partial
+    // punctuation totals with an all-time denominator.
+    #[serde(default)]
+    pub chars_all: Option<u64>,
     pub unique_chars_read: u64,
     pub skipped_lines: u64,
     pub hook_reading_seconds: f64,
@@ -238,6 +245,7 @@ impl HookGameStatsRow {
         Self {
             game_key: game_key.into(),
             total_chars_read: 0,
+            chars_all: Some(0),
             unique_chars_read: 0,
             skipped_lines: 0,
             hook_reading_seconds: 0.0,
@@ -369,11 +377,13 @@ pub struct HookAnalyticsSnapshot {
     pub session_skipped_lines: u64,
     pub session_reading_seconds: f64,
     pub session_speed_cph: Option<u64>,
+    pub session_speed_with_punct_cph: Option<u64>,
     pub total_chars_read: u64,
     pub unique_chars_read: u64,
     pub skipped_lines: u64,
     pub hook_reading_seconds: f64,
     pub overall_speed_cph: Option<u64>,
+    pub overall_speed_with_punct_cph: Option<u64>,
     pub skip_active: bool,
     pub progress_mode: ProgressMode,
     pub cn_ratio: f64,
@@ -397,7 +407,8 @@ pub struct ReadingAnalyticsTracker {
     pending_hashes: Vec<i64>,
     removed_hashes: Vec<i64>,
     // Undo only the last line's contribution, never elapsed reading time.
-    last_line: Option<(LineAnalyticsOutcome, Option<i64>, SkipDetector)>,
+    last_line: Option<(LineAnalyticsOutcome, Option<i64>, SkipDetector, u64)>,
+    session_chars_all: u64,
     skip_detector: SkipDetector,
     pub session_total_chars: u64,
     pub session_unique_chars: u64,
@@ -415,6 +426,7 @@ impl ReadingAnalyticsTracker {
             pending_hashes: Vec::new(),
             removed_hashes: Vec::new(),
             last_line: None,
+            session_chars_all: 0,
             skip_detector: SkipDetector::new(),
             session_total_chars: 0,
             session_unique_chars: 0,
@@ -449,7 +461,11 @@ impl ReadingAnalyticsTracker {
     /// A growing redraw supersedes the last logical line, including its skip
     /// sample and any unique hash it introduced before a periodic DB flush.
     pub fn replace_last_line(&mut self, text: &str, now_ms: u64, count_skipped: bool) {
-        if let Some((last, inserted, detector)) = self.last_line.take() {
+        if let Some((last, inserted, detector, all)) = self.last_line.take() {
+            self.session_chars_all -= all;
+            if let Some(total) = &mut self.row.chars_all {
+                *total -= all;
+            }
             self.skip_detector = detector;
             if last.counted_total {
                 self.row.total_chars_read -= last.char_count;
@@ -486,7 +502,21 @@ impl ReadingAnalyticsTracker {
         let before = self.skip_detector.clone();
         let pending = self.pending_hashes.len();
         let outcome = self.count_line(text, now_ms, count_skipped_in_progress);
-        self.last_line = Some((outcome, self.pending_hashes.get(pending).copied(), before));
+        // Punctuation-only dialogue has no progress contribution but still
+        // contributes visible characters outside a skip burst.
+        let all = if outcome.counted_total || (outcome.char_count == 0 && !self.is_skipping(now_ms)) {
+            count_with_punctuation(text)
+        } else {
+            0
+        };
+        if all > 0 {
+            self.session_chars_all = self.session_chars_all.saturating_add(all);
+            if let Some(total) = &mut self.row.chars_all {
+                *total = total.saturating_add(all);
+            }
+            self.dirty = true;
+        }
+        self.last_line = Some((outcome, self.pending_hashes.get(pending).copied(), before, all));
         outcome
     }
 
@@ -622,6 +652,8 @@ impl ReadingAnalyticsTracker {
     /// while preserving Jiten metadata, progress mode, CN ratio, and custom target.
     pub fn reset_counters(&mut self) {
         self.row.total_chars_read = 0;
+        self.row.chars_all = Some(0);
+        self.session_chars_all = 0;
         self.row.unique_chars_read = 0;
         self.row.skipped_lines = 0;
         self.row.hook_reading_seconds = 0.0;
@@ -681,11 +713,15 @@ impl ReadingAnalyticsTracker {
             session_skipped_lines: self.session_skipped_lines,
             session_reading_seconds: self.session_reading_seconds,
             session_speed_cph,
+            session_speed_with_punct_cph: session_speed_cph.and_then(|_|
+                compute_reading_speed_cph(self.session_chars_all, self.session_reading_seconds)),
             total_chars_read: self.row.total_chars_read,
             unique_chars_read: self.row.unique_chars_read,
             skipped_lines: self.row.skipped_lines,
             hook_reading_seconds: self.row.hook_reading_seconds,
             overall_speed_cph,
+            overall_speed_with_punct_cph: overall_speed_cph.and_then(|_|
+                compute_reading_speed_cph(self.row.chars_all?, self.row.hook_reading_seconds)),
             skip_active: self.skip_detector.is_skipping(now_ms),
             progress_mode: mode,
             progress_mode_explicit: explicit,
@@ -777,4 +813,34 @@ impl HookLogBuffer {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+#[cfg(test)]
+#[test]
+fn paired_speed_counts_redraw_and_persistence() {
+    let line = "「你 好！」A,\tB。\n★　";
+    assert_eq!(count_jiten_chars(line), 4);
+    assert_eq!(count_with_punctuation(line), 10);
+    let mut tracker = ReadingAnalyticsTracker::new(HookGameStatsRow::new_for_game("v1", 932), HashSet::new());
+    tracker.observe_line("start…", 0, false);
+    tracker.replace_last_line(&line.repeat(15), 2000, false);
+    for _ in 0..12 { tracker.advance_reading_time(5.0, true, 3000); }
+    let snapshot = tracker.snapshot(3000);
+    assert_eq!(snapshot.session_speed_cph, Some(3600));
+    assert_eq!(snapshot.session_speed_with_punct_cph, Some(9000));
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test_tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let tmp = tempfile::tempdir_in(base).unwrap();
+    let db = crate::stats::StatsStore::open(tmp.path().join("test.db"));
+    assert!(db.save_hook_game_batch(&tracker.row, &[]));
+    let (row, seen) = db.load_hook_game_state("v1", 932);
+    let mut loaded = ReadingAnalyticsTracker::new(row, seen);
+    assert_eq!(loaded.snapshot(4000).overall_speed_with_punct_cph, Some(9000));
+    loaded.row.chars_all = None;
+    assert!(db.save_hook_game_batch(&loaded.row, &[]));
+    let legacy = db.get_hook_game_stats("v1").unwrap();
+    let snapshot = ReadingAnalyticsTracker::new(legacy, HashSet::new()).snapshot(5000);
+    assert_eq!(snapshot.overall_speed_cph, Some(3600));
+    assert_eq!(snapshot.overall_speed_with_punct_cph, None);
+    loaded.reset_counters();
+    assert_eq!(loaded.row.chars_all, Some(0));
 }
