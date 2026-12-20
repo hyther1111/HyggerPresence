@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.12 - 2026-12-21
+
+- **Text Hook** keeps the window and tray responsive during bursts from engines such as BGI/Ethornell. Preview and history updates arrive in batches, and the burst limiter no longer discards selected dialogue.
+- **Playtime** saves confirmed reading time every 60 seconds while recording. Your session timer and Discord start time continue uninterrupted. Time since the last input stays pending so idle time can still be rolled back.
+- **Hang diagnostics** now work with debug logging off. If the window or tracking loop stops responding for 15 seconds, Hygger Presence records a short entry in `crash.log`, at most once per minute.
+
 ## 2.4.11 - 2026-12-20
 
 - **Choose a local font** in Settings → General. Preview Japanese, Traditional Chinese, Simplified Chinese, English and numbers before saving. Keep Segoe UI for English and numbers, or apply your font to the whole interface.

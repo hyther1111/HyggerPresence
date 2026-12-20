@@ -181,7 +181,7 @@ struct PollConfig {
 /// 0.4s capture debounce, verifies `game_in_foreground()` before capturing) so bare keys
 /// are never swallowed system-wide (`hp2/ui.py:6933-6988`).
 pub struct HotkeyService {
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<crate::engine::EngineHandle>,
     state: Arc<(Mutex<PollConfig>, Condvar)>,
     stop: Arc<AtomicBool>,
     last_capture: Arc<Mutex<Option<Instant>>>,
@@ -189,15 +189,14 @@ pub struct HotkeyService {
 }
 
 impl HotkeyService {
-    pub fn new(engine: Arc<Mutex<Engine>>) -> Arc<Self> {
-        let initial_combo = {
-            let eng = engine.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn new(engine: Arc<crate::engine::EngineHandle>) -> Arc<Self> {
+        let initial_combo = engine.call(|eng| {
             eng.config
                 .get("screenshot")
                 .and_then(|s| s.get("hotkey"))
                 .and_then(|h| h.as_str())
                 .and_then(parse)
-        };
+        });
         Arc::new(Self {
             engine,
             state: Arc::new((
@@ -243,6 +242,7 @@ impl HotkeyService {
             if let Some(prev) = *last {
                 let elapsed = now.duration_since(prev).as_secs_f64();
                 if elapsed < CAPTURE_DEBOUNCE_SECS {
+                    drop(last);
                     debug_log(&format!(
                         "capture ignored: {elapsed:.2}s after the previous one"
                     ));
@@ -252,8 +252,7 @@ impl HotkeyService {
             *last = Some(now);
         }
 
-        let (in_fg, title, opts) = {
-            let eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let (in_fg, title, opts) = self.engine.call(|eng| {
             let fg = game_in_foreground(&eng);
             let title = eng
                 .active_game()
@@ -268,7 +267,7 @@ impl HotkeyService {
                 .unwrap_or_default();
             let opts = CaptureOptions::from_config(&eng.config);
             (fg, title, opts)
-        };
+        });
 
         if !in_fg {
             return false;
@@ -333,12 +332,8 @@ impl HotkeyService {
             self.stop.store(true, Ordering::SeqCst);
             cvar.notify_all();
         }
-        if let Some(handle) = self
-            .thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = thread {
             let _ = handle.join();
         }
     }

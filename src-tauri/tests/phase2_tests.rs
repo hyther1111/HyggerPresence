@@ -354,8 +354,12 @@ fn test_winapi_wait_for_process_exit_and_cancel() {
     assert!(!fired_cancel.load(Ordering::SeqCst));
 
     // 2. Real short-lived child process -> callback fires on exit
-    let mut child = std::process::Command::new("cmd")
-        .args(["/C", "exit", "0"])
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("cmd");
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let mut child = cmd.args(["/C", "exit", "0"])
         .spawn()
         .expect("spawn cmd");
     let cpid = child.id();
@@ -1468,12 +1472,13 @@ fn native_exit_waiter_commits_before_the_next_poll() {
     svc.start(move |snap| { let _ = tx.send(snap); });
     assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().clock_running);
     std::thread::sleep(Duration::from_millis(100));
-    let lock = svc.engine.lock().unwrap();
-    drop(child.stdin.take());
-    child.wait().unwrap();
-    let exited = Instant::now();
-    env.clear_procs();
-    drop(lock);
+    let exited = svc.engine.call(move |_| {
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let exited = Instant::now();
+        env.clear_procs();
+        exited
+    });
     let elapsed = committed.recv_timeout(Duration::from_secs(3)).unwrap().duration_since(exited);
     let seconds: f64 = reader.query_row("SELECT SUM(seconds) FROM sessions", [], |row| row.get(0)).unwrap();
     let games = store::load_games_from(&file);
@@ -1586,4 +1591,87 @@ fn test_detector_folder_only_entry_never_matches_parent_siblings_and_preserves_5
         Some(&sibling_helper.to_string_lossy()),
     );
     assert_eq!(det.find_active_game(&games), Some((1, HashSet::from([504]))));
+}
+
+#[test]
+fn checkpoints_reopen_exactly_and_keep_the_afk_tail_reversible() {
+    use hygger_presence_lib::store;
+    let dir = test_tempdir();
+    let file = dir.path().join("games.json");
+    let database = dir.path().join("stats.db");
+    let stats = Arc::new(StatsStore::open(&database));
+    let env = MockEnv::new();
+    let log = Arc::new(Mutex::new(MockRpcLog {
+        updates: vec![], clears: 0, fail_on_image: None, always_error: None,
+    }));
+    let mut eng = Engine::with_backends(
+        String::new(), default_engine_templates(), json!({}), json!({}),
+        Some(stats.clone()), Some(120.0), true, env.clone(), Arc::new(MockRpcConnector { log }),
+    );
+    let exe = r"C:\Fixture\bgi.exe";
+    eng.games.push(json!({"title":"BGI","exe":exe,"total_seconds":0.0}));
+    env.set_proc(10, 1, "bgi.exe", Some(exe));
+    env.state.lock().unwrap().fg_pid = Some(10);
+    let dest = file.clone();
+    let saves = Arc::new(AtomicUsize::new(0));
+    let counter = saves.clone();
+    eng.on_save = Some(Arc::new(move |games| {
+        store::save_games_to(&dest, games).unwrap();
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    let reader = rusqlite::Connection::open(&database).unwrap();
+    let version = || reader.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).unwrap();
+    let durable = |expected: f64, rows: i64| {
+        let fresh = rusqlite::Connection::open(&database).unwrap();
+        let totals = fresh.query_row("SELECT SUM(seconds), COUNT(*) FROM sessions", [],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+        assert_eq!(totals, (expected, rows));
+        assert_eq!(store::load_games_from(&file)[0]["total_seconds"], expected);
+    };
+    eng.tick_at(1000.0);
+    eng.tick_at(1059.99);
+    assert_eq!(saves.load(Ordering::Relaxed), 0);
+    for t in [1060.0, 1120.25] {
+        eng.tick_at(t);
+        assert_eq!((eng.session_seconds, eng.total_seconds), (t - 1000.0, t - 1000.0));
+        assert_eq!(eng.preview.as_ref().unwrap().start, Some(1000));
+        durable(t - 1000.0, if t == 1060.0 { 1 } else { 2 });
+    }
+    // Last input was at 1130.5. Both pending deadlines lie inside the idle window.
+    env.state.lock().unwrap().idle_seconds = 49.75;
+    eng.tick_at(1180.25);
+    durable(130.5, 3);
+    assert_eq!(eng.session_seconds, 180.25);
+    assert_eq!(eng.pending_seconds(Some(1180.25)).0, 49.75);
+    env.state.lock().unwrap().idle_seconds = 109.75;
+    eng.tick_at(1240.25);
+    env.state.lock().unwrap().idle_seconds = 120.0;
+    eng.tick_at(1250.5);
+    assert_eq!(eng.status.as_deref(), Some("Idle"));
+    assert_eq!((eng.session_seconds, eng.total_seconds), (130.5, 130.5));
+    let before = version();
+    for t in 1251..1400 { eng.tick_at(t as f64); }
+    env.state.lock().unwrap().fg_pid = Some(9999);
+    for t in 1400..1590 { eng.tick_at(t as f64); }
+    assert_eq!(eng.status.as_deref(), Some("Paused"));
+    assert_eq!(version(), before);
+    assert_eq!(saves.load(Ordering::Relaxed), 3);
+    eng.set_record_time(false);
+    env.state.lock().unwrap().idle_seconds = 0.0;
+    env.state.lock().unwrap().fg_pid = Some(10);
+    for t in 1590..1700 { eng.tick_at(t as f64); }
+    env.clear_procs();
+    eng.tick_at(1701.0);
+    for t in 1702..1800 { eng.tick_at(t as f64); }
+    assert_eq!(version(), before);
+    durable(130.5, 3);
+    eng.set_record_time(true);
+    env.set_proc(10, 1, "bgi.exe", Some(exe));
+    eng.tick_at(1810.0);
+    eng.tick_at(1870.0);
+    eng.tick_at(1880.0);
+    assert!(eng.total_seconds >= eng.session_seconds);
+    drop(eng); // No close/flush. Discard the uncommitted ten-second tail.
+    drop(stats);
+    durable(190.5, 4);
 }

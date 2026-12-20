@@ -294,7 +294,8 @@ pub(crate) fn replace_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CONFIG_WRITE: std::sync::LazyLock<crate::serial::Serial<()>> =
+    std::sync::LazyLock::new(|| crate::serial::Serial::new("hp-config", ()));
 
 /// Preserve the previous JSON file and publish the replacement atomically.
 pub fn write_json_atomic(path: &Path, payload: &Value) -> Result<(), String> {
@@ -518,7 +519,11 @@ pub fn load_config() -> Value {
 
 /// Write only one section of `config.json`, leaving everything else untouched.
 pub fn update_config_section_in(path: &Path, section: &str, values: &Value) -> Result<(), String> {
-    let _guard = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let args = (path.to_owned(), section.to_owned(), values.clone());
+    CONFIG_WRITE.call(move |_| update_section(&args.0, &args.1, &args.2))
+}
+
+fn update_section(path: &Path, section: &str, values: &Value) -> Result<(), String> {
     let mut data = read_json_value(path);
     if !data.is_object() {
         data = Value::Object(Map::new());
@@ -547,7 +552,11 @@ pub fn update_config_section(section: &str, values: &Value) -> Result<(), String
 
 /// Deep-merge with existing `config.json`, drop top-level defaults, and write atomically.
 pub fn save_config_to(path: &Path, config: &Value) -> Result<(), String> {
-    let _guard = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, config) = (path.to_owned(), config.clone());
+    CONFIG_WRITE.call(move |_| write_config(&path, &config))
+}
+
+fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     let existing = read_json_value(path);
     let mut out = if existing.is_object() && config.is_object() {
         deep_merge(&existing, config)

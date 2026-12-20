@@ -110,12 +110,8 @@ impl TrayController {
 
     pub fn menu_state(&self, app: &AppHandle) -> TrayMenuState {
         let state = app.state::<AppState>();
-        let (theme, m3e_seed, presence_on, record_time_on, status_state, status_label, game_title) = {
-            let eng = state
-                .engine_service
-                .engine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+        let (theme, m3e_seed, presence_on, record_time_on, preview, error) =
+            state.engine_service.engine.call(|eng| {
             let theme = eng
                 .config
                 .get("theme")
@@ -128,9 +124,9 @@ impl TrayController {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("#7c9cff")
                 .to_string();
-            let p_on = eng.presence_enabled;
-            let r_on = eng.record_time;
-            let (st_state, st_label, title) = if let Some(ref preview) = eng.preview {
+            (theme, seed, eng.presence_enabled, eng.record_time, eng.preview.clone(), !eng.last_error.is_empty())
+        });
+        let (status_state, status_label, game_title) = if let Some(ref preview) = preview {
                 let st = preview.status.as_str();
                 let st_tr = if st.is_empty() {
                     "\u{2014}".to_string()
@@ -138,7 +134,7 @@ impl TrayController {
                     state.i18n.tr(st)
                 };
                 (st.to_string(), st_tr, preview.title.clone())
-            } else if !eng.last_error.is_empty() {
+            } else if error {
                 (
                     "Error".to_string(),
                     state.i18n.tr("Detection error"),
@@ -151,8 +147,6 @@ impl TrayController {
                     String::new(),
                 )
             };
-            (theme, seed, p_on, r_on, st_state, st_label, title)
-        };
 
         let pending_update = state.pending_update.get().is_some();
         let win_visible = app
@@ -550,9 +544,8 @@ pub fn resize_tray_menu(app: &AppHandle, logical_height: f64) {
 
 pub fn show_tray_menu(app: &AppHandle, click_pos: Option<(f64, f64)>) {
     let app_h = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let fallback = click_pos.map(|(x, y)| (x.round() as i32, y.round() as i32));
-        let (anchor, _) = cursor_and_work_area(fallback);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (anchor, _) = cursor_and_work_area(click_pos.map(|(x, y)| (x.round() as i32, y.round() as i32)));
 
         let state = app_h.state::<AppState>();
         state.tray.open_seq.fetch_add(1, Ordering::AcqRel);
@@ -592,27 +585,17 @@ pub fn execute_tray_action(app: &AppHandle, action: &str) {
         }
         "toggle_presence" => {
             let st = app.state::<AppState>();
-            let snap = {
-                let mut eng = st
-                    .engine_service
-                    .engine
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+            let snap = st.engine_service.engine.call(|eng| {
                 let next = !eng.presence_enabled;
                 eng.set_presence_enabled(next);
                 eng.state_snapshot()
-            };
+            });
             let _ = app.emit("engine://state", &snap);
             st.tray.refresh(app);
         }
         "toggle_record_time" => {
             let st = app.state::<AppState>();
-            let (next, snap) = {
-                let mut eng = st
-                    .engine_service
-                    .engine
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+            let (next, snap) = st.engine_service.engine.call(|eng| {
                 let next = !eng.record_time;
                 eng.set_record_time(next);
                 if let Some(obj) = eng.config.as_object_mut() {
@@ -620,7 +603,7 @@ pub fn execute_tray_action(app: &AppHandle, action: &str) {
                 }
                 let _ = crate::store::save_config(&eng.config);
                 (next, eng.state_snapshot())
-            };
+            });
             st.texthook.on_engine_status_change(
                 snap.status.as_deref(),
                 snap.record_time,
@@ -643,6 +626,16 @@ pub fn execute_tray_action(app: &AppHandle, action: &str) {
 }
 
 /// Restore and focus the main window (matching `MainWindow._restore_window`).
+pub fn restore_async(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || restore_main_window(&app));
+}
+
+pub fn refresh_async(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().tray.refresh(&app));
+}
+
 pub fn restore_main_window(app: &AppHandle) {
     hide_tray_menu(app);
     if let Some(window) = app.get_webview_window("main") {
@@ -650,8 +643,11 @@ pub fn restore_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
         #[cfg(windows)]
-        if let Ok(hwnd) = window.hwnd() {
-            winframe::apply_native_frame(hwnd.0 as isize);
+        {
+            let win = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                if let Ok(hwnd) = win.hwnd() { winframe::apply_native_frame(hwnd.0 as isize); }
+            });
         }
     }
     app.state::<AppState>().tray.refresh(app);
@@ -677,18 +673,24 @@ pub fn hide_main_window(app: &AppHandle) {
 /// Perform a clean full quit: persist window geometry, flush engine & state,
 /// destroy tray popup if created, and exit.
 pub fn quit_application(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.quitting.swap(true, Ordering::AcqRel) { return; }
     if let Some(menu_win) = app.get_webview_window(TRAY_MENU_LABEL) {
         let _ = menu_win.destroy();
     }
-    let state = app.state::<AppState>();
     state.bulk_ratings_cancel.store(true, Ordering::SeqCst);
     state.user_list_cancel.store(true, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window("main") {
         state.window_tracker.save_once_to_config(&window);
     }
+    crate::watchdog::stop();
     state.hotkey_service.stop();
     state.engine_service.stop();
+    state.texthook.shutdown();
     state.stats.close();
+    let watcher = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(watcher);
+    state.exit_ready.store(true, Ordering::Release);
     app.exit(0);
 }
 
@@ -724,7 +726,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 app.remove_tray_by_id(TRAY_ID);
                 if let Err(e) = register_icon(&app, Image::new_owned(rgba, w, h)) {
                     crate::core::debug_log(&format!("tray retry failed: {e}"));
-                    restore_main_window(&app);
+                restore_async(&app);
                 }
             });
         }
@@ -748,7 +750,7 @@ fn register_icon(app: &AppHandle, icon: Image<'static>) -> tauri::Result<()> {
                 button: MouseButton::Left,
                 ..
             } => {
-                restore_main_window(tray.app_handle());
+                restore_async(tray.app_handle());
             }
             TrayIconEvent::Click {
                 button: MouseButton::Right,
@@ -763,7 +765,9 @@ fn register_icon(app: &AppHandle, icon: Image<'static>) -> tauri::Result<()> {
         .build(app)?;
 
     tray.set_visible(true)?;
-    *state.tray.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
-    state.tray.refresh(app);
+    state.tray.registered.store(true, Ordering::Release);
+    let old = state.tray.tray.lock().unwrap_or_else(|e| e.into_inner()).replace(tray);
+    drop(old);
+    refresh_async(app);
     Ok(())
 }

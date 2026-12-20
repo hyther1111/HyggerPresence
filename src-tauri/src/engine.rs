@@ -37,6 +37,7 @@ pub const STATUS_DEBOUNCE: f64 = 1.0;
 pub const RPC_STALL: f64 = 8.0;
 
 pub const POLL_INTERVAL: f64 = 1.0;
+pub const READING_CHECKPOINT_INTERVAL: f64 = 60.0;
 pub const SCAN_INTERVAL: f64 = 3.0;
 pub const IDLE_SCAN_INTERVAL: f64 = 2.0;
 pub const SESSION_GRACE: f64 = 8.0;
@@ -725,6 +726,7 @@ pub struct Engine {
 
     // Session clock & memory
     reading_start: Option<f64>,
+    checkpoint_at: Option<f64>,
     last_idle_rollback: f64,
     session_accumulated: f64,
     session_memory: HashMap<GameKey, (f64, Option<f64>)>,
@@ -832,6 +834,7 @@ impl Engine {
             total_seconds: 0.0,
             last_error: String::new(),
             reading_start: None,
+            checkpoint_at: None,
             last_idle_rollback: 0.0,
             session_accumulated: 0.0,
             session_memory: HashMap::new(),
@@ -1153,18 +1156,19 @@ impl Engine {
             .position(|g| Self::process_matches(g, &name, path.as_deref()))
     }
 
-    fn status_for(&mut self, game_idx: usize, pids: &HashSet<u32>) -> &'static str {
+    fn status_for(&mut self, game_idx: usize, pids: &HashSet<u32>) -> (&'static str, f64) {
         if pids.is_empty() {
-            return "Idle";
+            return ("Idle", 0.0);
         }
         let (focus, _why) = self.detector.resolve_focus(&self.games, game_idx, pids);
         if focus == FocusState::Paused {
-            return "Paused";
+            return ("Paused", 0.0);
         }
-        if self.detector.env.effective_idle_seconds() >= self.idle_seconds as f64 {
-            return "Idle";
+        let idle = self.detector.env.effective_idle_seconds();
+        if idle >= self.idle_seconds as f64 {
+            return ("Idle", 0.0);
         }
-        "Reading"
+        ("Reading", idle)
     }
 
     // ====================== METADATA REFILL & AUTO MARK PLAYING ======================
@@ -1597,6 +1601,7 @@ impl Engine {
             self.last_idle_rollback = 0.0;
             if self.reading_start.is_none() {
                 self.reading_start = Some(now);
+                self.checkpoint_at = Some(now + READING_CHECKPOINT_INTERVAL);
             }
             return;
         }
@@ -1717,6 +1722,7 @@ impl Engine {
         let t = now.unwrap_or_else(unix_now);
         let segment = (t - start).max(0.0);
         self.reading_start = Some(t);
+        self.checkpoint_at = Some(t + READING_CHECKPOINT_INTERVAL);
         self.session_accumulated += segment;
         let cur = game_f64(&self.games[idx], "total_seconds").max(0.0);
         let next_total = (cur + segment).max(self.session_accumulated);
@@ -1819,6 +1825,25 @@ impl Engine {
             debug_log(&format!("stats.db completed from totals: {desc}"));
         }
         !fixed.is_empty() || !recovered.is_empty()
+    }
+
+    // Only bank through the latest actual input. A later Idle transition
+    // must still be able to discard the entire unconfirmed tail, even when
+    // the idle threshold spans several checkpoints. Keep cadence separate
+    // from reading_start so a long idle tail never triggers per-tick writes.
+    fn checkpoint_reading(&mut self, now: f64, idle: f64) {
+        if !self.record_time || self.status.as_deref() != Some("Reading")
+            || !self.checkpoint_at.is_some_and(|due| now >= due) {
+            return;
+        }
+        let Some(start) = self.reading_start else { return };
+        let confirmed = now - idle.max(0.0);
+        if confirmed > start {
+            crate::watchdog::engine_stage("checkpoint");
+            self.flush_open_segment(Some(confirmed));
+            self.sample_clock(Some(now));
+        }
+        self.checkpoint_at = Some(now + READING_CHECKPOINT_INTERVAL);
     }
 
     fn maybe_heal(&mut self, now: f64) {
@@ -2488,6 +2513,7 @@ impl Engine {
         if enabled && self.status.as_deref() == Some("Reading")
             && self.missing_since.is_none() && self.active_game_key.is_some() {
             self.reading_start = Some(now);
+            self.checkpoint_at = Some(now + READING_CHECKPOINT_INTERVAL);
         }
         self.status_since = now;
         self.sample_clock(Some(now));
@@ -2653,10 +2679,8 @@ impl Engine {
     pub fn tick_at(&mut self, now: f64) {
         self.sync_rpc_invalidations();
         self.drain_metadata_results();
-        self.retry_stats();
         self.expire_sessions(now);
-        self.maybe_heal(now);
-
+        crate::watchdog::engine_stage("detection");
         let scanned = self.scan(self.missing_since.is_some(), now);
         let valid_scan = match scanned {
             Some((idx, pids)) if !pids.is_empty() && self.pids_alive(&pids) => Some((idx, pids)),
@@ -2748,9 +2772,14 @@ impl Engine {
             }
         }
 
-        let status = self.status_for(game_idx, &pids);
+        let (status, idle) = self.status_for(game_idx, &pids);
         self.ensure_metadata(game_idx, now);
         self.missing_since = None;
+        crate::watchdog::engine_stage("clock");
+        if self.record_time && status == "Reading" {
+            self.retry_stats();
+            self.maybe_heal(now);
+        }
         self.apply_clock(game_idx, status, now);
         self.arm_exit_watch(game_idx, &pids);
         self.tracked_pids = pids;
@@ -2764,6 +2793,8 @@ impl Engine {
             self.status_since = now;
         }
         self.active_game_key = Some(active_key);
+        let previous_status = self.status.replace(status.to_owned());
+        self.checkpoint_reading(now, idle);
 
         let game = &self.games[game_idx];
         let identity: PushIdentity = (
@@ -2786,14 +2817,14 @@ impl Engine {
         let identity_changed = self.pushed_identity.as_ref() != Some(&identity);
         let status_changed = self.pushed_status.as_deref() != Some(status);
 
-        if self.status.as_deref() != Some(status) {
+        if previous_status.as_deref() != Some(status) {
             debug_log(&format!(
                 "status {:?} -> {status} (candidate, push in {:.1}s)",
-                self.status,
+                previous_status,
                 (STATUS_DEBOUNCE - (now - cand.1)).max(0.0)
             ));
         }
-        self.status = Some(status.to_string());
+        crate::watchdog::engine_stage("presence");
         self.preview = Some(self.build_preview(game, status, now));
 
         let now_i = now as i64;
@@ -2862,11 +2893,48 @@ struct WakeSignal {
     process_exit: Option<Instant>,
 }
 
-/// Manages the shared `Engine` instance, background poll loop (`POLL_INTERVAL` /
+/// Commands and the poller submit work to one owner. Engine methods may
+/// enumerate windows, transact with SQLite and persist JSON without a
+/// shared Engine mutex. UI, tray and hook callbacks run outside the owner.
+pub struct EngineHandle(crate::serial::Serial<Engine>);
+
+pub struct LibrarySnapshot {
+    pub games: Vec<Value>,
+    pub config: Value,
+    active: Option<Value>,
+    owner: Arc<EngineHandle>,
+}
+
+impl LibrarySnapshot {
+    pub fn active_game(&self) -> Option<&Value> { self.active.as_ref() }
+
+    pub fn pids_for_exe(&self, exe: &str) -> HashSet<u32> {
+        let path = exe.to_owned();
+        self.owner.call(move |eng| eng.pids_for_exe(&path))
+    }
+}
+
+impl EngineHandle {
+    pub fn call<R: Send + 'static>(&self, job: impl FnOnce(&mut Engine) -> R + Send + 'static) -> R {
+        self.0.call(job)
+    }
+
+    // Read compatibility for wordcount and update policy. An owned snapshot
+    // cannot keep the engine locked during path matching or VFS inspection.
+    pub fn lock(self: &Arc<Self>) -> std::sync::LockResult<LibrarySnapshot> {
+        let owner = self.clone();
+        Ok(self.call(move |eng| LibrarySnapshot {
+            games: eng.games.clone(), config: eng.config.clone(),
+            active: eng.active_game().cloned(), owner,
+        }))
+    }
+}
+
+/// Manages the background poll loop (`POLL_INTERVAL` /
 /// `IDLE_SCAN_INTERVAL`), `SetWinEventHook` focus bridge (one frame of coalescing),
 /// 20 s presence watchdog, and throttled diff-checked event emission to Tauri.
 pub struct EngineService {
-    pub engine: Arc<Mutex<Engine>>,
+    pub engine: Arc<EngineHandle>,
     wake: Arc<(Mutex<WakeSignal>, Condvar)>,
     stop: Arc<AtomicBool>,
     focus_hook: Mutex<Option<FocusHookHandle>>,
@@ -2884,12 +2952,11 @@ impl EngineService {
             }),
             Condvar::new(),
         ));
-        let engine_arc = Arc::new(Mutex::new(engine));
+        let mut eng = engine;
 
         // Wire exit-watch wakeup into Engine
         {
             let wake_clone = Arc::clone(&wake);
-            let mut eng = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
             eng.exit_wake_cb = Some(Arc::new(move || {
                 let (lock, cvar) = &*wake_clone;
                 let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2900,7 +2967,7 @@ impl EngineService {
         }
 
         Arc::new(Self {
-            engine: engine_arc,
+            engine: Arc::new(EngineHandle(crate::serial::Serial::new("hp-engine", eng))),
             wake,
             stop: Arc::new(AtomicBool::new(false)),
             focus_hook: Mutex::new(None),
@@ -2945,24 +3012,20 @@ impl EngineService {
             .spawn(move || {
                 let mut last_watchdog = Instant::now();
 
-                // Initial tick — release `engine_arc` before calling `emit_state`, because
-                // the callback refreshes the tray icon which re-locks `engine_arc`.
-                let (init_snap, init_diff) = {
-                    let mut eng = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
+                crate::watchdog::beat("initial tick");
+                let init_snap = engine_arc.call(|eng| {
                     eng.tick();
-                    let snap = eng.state_snapshot();
-                    let diff = snap.diff_key();
-                    (snap, diff)
-                };
+                    eng.state_snapshot()
+                });
+                let init_diff = init_snap.diff_key();
+                crate::watchdog::publish(&init_snap);
                 emit_state(init_snap);
                 let mut last_diff: Option<StateDiffKey> = Some(init_diff);
                 let mut last_emit = Instant::now();
 
                 while !stop_arc.load(Ordering::SeqCst) {
-                    let busy = {
-                        let eng = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        eng.active_game_key.is_some()
-                    };
+                    crate::watchdog::beat("waiting");
+                    let busy = engine_arc.call(|eng| eng.active_game_key.is_some());
                     let wait_dur = if busy {
                         Duration::from_millis((POLL_INTERVAL * 1000.0) as u64)
                     } else {
@@ -2998,8 +3061,9 @@ impl EngineService {
                         break;
                     }
 
-                    let snap = {
-                        let mut eng = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::watchdog::beat("tick");
+                    let check_presence = last_watchdog.elapsed() >= Duration::from_secs(20);
+                    let Some(snap) = engine_arc.call(move |eng| {
                         if exited.is_some() {
                             eng.invalidate_scan_cache();
                         } else if woke_early {
@@ -3017,7 +3081,7 @@ impl EngineService {
                                 winapi::expire_process_snapshot(0.0);
                                 eng.invalidate_scan_cache();
                             } else if !busy && unix_now() - eng.scan_cache_time < IDLE_SCAN_INTERVAL {
-                                continue;
+                                return None;
                             }
                         }
                         if !busy {
@@ -3031,12 +3095,13 @@ impl EngineService {
                             debug_log(&format!("exit wake handled in {:.2} ms, stats committed={}",
                                 when.elapsed().as_secs_f64() * 1000.0, eng.stats_revision != prior_revision));
                         }
-                        if last_watchdog.elapsed() >= Duration::from_secs(20) {
-                            last_watchdog = Instant::now();
+                        if check_presence {
                             eng.ensure_presence();
                         }
-                        eng.state_snapshot()
-                    };
+                        Some(eng.state_snapshot())
+                    }) else { continue };
+                    if check_presence { last_watchdog = Instant::now(); }
+                    crate::watchdog::publish(&snap);
 
                     let key = snap.diff_key();
                     let min_gap = Duration::from_millis(120);
@@ -3060,23 +3125,10 @@ impl EngineService {
     pub fn stop(&self) {
         if self.stop.swap(true, Ordering::SeqCst) { return; }
         self.notify_wakeup(None);
-        if let Some(mut hook) = self
-            .focus_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            hook.stop();
-        }
-        if let Some(handle) = self
-            .loop_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = handle.join();
-        }
-        let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-        eng.close();
+        let hook = self.focus_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut hook) = hook { hook.stop(); }
+        let thread = self.loop_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(thread) = thread { let _ = thread.join(); }
+        self.engine.call(Engine::close);
     }
 }

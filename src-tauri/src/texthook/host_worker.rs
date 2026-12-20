@@ -229,7 +229,8 @@ mod win_host {
         settings: LunaSettingsFn,
     }
 
-    static STDOUT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    // Native callbacks never write a pipe or wait for the command loop.
+    static OUTPUT: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> = std::sync::OnceLock::new();
     static PENDING_HOOK_CODES: LazyLock<Mutex<HashMap<u32, Vec<String>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static PENDING_WIN32_HOOKS: LazyLock<Mutex<HashSet<u32>>> =
@@ -264,13 +265,25 @@ mod win_host {
     }
 
     fn emit_event(ev: &HostEvent) {
-        if let Ok(line) = serde_json::to_string(ev) {
-            let _guard = STDOUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(line.as_bytes());
-            let _ = stdout.write_all(b"\n");
-            let _ = stdout.flush();
+        if let (Some(tx), Ok(mut line)) = (OUTPUT.get(), serde_json::to_vec(ev)) {
+            line.push(b'\n');
+            let _ = tx.send(line);
         }
+    }
+
+    fn start_output(shutdown: std::sync::mpsc::Sender<HostCommand>) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        if OUTPUT.set(tx).is_err() { return false; }
+        std::thread::Builder::new().name("hp-host-stdout".into()).spawn(move || {
+            let mut out = io::stdout();
+            for line in rx {
+                // Wake the detach path even if only stdout was closed.
+                if out.write_all(&line).and_then(|_| out.flush()).is_err() {
+                    let _ = shutdown.send(HostCommand::Shutdown);
+                    break;
+                }
+            }
+        }).is_ok()
     }
 
     unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
@@ -605,11 +618,17 @@ mod win_host {
     }
 
     pub fn run(hook_dir: &Path) -> i32 {
+        let (input, commands) = std::sync::mpsc::channel();
+        if !start_output(input.clone()) { return 1; }
         let host_dll: PathBuf = hook_dir.join("LunaHost64.dll");
         let api = match load_luna_host(&host_dll) {
             Ok(a) => a,
             Err((code, message)) => {
-                emit_event(&HostEvent::Error { code, message });
+                // No callbacks have been registered on this early error path.
+                let event = HostEvent::Error { code, message };
+                if let Ok(line) = serde_json::to_string(&event) {
+                    let _ = writeln!(io::stdout(), "{line}");
+                }
                 return 1;
             }
         };
@@ -650,18 +669,16 @@ mod win_host {
 
         emit_event(&HostEvent::Ready);
 
-        let stdin = io::stdin();
-        for line_res in stdin.lock().lines() {
-            let Ok(line) = line_res else {
-                break;
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        if std::thread::Builder::new().name("hp-host-stdin".into()).spawn(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if let Ok(cmd) = serde_json::from_str::<HostCommand>(line.trim()) {
+                    if input.send(cmd).is_err() { return; }
+                }
             }
-            let Ok(cmd) = serde_json::from_str::<HostCommand>(trimmed) else {
-                continue;
-            };
+            let _ = input.send(HostCommand::Shutdown);
+        }).is_err() { return 1; }
+
+        for cmd in commands {
             match cmd {
                 HostCommand::Attach {
                     pid,
@@ -754,11 +771,8 @@ mod win_host {
                     }
                 }
                 HostCommand::InsertPcHooks { pid } => {
-                    let connected = CONNECTED_PIDS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if connected.contains(&pid) {
-                        drop(connected);
+                    let connected = CONNECTED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid);
+                    if connected {
                         invoke_insert_pc_hooks(pid);
                     } else {
                         // Publish the request before cb_connect can drain the pending set.

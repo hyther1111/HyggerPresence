@@ -147,6 +147,13 @@ pub fn window_title(hwnd: isize) -> String {
         return String::new();
     }
     let handle = HWND(hwnd as *mut c_void);
+    // GetWindowText on our own HWND synchronously sends WM_GETTEXT to
+    // the UI thread. Read the system caption directly in that case.
+    if get_window_pid(hwnd) == Some(std::process::id()) {
+        let mut text = [0u16; 1024];
+        let n = unsafe { windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText(handle, &mut text) };
+        return String::from_utf16_lossy(&text[..n.max(0) as usize]);
+    }
     let len = unsafe { GetWindowTextLengthW(handle) };
     if len <= 0 {
         return String::new();
@@ -882,6 +889,7 @@ mod gamepad_win {
         Some(unsafe { std::mem::transmute::<_, JoyGetPosExFn>(proc) })
     });
 
+    #[derive(Clone)]
     struct GamepadTracker {
         xinput_packets: HashMap<u32, u32>,
         xinput_last_activity: Option<f64>,
@@ -961,7 +969,8 @@ mod gamepad_win {
     }
 
     pub fn gamepad_idle_seconds() -> Option<f64> {
-        let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        // Driver calls and lazy DLL loading can stall independently of the caller.
+        let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let now = monotonic_secs();
         let mut connected = false;
         let mut active_now = false;
@@ -989,17 +998,14 @@ mod gamepad_win {
             active_now = active_now || w_act;
         }
 
-        if !connected {
-            return None;
-        }
-        if active_now {
-            tracker.xinput_last_activity = Some(now);
-            return Some(0.0);
-        }
-        match tracker.xinput_last_activity {
-            None => Some(3600.0),
-            Some(last) => Some((now - last).max(0.0)),
-        }
+        if active_now { tracker.xinput_last_activity = Some(now); }
+        let mut current = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.xinput_last_activity = match (current.xinput_last_activity, tracker.xinput_last_activity) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        *current = tracker;
+        connected.then(|| current.xinput_last_activity.map_or(3600.0, |last| (now - last).max(0.0)))
     }
 }
 
@@ -1201,12 +1207,12 @@ where
                 let mut st = state_clone.lock().unwrap_or_else(|e| e.into_inner());
                 st.closed = true;
                 st.cancel_event_raw = 0;
-                unsafe {
-                    let _ = CloseHandle(handles[0]);
-                    let _ = CloseHandle(handles[1]);
-                }
                 st.cancelled
             };
+            unsafe {
+                let _ = CloseHandle(handles[0]);
+                let _ = CloseHandle(handles[1]);
+            }
 
             if !cancelled && wait_res == WAIT_OBJECT_0 {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback));

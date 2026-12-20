@@ -565,7 +565,7 @@ async function run() {
               load_games_cmd: structuredClone(games),
               startup_enabled_cmd: false,
               startup_status_cmd: { enabled: false, target: "", exists: false, current_exe: "" },
-              app_info: { app_dir: "Fixture", version: "2.4.11" },
+              app_info: { app_dir: "Fixture", version: "2.4.12" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -1278,6 +1278,20 @@ async function run() {
       await saveSettings();
       await nav(4);
       await checkDialogue(950, stacks.en.replace('"Segoe UI"', '"Segoe UI", "Fixture Sans"'));
+      // One IPC delivery may contain multiple lines, a growing tail, and a stale game.
+      await p.evaluate(() => {
+        const line = (id, text, replaces_tail = false, game_key = "v1") => ({
+          game_key, replaces_tail, file_size_bytes: id + 80,
+          entry: { id, ts: 1700000000000, session: "a", text },
+        });
+        window.emit("texthook://history-append", [
+          line(20, "First"), line(100, "Second"), line(100, "Second line", true),
+          line(180, "Wrong game", false, "v2"),
+        ]);
+      });
+      await p.waitForFunction(() => document.querySelectorAll(".th-history-text").length === 3);
+      assert.deepEqual(await el(".th-history-text").allTextContents(), ["終のステラ", "First", "Second line"]);
+      console.log("PASS batched selected dialogue, tail replacement and game isolation");
       await check("hook parity");
 
       for (const scenario of ["missing-font", "no-fonts"]) {

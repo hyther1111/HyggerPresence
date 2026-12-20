@@ -16,12 +16,12 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let byte_len = utf16.len() * std::mem::size_of::<u16>();
 
     let mut opened = false;
-    for _ in 0..8 {
+    for attempt in 0..3 {
         if unsafe { OpenClipboard(HWND(std::ptr::null_mut::<c_void>())).is_ok() } {
             opened = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if attempt < 2 { std::thread::sleep(Duration::from_millis(3)); }
     }
     if !opened {
         return Err("OpenClipboard failed (clipboard busy)".to_string());

@@ -58,7 +58,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use crate::serial::Serial;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,8 +184,8 @@ pub struct TextHookSnapshot {
 
 /// Optional callback invoked whenever state/history/profile changes.
 pub type StateEmitter = Arc<dyn Fn(TextHookSnapshot) + Send + Sync>;
-pub type HistoryAppendEmitter = Arc<dyn Fn(HistoryAppendEvent) + Send + Sync>;
-pub type LogAppendEmitter = Arc<dyn Fn(HookLogEntry) + Send + Sync>;
+pub type HistoryAppendEmitter = Arc<dyn Fn(Vec<HistoryAppendEvent>) + Send + Sync>;
+pub type LogAppendEmitter = Arc<dyn Fn(Vec<HookLogEntry>) + Send + Sync>;
 pub type ProfileSaver =
     Arc<dyn Fn(String, String, String, GameHookProfile) + Send + Sync>;
 
@@ -254,9 +256,41 @@ impl WinJobGuard {
     }
 }
 
+// Exactly one owner per pipe. Never lend either handle to service callers.
+fn write_commands(mut pipe: impl Write, commands: mpsc::Receiver<Vec<u8>>) {
+    for line in commands {
+        if pipe.write_all(&line).and_then(|_| pipe.flush()).is_err() { return; }
+    }
+}
+
+fn enqueue_command(tx: &mpsc::SyncSender<Vec<u8>>, cmd: &HostCommand) -> bool {
+    let Ok(mut line) = serde_json::to_vec(cmd) else { return false };
+    line.push(b'\n');
+    tx.try_send(line).is_ok()
+}
+
+// No callbacks, service locks, IPC or persistence on the pipe reader.
+// The FIFO preserves order including thread creation, replacement and EOF.
+fn drain_events(pipe: impl BufRead, tx: mpsc::Sender<HostEvent>) {
+    for line in pipe.lines().map_while(Result::ok) {
+        if let Ok(event) = serde_json::from_str(line.trim()) {
+            if tx.send(event).is_err() { break; }
+        }
+    }
+}
+
+#[derive(Default)]
+struct UiBatch {
+    dirty: bool,
+    history: Vec<HistoryAppendEvent>,
+    logs: Vec<HookLogEntry>,
+}
+
 struct ActiveWorker {
     child: Child,
-    stdin: ChildStdin,
+    commands: mpsc::SyncSender<Vec<u8>>,
+    clipboard: mpsc::SyncSender<String>,
+    events: mpsc::Receiver<HostEvent>,
     _job: Option<WinJobGuard>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -610,13 +644,16 @@ impl InnerState {
 
 /// Top-level Text Hook service managed inside Tauri `AppState`.
 pub struct TextHookService {
-    // Serialize session transitions and both flush producers through the JSONL tail write.
-    // Acquire before inner/worker. Never acquire the engine lock from this section.
-    session: Mutex<()>,
+    // The session queue serializes transitions and JSONL tail replacement.
+    // Its mutex protects only the optional sender. No jobs run under it.
+    session: Mutex<Option<Arc<Serial<()>>>>,
+    ui: Mutex<UiBatch>,
+    streaming: AtomicBool,
+    enabled: AtomicBool,
     hook_dir: PathBuf,
     history_dir: PathBuf,
     stats_store: Mutex<Option<Arc<StatsStore>>>,
-    source_refresh: Mutex<()>,
+    source_generation: std::sync::atomic::AtomicU64,
     inner: Arc<Mutex<InnerState>>,
     worker: Arc<Mutex<Option<ActiveWorker>>>,
     emit_state: Mutex<Option<StateEmitter>>,
@@ -641,11 +678,14 @@ impl TextHookService {
     ) -> Arc<Self> {
         let inner = InnerState::new(&hook_dir, initial_settings);
         Arc::new(Self {
-            session: Mutex::new(()),
+            session: Mutex::new(None),
+            ui: Mutex::new(UiBatch::default()),
+            streaming: AtomicBool::new(false),
+            enabled: AtomicBool::new(inner.settings.enabled),
             hook_dir,
             history_dir,
             stats_store: Mutex::new(None),
-            source_refresh: Mutex::new(()),
+            source_generation: std::sync::atomic::AtomicU64::new(0),
             inner: Arc::new(Mutex::new(inner)),
             worker: Arc::new(Mutex::new(None)),
             emit_state: Mutex::new(None),
@@ -689,14 +729,34 @@ impl TextHookService {
         *self.profile_saver.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_save_profile);
     }
 
+    fn session(&self) -> Option<Arc<Serial<()>>> {
+        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.enabled() { return None; }
+        Some(slot.get_or_insert_with(|| Arc::new(Serial::new("hp-hook-session", ()))).clone())
+    }
+
     fn notify_log_append(&self, entry: HookLogEntry) {
-        if let Some(cb) = self
-            .emit_log_append
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            cb(entry);
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).logs.push(entry);
+        self.publish_if_detached();
+    }
+
+    fn publish_if_detached(&self) {
+        if !self.streaming.load(Ordering::Acquire) { self.publish_batch(); }
+    }
+
+    fn publish_batch(&self) {
+        let batch = std::mem::take(&mut *self.ui.lock().unwrap_or_else(|e| e.into_inner()));
+        if !batch.history.is_empty() {
+            let cb = self.emit_history_append.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(cb) = cb { cb(batch.history); }
+        }
+        if !batch.logs.is_empty() {
+            let cb = self.emit_log_append.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(cb) = cb { cb(batch.logs); }
+        }
+        if batch.dirty {
+            let cb = self.emit_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(cb) = cb { cb(self.snapshot()); }
         }
     }
 
@@ -742,12 +802,13 @@ impl TextHookService {
             st.analytics.take_flush_batch()
         };
         if let (Some((row, hashes, removed)), Some(store)) = (batch, self.stats_store()) {
+            crate::watchdog::hook_stage("analytics");
             let _ = store.save_hook_game_changes(&row, &hashes, &removed);
         }
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).settings.enabled
+        self.enabled.load(Ordering::Acquire)
     }
 
     // Called only on game/source changes. Keep filesystem work out of the
@@ -756,12 +817,13 @@ impl TextHookService {
         &self, key: &str, game: Option<&serde_json::Value>, codepage_hint: Option<u32>,
     ) -> HookAnalyticsSnapshot {
         // Serialize overlapping scan and preference notifications, independent of hook input.
-        let _refresh = self.source_refresh.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let source = game.and_then(crate::wordcount::pc_exe)
             .and_then(crate::wordcount::ReadingSource::load);
         let (cp, changed) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.settings.enabled || (st.attached_pid.is_some() && st.target_game_key != key) {
+            if self.source_generation.load(Ordering::Acquire) != generation
+                || !st.settings.enabled || (st.attached_pid.is_some() && st.target_game_key != key) {
                 return st.analytics_snapshot();
             }
             let previous_cp = st.effective_codepage();
@@ -1018,7 +1080,7 @@ impl TextHookService {
             } else {
                 None
             };
-            (was_reading != is_reading || rolled_back > 0.0, rolled_back > 0.0)
+            (was_reading != is_reading || rolled_back > 0.0, was_reading && !is_reading)
         };
 
         if should_flush {
@@ -1030,26 +1092,13 @@ impl TextHookService {
     }
 
     fn notify_state(&self) {
-        let snap = self.snapshot();
-        if let Some(cb) = self
-            .emit_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            cb(snap);
-        }
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+        self.publish_if_detached();
     }
 
     fn notify_history_append(&self, event: HistoryAppendEvent) {
-        if let Some(cb) = self
-            .emit_history_append
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            cb(event);
-        }
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).history.push(event);
+        self.publish_if_detached();
     }
 
     fn persist_active_profile(&self, key: String, exe_lower: String, vndb_id: String, profile: GameHookProfile) {
@@ -1065,14 +1114,8 @@ impl TextHookService {
             let _ = save_profiles_to(&pfile, &all);
         }
         // Also invoke parent hook to update `games.json` + in-memory `engine.games`.
-        if let Some(cb) = self
-            .profile_saver
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            cb(key, exe_lower, vndb_id, profile);
-        }
+        let cb = self.profile_saver.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(cb) = cb { cb(key, exe_lower, vndb_id, profile); }
     }
 
     pub fn snapshot(&self) -> TextHookSnapshot {
@@ -1136,17 +1179,15 @@ impl TextHookService {
         status
     }
 
-    pub fn update_settings(&self, next: TextHookSettings) -> TextHookSnapshot {
+    pub fn update_settings(self: &Arc<Self>, next: TextHookSettings) -> TextHookSnapshot {
         let mut next = next.normalized();
 
-        let should_detach;
         let worker_update: Option<HookHostSettings>;
         let insert_pc_hooks_pid: Option<u32>;
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_host = st.effective_host_settings();
             let prev_filters = st.effective_text_filters();
-            should_detach = !next.enabled && st.attached_pid.is_some();
 
             // Seamless bidirectional sync between ordered filter chain and legacy quick toggles.
             if next.text_filters != st.settings.text_filters && !next.text_filters.is_empty() {
@@ -1158,6 +1199,7 @@ impl TextHookService {
             let auto_select_turned_on =
                 !st.settings.auto_select_matching_contexts && next.auto_select_matching_contexts;
             st.settings = next.clone();
+            self.enabled.store(next.enabled, Ordering::Release);
             let next_host = st.effective_host_settings();
             let next_filters = st.effective_text_filters();
             let reformat = prev_filters != next_filters;
@@ -1232,8 +1274,9 @@ impl TextHookService {
                 st.last_auto_attempt_pid = None;
             }
         }
-        if should_detach {
+        if !next.enabled {
             self.detach();
+            self.session.lock().unwrap_or_else(|e| e.into_inner()).take();
         } else {
             if let Some(host) = worker_update {
                 self.send_worker_command(&HostCommand::UpdateSettings {
@@ -1518,13 +1561,13 @@ impl TextHookService {
     }
 
     /// Cleanly detach and uninstall all LunaHook runtime binaries from `%APPDATA%\HyggerPresence\hook\`.
-    pub fn uninstall_runtime(&self) -> Result<TextHookSnapshot, String> {
+    pub fn uninstall_runtime(self: &Arc<Self>) -> Result<TextHookSnapshot, String> {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if st.installing { return Err("hook".into()); }
             st.installing = true;
         }
-        self.detach();
+        self.shutdown();
         // Give OS a brief moment to release DLL handles after child exit.
         std::thread::sleep(Duration::from_millis(80));
         let res = uninstall_runtime_in(&self.hook_dir);
@@ -1542,17 +1585,9 @@ impl TextHookService {
     }
 
     fn send_worker_command(&self, cmd: &HostCommand) -> bool {
-        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut w) = *guard else {
-            return false;
-        };
-        let Ok(line) = serde_json::to_string(cmd) else {
-            return false;
-        };
-        let ok = w.stdin.write_all(line.as_bytes()).is_ok()
-            && w.stdin.write_all(b"\n").is_ok()
-            && w.stdin.flush().is_ok();
-        ok
+        let sender = self.worker.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().map(|worker| worker.commands.clone());
+        sender.is_some_and(|tx| enqueue_command(&tx, cmd))
     }
 
     fn stop_worker(&self) {
@@ -1561,28 +1596,68 @@ impl TextHookService {
             return;
         };
         w.stop_flag.store(true, Ordering::SeqCst);
-        if let Ok(line) = serde_json::to_string(&HostCommand::DetachAll) {
-            let _ = w.stdin.write_all(line.as_bytes());
-            let _ = w.stdin.write_all(b"\n");
-        }
-        if let Ok(line) = serde_json::to_string(&HostCommand::Shutdown) {
-            let _ = w.stdin.write_all(line.as_bytes());
-            let _ = w.stdin.write_all(b"\n");
-            let _ = w.stdin.flush();
-        }
-        drop(w.stdin);
+        let _ = enqueue_command(&w.commands, &HostCommand::DetachAll);
+        let _ = enqueue_command(&w.commands, &HostCommand::Shutdown);
+        // EOF is also a shutdown request if the bounded command FIFO was full.
+        drop(w.commands);
 
         let deadline = Instant::now() + Duration::from_millis(450);
         while Instant::now() < deadline {
             match w.child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(_)) | Err(_) => break,
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
             }
         }
-        let _ = w.child.kill();
-        let _ = w.child.wait();
-        // Dropping `w._job` also guarantees termination of any nested children.
+        if matches!(w.child.try_wait(), Ok(None)) {
+            let _ = w.child.kill();
+        }
+        // The reader keeps draining through detach. Consume its tail before
+        // resetting selection, the coalescer or the current history file.
+        while let Ok(ev) = w.events.recv_timeout(Duration::from_millis(50)) {
+            if !matches!(ev, HostEvent::ProcessDisconnected { .. }) {
+                self.handle_worker_event(ev);
+            }
+        }
+        self.finish_stream();
+    }
+
+    fn finish_stream(&self) {
+        let pending = self.inner.lock().unwrap_or_else(|e| e.into_inner()).coalescer.flush_all();
+        self.process_flushed_items(pending, |_| Ok(()));
+        self.flush_analytics_now();
+        self.streaming.store(false, Ordering::Release);
+        crate::watchdog::attached(false);
+        crate::watchdog::hook_stage("idle");
+        self.publish_batch();
+    }
+
+    fn process_events(&self) -> bool {
+        let mut events = Vec::new();
+        let mut eof = false;
+        {
+            let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(w) = worker.as_ref() else { return false };
+            for _ in 0..1024 {
+                match w.events.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => { eof = true; break; }
+                }
+            }
+        }
+        if !events.is_empty() { crate::watchdog::hook_stage("events"); }
+        // Finish the complete batch before clearing selection on disconnect.
+        for event in events {
+            if let HostEvent::ProcessDisconnected { pid } = event {
+                if self.inner.lock().unwrap_or_else(|e| e.into_inner()).attached_pid == Some(pid) {
+                    eof = true;
+                    continue;
+                }
+            }
+            self.handle_worker_event(event);
+        }
+        if eof { self.detach_in_session(); }
+        !eof
     }
 
     /// Attach LunaHook to a running target Visual Novel PID.
@@ -1595,14 +1670,17 @@ impl TextHookService {
         vndb_id: String,
         game_profile: Option<GameHookProfile>,
     ) -> Result<TextHookSnapshot, String> {
-        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            st.inject_delay_gate.cancel();
-            st.last_auto_attempt_pid = Some(pid);
-            st.auto_attached_key = Some(game_key.clone());
-        }
-        self.attach_in_session(pid, game_key, game_title, exe_lower, vndb_id, game_profile, None)
+        let svc = self.clone();
+        self.session().ok_or("Text Hook is disabled")?.call(move |_| {
+            {
+                let mut st = svc.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.settings.enabled { return Err("Text Hook is disabled".into()); }
+                st.inject_delay_gate.cancel();
+                st.last_auto_attempt_pid = Some(pid);
+                st.auto_attached_key = Some(game_key.clone());
+            }
+            svc.attach_in_session(pid, game_key, game_title, exe_lower, vndb_id, game_profile, None)
+        })
     }
 
     fn attach_in_session(
@@ -1616,6 +1694,7 @@ impl TextHookService {
         delayed_start: Option<f64>,
     ) -> Result<TextHookSnapshot, String> {
         // Verify runtime installation before spawning anything.
+        crate::watchdog::hook_stage("attach");
         let install_status = inspect_runtime_in(&self.hook_dir);
         if !install_status.is_ready() {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1800,69 +1879,59 @@ impl TextHookService {
             .ok_or_else(|| startup_error("Failed opening worker stdout pipe".into()))?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let (commands, input) = mpsc::sync_channel(128);
+        let (output, events) = mpsc::channel();
+        let (clipboard, copies) = mpsc::sync_channel::<String>(1);
         {
             let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(ActiveWorker {
                 child,
-                stdin,
+                commands,
+                clipboard,
+                events,
                 _job: job,
                 stop_flag: Arc::clone(&stop_flag),
             });
         }
 
-        // Spawn stdout event reader thread (exits automatically when worker closes stdout).
-        let svc_reader = Arc::clone(self);
-        let stop_reader = Arc::clone(&stop_flag);
-        std::thread::Builder::new()
-            .name("hp-texthook-reader".to_string())
+        self.streaming.store(true, Ordering::Release);
+        let cancelled = stop_flag.clone();
+        std::thread::Builder::new().name("hp-hook-clipboard".into())
             .spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line_res in reader.lines() {
-                    if stop_reader.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Ok(line) = line_res else {
-                        break;
-                    };
-                    if let Ok(ev) = serde_json::from_str::<HostEvent>(line.trim()) {
-                        let _session = svc_reader.session.lock().unwrap_or_else(|e| e.into_inner());
-                        if stop_reader.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        svc_reader.handle_worker_event(ev);
+                for text in copies {
+                    if cancelled.load(Ordering::Acquire) { break; }
+                    if let Err(err) = copy_text_to_clipboard(&text) {
+                        debug_log(&format!("texthook clipboard: {err}"));
                     }
                 }
-                let _session = svc_reader.session.lock().unwrap_or_else(|e| e.into_inner());
-                if !stop_reader.swap(true, Ordering::SeqCst) {
-                    // Worker exited unexpectedly or finished after game closed.
-                    let mut st = svc_reader.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    st.connected = false;
-                    st.attaching = false;
-                    st.attached_pid = None;
-                    drop(st);
-                    svc_reader.notify_state();
-                }
-            })
+            }).map_err(|e| startup_error(format!("Failed starting clipboard worker: {e}")))?;
+        std::thread::Builder::new().name("hp-hook-writer".into())
+            .spawn(move || write_commands(stdin, input))
+            .map_err(|e| startup_error(format!("Failed starting TextHook writer: {e}")))?;
+        std::thread::Builder::new().name("hp-hook-reader".into())
+            .spawn(move || drain_events(BufReader::new(stdout), output))
             .map_err(|e| startup_error(format!("Failed starting TextHook reader: {e}")))?;
 
-        // Spawn debounce-flush + pause-hotkey loop thread (exists ONLY while attached!).
-        let svc_tick = Arc::clone(self);
-        let stop_tick = Arc::clone(&stop_flag);
-        std::thread::Builder::new()
-            .name("hp-texthook-flush".to_string())
-            .spawn(move || {
-                let mut prev_hotkey_down = false;
-                while !stop_tick.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(25));
-                    let _session = svc_tick.session.lock().unwrap_or_else(|e| e.into_inner());
-                    if stop_tick.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    svc_tick.flush_due_chunks(copy_text_to_clipboard);
-                    svc_tick.poll_pause_hotkey(&mut prev_hotkey_down);
-                }
-            })
-            .map_err(|e| startup_error(format!("Failed starting TextHook flush loop: {e}")))?;
+        let session = self.session().ok_or_else(|| startup_error("Text Hook is disabled".into()))?;
+        let service = Arc::downgrade(self);
+        std::thread::Builder::new().name("hp-hook-flush".into()).spawn(move || {
+            let mut prev_down = false;
+            let mut published = Instant::now();
+            while !stop_flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(25));
+                let Some(svc) = service.upgrade() else { break };
+                let stopped = stop_flag.clone();
+                let publish = published.elapsed() >= Duration::from_millis(100);
+                if publish { published = Instant::now(); }
+                prev_down = session.call(move |_| {
+                    if stopped.load(Ordering::Acquire) || !svc.process_events() { return false; }
+                    svc.flush_due_chunks(|text| svc.auto_copy(text));
+                    svc.poll_pause_hotkey(&mut prev_down);
+                    if publish { svc.publish_batch(); }
+                    prev_down
+                });
+            }
+        }).map_err(|e| startup_error(format!("Failed starting TextHook flush loop: {e}")))?;
 
         // Send Attach command to worker.
         debug_log(&format!(
@@ -1900,12 +1969,18 @@ impl TextHookService {
     }
 
     /// Cleanly detach from the current process and terminate the child host worker.
-    pub fn detach(&self) {
-        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        self.detach_in_session();
+    pub fn detach(self: &Arc<Self>) {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(session) = session {
+            let svc = self.clone();
+            session.call(move |_| svc.detach_in_session());
+        } else {
+            self.detach_in_session();
+        }
     }
 
     fn detach_in_session(&self) {
+        crate::watchdog::hook_stage("detach");
         let prev_pid = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.inject_delay_gate.cancel();
@@ -1937,9 +2012,11 @@ impl TextHookService {
     }
 
     /// Clean shutdown on app quit (flushes dirty analytics, detaches, zero orphan processes).
-    pub fn shutdown(&self) {
+    pub fn shutdown(self: &Arc<Self>) {
+        self.enabled.store(false, Ordering::Release);
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).settings.enabled = false;
         self.detach();
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     fn handle_worker_event(&self, ev: HostEvent) {
@@ -1950,6 +2027,7 @@ impl TextHookService {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if st.attached_pid == Some(pid) {
                         st.connected = true;
+                        crate::watchdog::attached(true);
                         st.attaching = false;
                         st.last_error.clear();
                         st.error_code.clear();
@@ -2006,7 +2084,7 @@ impl TextHookService {
                 let pending = self.inner.lock().unwrap_or_else(|e| e.into_inner())
                     .coalescer.take_thread(&key);
                 if let Some(chunk) = pending {
-                    self.process_flushed_items(vec![(key, chunk)], copy_text_to_clipboard);
+                    self.process_flushed_items(vec![(key, chunk)], |text| self.auto_copy(text));
                 }
                 {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2048,7 +2126,7 @@ impl TextHookService {
                     (force_flushed, registered_new)
                 };
                 if let Some(raw_chunk) = force_flushed {
-                    self.process_flushed_items(vec![(key, raw_chunk)], copy_text_to_clipboard);
+                    self.process_flushed_items(vec![(key, raw_chunk)], |text| self.auto_copy(text));
                 } else if registered_new {
                     self.notify_state();
                 }
@@ -2090,6 +2168,13 @@ impl TextHookService {
                 self.notify_state();
             }
         }
+    }
+
+    fn auto_copy(&self, text: &str) -> Result<(), String> {
+        let sender = self.worker.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().map(|w| w.clipboard.clone());
+        if let Some(sender) = sender { let _ = sender.try_send(text.to_owned()); }
+        Ok(())
     }
 
     fn flush_due_chunks(&self, copy: impl FnOnce(&str) -> Result<(), String>) {
@@ -2196,14 +2281,12 @@ impl TextHookService {
                         LineAction::Append => false,
                     };
                     if !st.burst_guard.allow_write(now_ms) {
-                        state_dirty = true;
                         if now_ms.saturating_sub(st.last_burst_logged_ms) >= 3500 {
                             st.last_burst_logged_ms = now_ms;
                             burst_warn_to_log = Some(
-                                "Burst guard triggered (>20 lines/sec): throttling disk writes; check selected dialogue thread.".to_string(),
+                                "Burst guard triggered (>20 lines/sec): batching live previews.".to_string(),
                             );
                         }
-                        continue;
                     }
 
                     st.deduplicator.remember(&text, replace);
@@ -2246,7 +2329,7 @@ impl TextHookService {
             }
 
             // Periodic batched SQLite dirty flush (strictly skipped when clean -> 0/sec idle DB ticks).
-            if st.analytics.is_dirty()
+            if st.engine_reading && st.analytics.is_dirty()
                 && now_inst.saturating_duration_since(st.last_db_flush)
                     >= ANALYTICS_DB_FLUSH_INTERVAL
             {
@@ -2274,6 +2357,7 @@ impl TextHookService {
         }
 
         // Tail-only history I/O outside the state lock (supports multiple threads flushing in one tick).
+        if !pending_writes.is_empty() { crate::watchdog::hook_stage("history"); }
         for (game_key, session_id, text, replace) in pending_writes {
             let previous = if replace {
                 let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2313,6 +2397,7 @@ impl TextHookService {
         }
 
         if let Some(text) = to_copy {
+            crate::watchdog::hook_stage("clipboard");
             if let Err(err) = copy(&text) {
                 debug_log(&format!("texthook clipboard copy failed: {err}"));
             }
@@ -2511,10 +2596,12 @@ impl TextHookService {
             (pid, save)
         };
 
-        self.send_worker_command(&HostCommand::InsertHookCode {
+        if !self.send_worker_command(&HostCommand::InsertHookCode {
             pid,
             hook_code: trimmed.to_string(),
-        });
+        }) {
+            return Err("Hook worker is busy or disconnected. Try again.".into());
+        }
         self.push_log(
             "info",
             "rust",
@@ -2584,9 +2671,15 @@ impl TextHookService {
     }
 
     /// Clear persistent `.jsonl` history for `game_key` (or the active game) and reset state.
-    pub fn clear_history(&self, game_key: Option<&str>) -> Result<(), String> {
-        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn clear_history(self: &Arc<Self>, game_key: Option<&str>) -> Result<(), String> {
         let key = self.resolve_game_key(game_key);
+        let svc = self.clone();
+        let Some(session) = self.session() else { return self.clear_history_in_session(key) };
+        session.call(move |_| svc.clear_history_in_session(key))
+    }
+
+    fn clear_history_in_session(&self, key: String) -> Result<(), String> {
+        self.publish_batch();
         if !key.is_empty() {
             let path = history_file_in(&self.history_dir, &key);
             clear_history_file(&path)?;
@@ -2637,13 +2730,44 @@ impl TextHookService {
 
     /// Called by `EngineService` when the tracked game state updates.
     /// Zero-cost early return when Text Hook is disabled!
+    pub(crate) fn dispatch_engine(
+        self: &Arc<Self>,
+        snapshot: &crate::engine::EngineStateSnapshot,
+        target: Option<(u32, String, String, String, String, GameHookProfile)>,
+    ) {
+        if !self.enabled() { return; }
+        let (status, record, idle, rollback) = (snapshot.status.clone(), snapshot.record_time,
+            snapshot.idle_seconds, snapshot.idle_rollback_seconds);
+        let svc = self.clone();
+        let Some(session) = self.session() else { return };
+        session.post(move |_| {
+            if !svc.enabled() { return; }
+            svc.on_engine_status_change(status.as_deref(), record, idle, rollback);
+            match target {
+                Some((pid, key, title, exe, id, profile)) =>
+                    svc.game_change_in_session(Some((key, title, exe, id, profile)), Some(pid)),
+                None => svc.game_change_in_session(None, None),
+            }
+        });
+    }
+
     pub fn on_engine_game_change(
         self: &Arc<Self>,
         active_game: Option<(String, String, String, String, GameHookProfile)>,
         primary_pid: Option<u32>,
     ) {
         // Fast path: check settings without spawning or touching disk when disabled.
-        let _session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.enabled() { return; }
+        let svc = self.clone();
+        let Some(session) = self.session() else { return };
+        session.call(move |_| svc.game_change_in_session(active_game, primary_pid));
+    }
+
+    fn game_change_in_session(
+        self: &Arc<Self>,
+        active_game: Option<(String, String, String, String, GameHookProfile)>,
+        primary_pid: Option<u32>,
+    ) {
         let (enabled, auto_attach, is_ready, current_attached, last_auto_key, last_attempt_pid) = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -2736,32 +2860,34 @@ impl TextHookService {
                                 }
                             }
                         }
-                        let _session = svc.session.lock().unwrap_or_else(|e| e.into_inner());
-                        let proceed = {
-                            let mut st = svc.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            st.settings.enabled
-                                && st.settings.auto_attach
-                                && st.inject_delay_gate.finish(generation, pid, &game_key)
-                        };
-                        if !proceed {
-                            return;
-                        }
-                        if delay_ms > 0 && (started.is_none() || !crate::winapi::pid_exists(pid)
-                            || crate::winapi::process_create_time(pid) != started)
-                        {
-                            svc.push_log("warn", "rust", "Cancelled delayed attach: target exited or changed");
-                            svc.notify_state();
-                            return;
-                        }
-                        let _ = svc.attach_in_session(
-                            pid,
-                            game_key,
-                            title,
-                            exe_lower,
-                            vndb_id,
-                            Some(profile),
-                            if delay_ms > 0 { started } else { None },
-                        );
+                        let Some(session) = svc.session() else { return };
+                        session.post(move |_| {
+                            let proceed = {
+                                let mut st = svc.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                st.settings.enabled
+                                    && st.settings.auto_attach
+                                    && st.inject_delay_gate.finish(generation, pid, &game_key)
+                            };
+                            if !proceed {
+                                return;
+                            }
+                            if delay_ms > 0 && (started.is_none() || !crate::winapi::pid_exists(pid)
+                                || crate::winapi::process_create_time(pid) != started)
+                            {
+                                svc.push_log("warn", "rust", "Cancelled delayed attach: target exited or changed");
+                                svc.notify_state();
+                                return;
+                            }
+                            let _ = svc.attach_in_session(
+                                pid,
+                                game_key,
+                                title,
+                                exe_lower,
+                                vndb_id,
+                                Some(profile),
+                                if delay_ms > 0 { started } else { None },
+                            );
+                        });
                     });
                 if let Err(err) = task {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2779,6 +2905,125 @@ impl TextHookService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bgi_full_duplex_burst_drains_while_commands_and_status_race() {
+        use std::sync::atomic::AtomicUsize;
+        let (done, deadline) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+            let svc = TextHookService::with_dirs(dir.path().join("hook"), dir.path().into(),
+                TextHookSettings { enabled: true, auto_copy: false, max_buffer_size: 64,
+                    dedup_repeated_chars: false, ..Default::default() });
+            let key = ThreadKey { pid: 1, addr: 1, ctx: 0, ctx2: 0 };
+            {
+                let mut st = svc.inner.lock().unwrap();
+                st.attached_pid = Some(1);
+                st.target_game_key = "burst".into();
+                st.selected_threads.insert(key);
+            }
+            svc.streaming.store(true, Ordering::Release);
+            let states = Arc::new(AtomicUsize::new(0));
+            let history = Arc::new(AtomicUsize::new(0));
+            let (n, h) = (states.clone(), history.clone());
+            svc.set_callbacks(Arc::new(move |_| { n.fetch_add(1, Ordering::Relaxed); }),
+                Arc::new(move |events| { h.fetch_add(events.len(), Ordering::Relaxed); }),
+                Arc::new(|_| {}), Arc::new(|_, _, _, _| {}));
+            let (input, writer) = std::io::pipe().unwrap();
+            let (reader, mut output) = std::io::pipe().unwrap();
+            let (tx, commands) = mpsc::sync_channel(128);
+            let (events, rx) = mpsc::channel();
+            let send = std::thread::spawn(move || write_commands(writer, commands));
+            let read = std::thread::spawn(move || drain_events(BufReader::new(reader), events));
+            // The child refuses to read stdin until it has filled stdout many
+            // times over. Meanwhile the service deliberately consumes no events.
+            let child = std::thread::spawn(move || {
+                for i in 0..2048 {
+                    let text: String = (0..64).map(|j| char::from_u32(0x4e00 + (i*71+j)%16000).unwrap()).collect();
+                    let event = HostEvent::TextOutput { pid: 1, addr: if i%8 == 0 { 1 } else { 2 },
+                        ctx: 0, ctx2: 0, hook_code: "BGI".into(), hook_name: "Ethornell".into(), text };
+                    writeln!(output, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+                }
+                drop(output);
+                BufReader::new(input).lines().map(|line| {
+                    serde_json::from_str::<HostCommand>(&line.unwrap()).unwrap()
+                }).count()
+            });
+            let hook = svc.clone();
+            let status = std::thread::spawn(move || {
+                for i in 0..500 {
+                    hook.on_engine_status_change(Some(["Reading", "Paused", "Idle"][i%3]), true, 60, 0.0);
+                }
+            });
+            let cmd = HostCommand::InsertHookCode { pid: 1, hook_code: "x".repeat(8192) };
+            let sent = (0..512).filter(|_| enqueue_command(&tx, &cmd)).count();
+            assert!(sent >= 128);
+            drop(tx);
+            read.join().unwrap();
+            send.join().unwrap();
+            assert_eq!(child.join().unwrap(), sent);
+            for ev in rx { svc.handle_worker_event(ev); }
+            status.join().unwrap();
+            assert_eq!(states.load(Ordering::Relaxed), 0);
+            svc.finish_stream();
+            assert_eq!(states.load(Ordering::Relaxed), 1);
+            assert_eq!(history.load(Ordering::Relaxed), 256);
+            let page = svc.history_page(Some("burst"), None, Some(500)).unwrap();
+            assert_eq!(page.entries.len(), 256);
+            for (i, row) in page.entries.iter().enumerate() {
+                assert_eq!(row.text.chars().count(), 64);
+                assert_eq!(row.text.chars().next().unwrap() as usize, 0x4e00 + i*8*71%16000);
+            }
+            done.send(()).unwrap();
+        });
+        deadline.recv_timeout(Duration::from_secs(12)).expect("pipe or service deadlock");
+    }
+
+    #[test]
+    fn engine_and_hook_callbacks_can_cross_without_lock_inversion() {
+        use crate::engine::{Engine, EngineService, default_engine_templates};
+        use serde_json::json;
+        let (done, deadline) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+            let hook = TextHookService::with_dirs(dir.path().join("hook"), dir.path().into(),
+                TextHookSettings { enabled: true, auto_attach: false, ..Default::default() });
+            let mut eng = Engine::new(String::new(), default_engine_templates(), json!({}), json!({}), None, None, true);
+            eng.games = vec![json!({"title":"First","exe":"a.exe"}), json!({"title":"Second","exe":"b.exe"})];
+            let service = EngineService::new(eng);
+            let owner = service.engine.clone();
+            let weak = Arc::downgrade(&hook);
+            hook.set_callbacks(Arc::new(move |_| {
+                // Model a reentrant state listener, including a round trip to Engine.
+                let _ = weak.upgrade().unwrap().snapshot();
+                owner.call(|eng| eng.config["observed"] = json!(true));
+            }), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _, _| {}));
+            let other = hook.clone();
+            let writer = std::thread::spawn(move || {
+                for _ in 0..300 {
+                    other.toggle_copy_paused();
+                    let _ = other.snapshot();
+                }
+            });
+            for i in 0..300 {
+                let snap = service.engine.call(move |eng| {
+                    eng.status = Some(["Reading", "Paused", "Idle"][i%3].into());
+                    eng.active_game_key = Some(crate::engine::game_key(&eng.games[i%2]));
+                    eng.state_snapshot()
+                });
+                hook.dispatch_engine(&snap, Some((10+i as u32%2, format!("game{}", i%2),
+                    String::new(), String::new(), String::new(), GameHookProfile::default())));
+            }
+            hook.session().unwrap().call(|_| ());
+            writer.join().unwrap();
+            assert!(service.engine.call(|eng| eng.config["observed"] == true));
+            hook.shutdown();
+            assert!(hook.session.lock().unwrap().is_none());
+            assert!(hook.worker.lock().unwrap().is_none());
+            done.send(()).unwrap();
+        });
+        deadline.recv_timeout(Duration::from_secs(8)).expect("engine/hook deadlock");
+    }
 
     #[test]
     fn updating_never_detaches_an_active_hook() {

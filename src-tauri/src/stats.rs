@@ -118,7 +118,28 @@ pub fn compute_streaks(days: &[DayStat], today: &str) -> (i64, i64) {
 /// Append-only playtime log with the aggregates the dashboard and Library need.
 pub struct StatsStore {
     pub path: PathBuf,
-    conn: Mutex<Option<Connection>>,
+    // Outer None means checked out. Inner None means closed/unavailable.
+    conn: Mutex<Option<Option<Connection>>>,
+    returned: std::sync::Condvar,
+}
+
+struct Checkout<'a> {
+    owner: &'a StatsStore,
+    connection: Option<Connection>,
+}
+
+impl std::ops::Deref for Checkout<'_> {
+    type Target = Option<Connection>;
+    fn deref(&self) -> &Self::Target { &self.connection }
+}
+impl std::ops::DerefMut for Checkout<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.connection }
+}
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) {
+        *self.owner.conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.connection.take());
+        self.owner.returned.notify_one();
+    }
 }
 
 impl StatsStore {
@@ -139,7 +160,8 @@ impl StatsStore {
         };
         Self {
             path,
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
+            returned: std::sync::Condvar::new(),
         }
     }
 
@@ -196,11 +218,17 @@ impl StatsStore {
         Ok(conn)
     }
 
+    // Move the connection out. Queries, transactions, VACUUM, close and
+    // restore run without a MutexGuard. Even unwinding returns the slot.
+    fn checkout(&self) -> Checkout<'_> {
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.returned.wait_while(guard, |s| s.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        Checkout { owner: self, connection: slot.take().unwrap() }
+    }
+
     pub fn is_open(&self) -> bool {
-        self.conn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.checkout().is_some()
     }
 
     // ---------- writes ----------
@@ -223,7 +251,7 @@ impl StatsStore {
             Some(dt) => dt.format("%Y-%m-%d").to_string(),
             None => Local::now().format("%Y-%m-%d").to_string(),
         };
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.checkout();
         if guard.is_none() {
             match Self::init_connection(&self.path) {
                 Ok(conn) => *guard = Some(conn),
@@ -250,7 +278,7 @@ impl StatsStore {
     /// Newest day wins (`hp2/stats.py:last_read()`).
     pub fn last_read(&self) -> HashMap<String, String> {
         let mut latest = HashMap::new();
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return latest;
         };
@@ -300,7 +328,7 @@ impl StatsStore {
         if ids.is_empty() {
             return 0;
         }
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.checkout();
         let Some(ref mut conn) = *guard else {
             return 0;
         };
@@ -345,7 +373,7 @@ impl StatsStore {
         title: Option<&str>,
         vndb_id: Option<&str>,
     ) -> usize {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return 0;
         };
@@ -367,7 +395,7 @@ impl StatsStore {
 
     /// Delete all sessions inside `[day_from, day_to]`.
     pub fn delete_range(&self, day_from: &str, day_to: &str) -> usize {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return 0;
         };
@@ -386,7 +414,7 @@ impl StatsStore {
     // ---------- queries ----------
 
     pub fn total(&self, day_from: &str, day_to: &str) -> (f64, i64) {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return (0.0, 0);
         };
@@ -407,7 +435,7 @@ impl StatsStore {
     }
 
     pub fn try_seconds_by_game(&self) -> Result<HashMap<String, f64>, String> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let conn = guard.as_ref().ok_or("Statistics database unavailable")?;
         let mut stmt = conn.prepare(
             "SELECT COALESCE(NULLIF(vndb_id,''), title, ''), COALESCE(SUM(seconds),0) \
@@ -473,7 +501,7 @@ impl StatsStore {
     }
 
     pub fn by_day(&self, day_from: &str, day_to: &str) -> Vec<DayStat> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return Vec::new();
         };
@@ -496,7 +524,7 @@ impl StatsStore {
 
     /// `(day, vn key, seconds)` — one row per day and visual novel.
     pub fn by_day_game(&self, day_from: &str, day_to: &str) -> Vec<DayGameStat> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return Vec::new();
         };
@@ -520,7 +548,7 @@ impl StatsStore {
     }
 
     pub fn by_month(&self, day_from: &str, day_to: &str) -> Vec<MonthStat> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return Vec::new();
         };
@@ -544,7 +572,7 @@ impl StatsStore {
     /// Exact (title, VNDB ID) pairs for repair. Unlike dashboard grouping,
     /// an empty title or ID remains distinct from a SQL NULL.
     pub(crate) fn repair_totals(&self) -> Option<HashMap<(String, String), f64>> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let conn = guard.as_ref()?;
         let mut stmt = conn.prepare(
             "SELECT title, vndb_id, COALESCE(SUM(seconds), 0) FROM sessions
@@ -556,7 +584,7 @@ impl StatsStore {
 
     /// Everything `stats.db` holds for one visual novel, keyed by `(title, vndb_id)`.
     pub fn sum_seconds(&self, title: &str, vndb_id: &str) -> Option<f64> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let ref conn = (*guard).as_ref()?;
         match conn.query_row(
             "SELECT COALESCE(SUM(seconds), 0) FROM sessions WHERE title = ? AND vndb_id = ?",
@@ -572,7 +600,7 @@ impl StatsStore {
     }
 
     pub fn by_game(&self, day_from: &str, day_to: &str, limit: i64) -> Vec<GameStat> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return Vec::new();
         };
@@ -627,7 +655,7 @@ impl StatsStore {
         vndb_id: Option<&str>,
         offset: i64,
     ) -> Vec<SessionRow> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return Vec::new();
         };
@@ -673,7 +701,7 @@ impl StatsStore {
         title: Option<&str>,
         vndb_id: Option<&str>,
     ) -> i64 {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return 0;
         };
@@ -692,7 +720,7 @@ impl StatsStore {
     }
 
     pub fn first_day(&self) -> Option<String> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let ref conn = (*guard).as_ref()?;
         conn.query_row("SELECT MIN(day) FROM sessions", [], |row| {
             row.get::<_, Option<String>>(0)
@@ -705,7 +733,7 @@ impl StatsStore {
     /// Aggregate daily totals for the GitHub-style annual reading heatmap + all-time streaks
     /// and distinct recorded years in a single grouped SQLite query.
     pub fn heatmap(&self, day_from: &str, day_to: &str, today: &str) -> HeatmapStats {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return HeatmapStats {
                 days: Vec::new(),
@@ -779,7 +807,7 @@ impl StatsStore {
         if key.is_empty() {
             return None;
         }
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let conn = guard.as_ref()?;
         conn.query_row(
             "SELECT game_key, total_chars_read, unique_chars_read, skipped_lines, \
@@ -824,7 +852,7 @@ impl StatsStore {
                 HashSet::new(),
             );
         }
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let Some(ref conn) = *guard else {
             return (
                 HookGameStatsRow::new_for_game(key, default_codepage),
@@ -891,7 +919,7 @@ impl StatsStore {
         if key.is_empty() {
             return false;
         }
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.checkout();
         if guard.is_none() {
             match Self::init_connection(&self.path) {
                 Ok(conn) => *guard = Some(conn),
@@ -993,7 +1021,7 @@ impl StatsStore {
         if key.is_empty() {
             return false;
         }
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.checkout();
         if guard.is_none() {
             match Self::init_connection(&self.path) {
                 Ok(conn) => *guard = Some(conn),
@@ -1073,7 +1101,7 @@ impl StatsStore {
         let dest_str = dest
             .to_str()
             .ok_or_else(|| "Destination path is not valid UTF-8".to_string())?;
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.checkout();
         let conn = guard.as_ref().ok_or("Statistics database unavailable")?;
         conn.execute("VACUUM INTO ?1", params![dest_str])
             .map_err(|e| format!("SQLite VACUUM INTO failed: {e}"))?;
@@ -1083,7 +1111,7 @@ impl StatsStore {
     /// Import/reload while the WAL and database handles are closed. Keep the
     /// same shared store so the engine and IPC readers switch together.
     pub fn with_closed<T>(&self, operation: impl FnOnce() -> T) -> Result<T, String> {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.checkout();
         drop(guard.take());
         let value = operation();
         *guard = Some(Self::init_connection(&self.path).map_err(|e| e.to_string())?);
@@ -1091,7 +1119,7 @@ impl StatsStore {
     }
 
     pub fn close(&self) {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.checkout();
         let _ = guard.take();
     }
 }

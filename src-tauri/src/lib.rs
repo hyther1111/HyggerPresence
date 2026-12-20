@@ -24,6 +24,8 @@ pub mod vndb;
 pub mod winapi;
 pub mod winframe;
 mod wordcount;
+mod serial;
+mod watchdog;
 
 use crate::backup::{BackupStatus, RestoreBackupSummary};
 use crate::desktop::{FileFilterSpec, LeProfile};
@@ -62,7 +64,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
+// Tauri sync commands run on the Windows message pump. Keep both blocking
+// work and waits for the single-owner services off that pump and async executors.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|err| err.to_string())
+}
+
 pub struct AppState {
+    quitting: AtomicBool,
+    exit_ready: AtomicBool,
     pub stats: Arc<StatsStore>,
     pub i18n: I18n,
     pub engine_service: Arc<EngineService>,
@@ -128,94 +138,103 @@ async fn list_system_fonts_cmd() -> Vec<String> {
 }
 
 #[tauri::command]
-fn load_config_cmd() -> Value {
-    store::load_config()
+async fn load_config_cmd() -> Result<Value, String> {
+    blocking(move || {
+        store::load_config()
+    }).await
 }
 
 #[tauri::command]
-fn save_config_cmd(
+async fn save_config_cmd(
     config: Value,
     app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<(), String> {
-    store::save_config(&config)?;
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cid = config
-        .get("client_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    eng.client_id = cid.clone();
-    eng.rpc.set_client_id(cid);
-    if let Some(t) = config.get("templates") {
-        if t.is_object() {
-            eng.templates = t.clone();
-        }
-    }
-    if let Some(p) = config.get("presence") {
-        if p.is_object() {
-            eng.opts = p.clone();
-        }
-    }
-    if let Some(idle) = config.get("idle_seconds").and_then(Value::as_f64) {
-        eng.set_idle_seconds(idle);
-    }
-    if let Some(rt) = config.get("record_time").and_then(Value::as_bool) {
-        eng.set_record_time(rt);
-    }
-    if let Some(dbg) = config.get("debug_log").and_then(Value::as_bool) {
-        core::set_debug_enabled(dbg);
-    }
-    eng.config = config.clone();
-    eng.refresh_active_preview();
-    eng.wake_for_new_settings();
-    let th_sync = (eng.status.clone(), eng.record_time, eng.idle_seconds);
-    drop(eng);
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let saved = config.clone();
+        let th_sync = state.engine_service.engine.call(move |eng| {
+            let config = saved;
+            store::save_config(&config)?;
+            let cid = config
+                .get("client_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            eng.client_id = cid.clone();
+            eng.rpc.set_client_id(cid);
+            if let Some(t) = config.get("templates") {
+                if t.is_object() {
+                    eng.templates = t.clone();
+                }
+            }
+            if let Some(p) = config.get("presence") {
+                if p.is_object() {
+                    eng.opts = p.clone();
+                }
+            }
+            if let Some(idle) = config.get("idle_seconds").and_then(Value::as_f64) {
+                eng.set_idle_seconds(idle);
+            }
+            if let Some(rt) = config.get("record_time").and_then(Value::as_bool) {
+                eng.set_record_time(rt);
+            }
+            if let Some(dbg) = config.get("debug_log").and_then(Value::as_bool) {
+                core::set_debug_enabled(dbg);
+            }
+            eng.config = config.clone();
+            eng.refresh_active_preview();
+            eng.wake_for_new_settings();
+            Ok::<_, String>((eng.status.clone(), eng.record_time, eng.idle_seconds))
+        })?;
 
-    state
-        .texthook
-        .on_engine_status_change(th_sync.0.as_deref(), th_sync.1, th_sync.2, 0.0);
+        state
+            .texthook
+            .on_engine_status_change(th_sync.0.as_deref(), th_sync.1, th_sync.2, 0.0);
 
-    // Sync hotkey & screenshot watcher root with updated config
-    let spec = config
-        .get("screenshot")
-        .and_then(|s| s.get("hotkey"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    state.hotkey_service.set_hotkey_spec(spec);
-    let shot_root = screenshot::CaptureOptions::from_config(&config)
-        .base_dir
-        .unwrap_or_else(screenshot::default_base_dir);
-    if let Some(ref watcher) = *state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()) {
-        watcher.set_root(shot_root);
-    }
-    if config.get("texthook").is_some() {
-        let th_settings = TextHookSettings::from_config(&config);
-        let _ = state.texthook.update_settings(th_settings);
-    }
-    state.tray.refresh(&app);
-    Ok(())
+        // Sync hotkey & screenshot watcher root with updated config
+        let spec = config
+            .get("screenshot")
+            .and_then(|s| s.get("hotkey"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        state.hotkey_service.set_hotkey_spec(spec);
+        let shot_root = screenshot::CaptureOptions::from_config(&config)
+            .base_dir
+            .unwrap_or_else(screenshot::default_base_dir);
+        let watcher = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(watcher) = watcher {
+            watcher.set_root(shot_root);
+        }
+        if config.get("texthook").is_some() {
+            let th_settings = TextHookSettings::from_config(&config);
+            let _ = state.texthook.update_settings(th_settings);
+        }
+        state.tray.refresh(&app);
+        Ok(())
+    }).await?
 }
 
 #[tauri::command]
-fn update_config_section_cmd(section: String, values: Value, state: State<'_, AppState>) -> Result<(), String> {
-    let mut eng = state.engine_service.engine.lock().unwrap_or_else(|e| e.into_inner());
-    store::update_config_section(&section, &values)?;
-    let current = &mut eng.config[&section];
-    if !current.is_object() { *current = json!({}); }
-    if let (Some(dest), Some(patch)) = (current.as_object_mut(), values.as_object()) {
-        dest.extend(patch.clone());
-    }
-    Ok(())
+async fn update_config_section_cmd(section: String, values: Value, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            store::update_config_section(&section, &values)?;
+            let current = &mut eng.config[&section];
+            if !current.is_object() { *current = json!({}); }
+            if let (Some(dest), Some(patch)) = (current.as_object_mut(), values.as_object()) {
+                dest.extend(patch.clone());
+            }
+            Ok(())
+        })
+    }).await?
 }
 
 #[tauri::command]
-fn load_games_cmd() -> Vec<Value> {
-    store::load_games()
+async fn load_games_cmd() -> Result<Vec<Value>, String> {
+    blocking(move || {
+        store::load_games()
+    }).await
 }
 
 // A switch can bank time for the previous game after React captured its list.
@@ -269,54 +288,68 @@ fn stale_library_save_preserves_switched_game_and_manual_edit() {
 }
 
 #[tauri::command]
-fn save_games_cmd(
+async fn save_games_cmd(
     mut games: Vec<Value>,
     edited_total_index: Option<usize>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<Vec<(usize, f64)>, String> {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let corrections = preserve_banked_totals(&eng.games, &mut games, edited_total_index);
-    store::save_games(&games)?;
-    eng.games = games;
-    eng.sync_session_bounds();
-    eng.sample_clock(None);
-    eng.invalidate_scan_cache();
-    eng.refresh_active_preview();
-    Ok(corrections)
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            let corrections = preserve_banked_totals(&eng.games, &mut games, edited_total_index);
+            store::save_games(&games)?;
+            eng.games = games;
+            eng.sync_session_bounds();
+            eng.sample_clock(None);
+            eng.invalidate_scan_cache();
+            eng.refresh_active_preview();
+            Ok(corrections)
+        })
+    }).await?
 }
 
 #[tauri::command]
-fn data_summary_cmd() -> DataSummary {
-    store::data_summary()
+async fn data_summary_cmd() -> Result<DataSummary, String> {
+    blocking(move || {
+        store::data_summary()
+    }).await
 }
 
 #[tauri::command]
-fn import_legacy_cmd(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    state.stats.with_closed(store::import_legacy)
+async fn import_legacy_cmd(app: AppHandle) -> Result<Vec<String>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.with_closed(store::import_legacy)
+    }).await?
 }
 
 #[tauri::command]
-fn import_file_cmd(path: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
-    state.stats.with_closed(|| store::import_file(&PathBuf::from(path)))
+async fn import_file_cmd(path: String, app: AppHandle) -> Result<Option<String>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.with_closed(|| store::import_file(&PathBuf::from(path)))
+    }).await?
 }
 
 #[tauri::command]
-fn startup_enabled_cmd() -> bool {
-    store::startup_enabled()
+async fn startup_enabled_cmd() -> Result<bool, String> {
+    blocking(move || {
+        store::startup_enabled()
+    }).await
 }
 
 #[tauri::command]
-fn startup_target_cmd() -> Option<String> {
-    store::startup_target().map(|p| p.to_string_lossy().into_owned())
+async fn startup_target_cmd() -> Result<Option<String>, String> {
+    blocking(move || {
+        store::startup_target().map(|p| p.to_string_lossy().into_owned())
+    }).await
 }
 
 #[tauri::command]
-fn set_startup_cmd(enabled: bool) -> bool {
-    store::set_startup(enabled)
+async fn set_startup_cmd(enabled: bool) -> Result<bool, String> {
+    blocking(move || {
+        store::set_startup(enabled)
+    }).await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -328,21 +361,23 @@ pub struct StartupStatusInfo {
 }
 
 #[tauri::command]
-fn startup_status_cmd() -> StartupStatusInfo {
-    let enabled = store::startup_enabled();
-    let target = if enabled { store::startup_target() } else { None };
-    let exists = target.as_ref().is_some_and(|p| p.exists());
-    let current_exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.canonicalize().ok().or(Some(p)))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    StartupStatusInfo {
-        enabled,
-        target: target.map(|p| p.to_string_lossy().into_owned()),
-        exists,
-        current_exe,
-    }
+async fn startup_status_cmd() -> Result<StartupStatusInfo, String> {
+    blocking(move || {
+        let enabled = store::startup_enabled();
+        let target = if enabled { store::startup_target() } else { None };
+        let exists = target.as_ref().is_some_and(|p| p.exists());
+        let current_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.canonicalize().ok().or(Some(p)))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        StartupStatusInfo {
+            enabled,
+            target: target.map(|p| p.to_string_lossy().into_owned()),
+            exists,
+            current_exe,
+        }
+    }).await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -368,16 +403,10 @@ fn reload_state_from_disk(
     if reopen_stats {
         state.stats.with_closed(|| ())?;
     }
-    let fresh_cfg = store::load_config();
-    let fresh_games = store::load_games();
-    let summary = store::data_summary();
-
-    let engine_state = {
-        let mut eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    let (fresh_cfg, fresh_games, summary, engine_state) = state.engine_service.engine.call(|eng| {
+        let fresh_cfg = store::load_config();
+        let fresh_games = store::load_games();
+        let summary = store::data_summary();
         let cid = fresh_cfg
             .get("client_id")
             .and_then(Value::as_str)
@@ -412,8 +441,8 @@ fn reload_state_from_disk(
         eng.invalidate_scan_cache();
         eng.refresh_active_preview();
         eng.wake_for_new_settings();
-        eng.state_snapshot()
-    };
+        (fresh_cfg, fresh_games, summary, eng.state_snapshot())
+    });
 
     let spec = fresh_cfg
         .get("screenshot")
@@ -423,12 +452,8 @@ fn reload_state_from_disk(
     state.hotkey_service.set_hotkey_spec(spec);
     state.tray.refresh(app);
 
-    if let Some(watcher) = state
-        .shot_watcher
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    let watcher = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(watcher) = watcher {
         watcher.set_root(
             screenshot::CaptureOptions::from_config(&fresh_cfg)
                 .base_dir
@@ -451,20 +476,27 @@ fn reload_state_from_disk(
 }
 
 #[tauri::command]
-fn reload_data_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<ReloadDataResult, String> {
-    reload_state_from_disk(&app, &state, true)
+async fn reload_data_cmd(app: AppHandle) -> Result<ReloadDataResult, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        reload_state_from_disk(&app, &state, true)
+    }).await?
 }
 
 #[tauri::command]
-fn backup_status_cmd() -> BackupStatus {
-    backup::backup_status()
+async fn backup_status_cmd() -> Result<BackupStatus, String> {
+    blocking(move || {
+        backup::backup_status()
+    }).await
 }
 
 #[tauri::command]
-fn backup_open_folder_cmd() -> bool {
-    let dir = backup::backups_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    screenshot::open_folder(&dir)
+async fn backup_open_folder_cmd() -> Result<bool, String> {
+    blocking(move || {
+        let dir = backup::backups_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        screenshot::open_folder(&dir)
+    }).await
 }
 
 #[tauri::command]
@@ -473,19 +505,14 @@ async fn backup_export_zip_cmd(
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     // Flush any active reading segment & Text Hook reading analytics so exported backup is up-to-the-second.
-    {
-        let mut eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _ = eng.flush_open_segment(None);
-    }
-    state.texthook.flush_analytics_now();
+    let engine = state.engine_service.engine.clone();
+    let hook = state.texthook.clone();
     let stats = Arc::clone(&state.stats);
     let owner = main_window_hwnd(&app);
     let stamp = chrono::Local::now().format("%Y-%m-%d").to_string();
     tauri::async_runtime::spawn_blocking(move || {
+        engine.call(|eng| eng.flush_open_segment(None));
+        hook.flush_analytics_now();
         let bytes = backup::build_backup_zip_bytes_in(&core::APP_DIR, &stats)?;
         #[cfg(windows)]
         return desktop::save_export(
@@ -520,7 +547,7 @@ async fn backup_restore_zip_cmd(
         .map_err(|e| e.to_string())??;
 
     // Reload engine, config, games, hotkeys, watcher, and tray cleanly from restored files.
-    let reload = reload_state_from_disk(&app, &state, false)?;
+    let reload = blocking(move || reload_state_from_disk(&app, &app.state::<AppState>(), false)).await??;
     Ok(RestoreBackupResult {
         restored_files: summary.restored_files,
         safety_backup_path: summary.safety_backup_path,
@@ -529,28 +556,38 @@ async fn backup_restore_zip_cmd(
 }
 
 #[tauri::command]
-fn launch_game_cmd(game: Value, launcher: Option<Value>) -> Result<(), String> {
-    desktop::launch_game(&game, launcher.as_ref())
+async fn launch_game_cmd(game: Value, launcher: Option<Value>) -> Result<(), String> {
+    blocking(move || {
+        desktop::launch_game(&game, launcher.as_ref())
+    }).await?
 }
 
 #[tauri::command]
-fn open_url_cmd(url: String) -> Result<(), String> {
-    desktop::open_url(&url)
+async fn open_url_cmd(url: String) -> Result<(), String> {
+    blocking(move || {
+        desktop::open_url(&url)
+    }).await?
 }
 
 #[tauri::command]
-fn open_in_folder_cmd(path: String) -> Result<(), String> {
-    desktop::open_in_folder(&path)
+async fn open_in_folder_cmd(path: String) -> Result<(), String> {
+    blocking(move || {
+        desktop::open_in_folder(&path)
+    }).await?
 }
 
 #[tauri::command]
-fn open_data_folder_cmd() -> bool {
-    screenshot::open_folder(&core::APP_DIR)
+async fn open_data_folder_cmd() -> Result<bool, String> {
+    blocking(move || {
+        screenshot::open_folder(&core::APP_DIR)
+    }).await
 }
 
 #[tauri::command]
-fn read_le_profiles_cmd(le_path: String) -> Vec<LeProfile> {
-    desktop::read_le_profiles(&le_path)
+async fn read_le_profiles_cmd(le_path: String) -> Result<Vec<LeProfile>, String> {
+    blocking(move || {
+        desktop::read_le_profiles(&le_path)
+    }).await
 }
 
 fn main_window_hwnd(app: &AppHandle) -> Option<isize> {
@@ -627,203 +664,216 @@ fn i18n_languages_cmd() -> Vec<LanguageInfo> {
 }
 
 #[tauri::command]
-fn i18n_get_language_cmd(state: State<'_, AppState>) -> String {
-    state.i18n.language()
+async fn i18n_get_language_cmd(app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.i18n.language()
+    }).await
 }
 
 #[tauri::command]
-fn i18n_set_language_cmd(code: String, app: AppHandle, state: State<'_, AppState>) -> String {
-    let lang = state.i18n.set_language(&code);
-    state.tray.refresh(&app);
-    lang
+async fn i18n_set_language_cmd(code: String, app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let lang = state.i18n.set_language(&code);
+        state.tray.refresh(&app);
+        lang
+    }).await
 }
 
 #[tauri::command]
-fn i18n_get_table_cmd(
+async fn i18n_get_table_cmd(
     code: Option<String>,
-    state: State<'_, AppState>,
-) -> HashMap<String, String> {
-    state.i18n.get_table(code.as_deref())
+    app: AppHandle,
+) -> Result<HashMap<String, String>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.i18n.get_table(code.as_deref())
+    }).await
 }
 
 #[tauri::command]
-fn i18n_reload_cmd(app: AppHandle, state: State<'_, AppState>) -> usize {
-    let count = state.i18n.reload_locales();
-    state.tray.refresh(&app);
-    count
+async fn i18n_reload_cmd(app: AppHandle) -> Result<usize, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let count = state.i18n.reload_locales();
+        state.tray.refresh(&app);
+        count
+    }).await
 }
 
 #[tauri::command]
-fn i18n_tr_cmd(text: String, state: State<'_, AppState>) -> String {
-    state.i18n.tr(&text)
+async fn i18n_tr_cmd(text: String, app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.i18n.tr(&text)
+    }).await
 }
 
 // ====================== ENGINE & EMULATOR COMMANDS ======================
 
 #[tauri::command]
-fn engine_state_cmd(state: State<'_, AppState>) -> EngineStateSnapshot {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.sample_clock(None);
-    eng.state_snapshot()
+async fn engine_state_cmd(app: AppHandle) -> Result<EngineStateSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.sample_clock(None);
+            eng.state_snapshot()
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_set_presence_enabled_cmd(
+async fn engine_set_presence_enabled_cmd(
     enabled: bool,
     app: AppHandle,
-    state: State<'_, AppState>,
-) -> EngineStateSnapshot {
-    let snap = {
-        let mut eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        eng.set_presence_enabled(enabled);
-        eng.state_snapshot()
-    };
-    state.tray.refresh(&app);
-    snap
+) -> Result<EngineStateSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let snap = {
+            state.engine_service.engine.call(move |eng| {
+                eng.set_presence_enabled(enabled);
+                eng.state_snapshot()
+            })
+        };
+        state.tray.refresh(&app);
+        snap
+    }).await
 }
 
 #[tauri::command]
-fn engine_set_record_time_cmd(
+async fn engine_set_record_time_cmd(
     enabled: bool,
     app: AppHandle,
-    state: State<'_, AppState>,
-) -> EngineStateSnapshot {
-    let snap = {
-        let mut eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        eng.set_record_time(enabled);
-        eng.state_snapshot()
-    };
-    state.texthook.on_engine_status_change(
-        snap.status.as_deref(),
-        snap.record_time,
-        snap.idle_seconds,
-        snap.idle_rollback_seconds,
-    );
-    state.tray.refresh(&app);
-    snap
+) -> Result<EngineStateSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let snap = {
+            state.engine_service.engine.call(move |eng| {
+                eng.set_record_time(enabled);
+                eng.state_snapshot()
+            })
+        };
+        state.texthook.on_engine_status_change(
+            snap.status.as_deref(),
+            snap.record_time,
+            snap.idle_seconds,
+            snap.idle_rollback_seconds,
+        );
+        state.tray.refresh(&app);
+        snap
+    }).await
 }
 
 #[tauri::command]
-fn engine_set_idle_seconds_cmd(seconds: f64, state: State<'_, AppState>) -> u64 {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.set_idle_seconds(seconds)
+async fn engine_set_idle_seconds_cmd(seconds: f64, app: AppHandle) -> Result<u64, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.set_idle_seconds(seconds)
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_set_pin_cmd(exe_path: Option<String>, state: State<'_, AppState>) -> EngineStateSnapshot {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.set_pin(exe_path);
-    eng.tick();
-    eng.state_snapshot()
+async fn engine_set_pin_cmd(exe_path: Option<String>, app: AppHandle) -> Result<EngineStateSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.set_pin(exe_path);
+            eng.tick();
+            eng.state_snapshot()
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_clear_now_cmd(state: State<'_, AppState>) -> EngineStateSnapshot {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.clear_now();
-    eng.state_snapshot()
+async fn engine_clear_now_cmd(app: AppHandle) -> Result<EngineStateSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.clear_now();
+            eng.state_snapshot()
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_reset_presence_cmd(state: State<'_, AppState>) -> EngineStateSnapshot {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.reset_presence();
-    eng.state_snapshot()
+async fn engine_reset_presence_cmd(app: AppHandle) -> Result<EngineStateSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.reset_presence();
+            eng.state_snapshot()
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_running_games_cmd(state: State<'_, AppState>) -> Vec<RunningGameEntry> {
-    let eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.running_games()
+async fn engine_running_games_cmd(app: AppHandle) -> Result<Vec<RunningGameEntry>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.running_games()
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_ensure_presence_cmd(state: State<'_, AppState>) -> bool {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.ensure_presence()
+async fn engine_ensure_presence_cmd(app: AppHandle) -> Result<bool, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.ensure_presence()
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_debug_state_cmd(state: State<'_, AppState>) -> String {
-    let eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.debug_state()
-}
-
-#[tauri::command(async)]
-fn engine_flush_open_segment_cmd(state: State<'_, AppState>) -> Option<f64> {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.flush_open_segment(None)
-}
-
-#[tauri::command(async)]
-fn engine_pending_seconds_cmd(state: State<'_, AppState>) -> (f64, Option<Value>) {
-    let eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.pending_seconds(None)
+async fn engine_debug_state_cmd(app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.debug_state()
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_routes_cmd(game_idx: usize, state: State<'_, AppState>) -> Vec<RouteRow> {
-    let eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.games
-        .get(game_idx)
-        .map(Engine::routes)
-        .unwrap_or_default()
+async fn engine_flush_open_segment_cmd(app: AppHandle) -> Result<Option<f64>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.flush_open_segment(None)
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_add_route_cmd(
+async fn engine_pending_seconds_cmd(app: AppHandle) -> Result<(f64, Option<Value>), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.pending_seconds(None)
+        })
+    }).await
+}
+
+#[tauri::command]
+async fn engine_routes_cmd(game_idx: usize, app: AppHandle) -> Result<Vec<RouteRow>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.games
+                .get(game_idx)
+                .map(Engine::routes)
+                .unwrap_or_default()
+        })
+    }).await
+}
+
+#[tauri::command]
+async fn engine_add_route_cmd(
     game_idx: usize,
     name: String,
     seconds: f64,
@@ -831,89 +881,89 @@ fn engine_add_route_cmd(
     order: Option<i64>,
     count: Option<bool>,
     category: Option<String>,
-    state: State<'_, AppState>,
-) -> bool {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.add_route(
-        game_idx,
-        &name,
-        seconds,
-        acc,
-        order,
-        count.unwrap_or(true),
-        category.as_deref().unwrap_or(""),
-    )
+    app: AppHandle,
+) -> Result<bool, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.add_route(
+                game_idx,
+                &name,
+                seconds,
+                acc,
+                order,
+                count.unwrap_or(true),
+                category.as_deref().unwrap_or(""),
+            )
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_rename_route_cmd(
+async fn engine_rename_route_cmd(
     game_idx: usize,
     old_name: String,
     new_name: String,
     seconds: Option<f64>,
     acc: Option<f64>,
-    state: State<'_, AppState>,
-) -> bool {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.rename_route(game_idx, &old_name, &new_name, seconds, acc)
+    app: AppHandle,
+) -> Result<bool, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.rename_route(game_idx, &old_name, &new_name, seconds, acc)
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_set_all_routes_cmd(
+async fn engine_set_all_routes_cmd(
     game_idx: usize,
     rows: Vec<RouteInput>,
-    state: State<'_, AppState>,
-) -> bool {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.set_all_routes(game_idx, &rows)
+    app: AppHandle,
+) -> Result<bool, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            eng.set_all_routes(game_idx, &rows)
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_routes_for_game_cmd(game: Value, state: State<'_, AppState>) -> Vec<RouteRow> {
-    let eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let matched = eng
-        .games
-        .iter()
-        .find(|g| engine::same_game(g, &game))
-        .unwrap_or(&game);
-    Engine::routes(matched)
+async fn engine_routes_for_game_cmd(game: Value, app: AppHandle) -> Result<Vec<RouteRow>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            let matched = eng
+                .games
+                .iter()
+                .find(|g| engine::same_game(g, &game))
+                .unwrap_or(&game);
+            Engine::routes(matched)
+        })
+    }).await
 }
 
 #[tauri::command]
-fn engine_set_all_routes_for_game_cmd(
+async fn engine_set_all_routes_for_game_cmd(
     game: Value,
     rows: Vec<RouteInput>,
-    state: State<'_, AppState>,
-) -> Option<Vec<RouteRow>> {
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let idx = eng
-        .games
-        .iter()
-        .position(|g| engine::same_game(g, &game))?;
-    if !eng.set_all_routes(idx, &rows) {
-        return None;
-    }
-    eng.games.get(idx).map(Engine::routes)
+    app: AppHandle,
+) -> Result<Option<Vec<RouteRow>>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.engine_service.engine.call(move |eng| {
+            let idx = eng
+                .games
+                .iter()
+                .position(|g| engine::same_game(g, &game))?;
+            if !eng.set_all_routes(idx, &rows) {
+                return None;
+            }
+            eng.games.get(idx).map(Engine::routes)
+        })
+    }).await
 }
 
 #[tauri::command]
@@ -922,8 +972,10 @@ fn normalize_title_id_cmd(emu_key: String, raw: String) -> String {
 }
 
 #[tauri::command]
-fn detect_running_emulator_cmd(emu_key: String) -> DetectedEmulatorResult {
-    emulators::detect_running_emulator(&emu_key)
+async fn detect_running_emulator_cmd(emu_key: String) -> Result<DetectedEmulatorResult, String> {
+    blocking(move || {
+        emulators::detect_running_emulator(&emu_key)
+    }).await
 }
 
 // ====================== STATS COMMANDS ======================
@@ -953,169 +1005,215 @@ async fn share_export_cmd(app: AppHandle, request: tauri::ipc::Request<'_>) -> R
     }).await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command(async)]
-fn stats_total_cmd(
+#[tauri::command]
+async fn stats_total_cmd(
     day_from: String,
     day_to: String,
-    state: State<'_, AppState>,
-) -> TotalStat {
-    let (seconds, sessions) = state.stats.total(&day_from, &day_to);
-    TotalStat { seconds, sessions }
+    app: AppHandle,
+) -> Result<TotalStat, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let (seconds, sessions) = state.stats.total(&day_from, &day_to);
+        TotalStat { seconds, sessions }
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_by_day_cmd(
+#[tauri::command]
+async fn stats_by_day_cmd(
     day_from: String,
     day_to: String,
-    state: State<'_, AppState>,
-) -> Vec<DayStat> {
-    state.stats.by_day(&day_from, &day_to)
+    app: AppHandle,
+) -> Result<Vec<DayStat>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.by_day(&day_from, &day_to)
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_by_day_game_cmd(
+#[tauri::command]
+async fn stats_by_day_game_cmd(
     day_from: String,
     day_to: String,
-    state: State<'_, AppState>,
-) -> Vec<DayGameStat> {
-    state.stats.by_day_game(&day_from, &day_to)
+    app: AppHandle,
+) -> Result<Vec<DayGameStat>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.by_day_game(&day_from, &day_to)
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_by_month_cmd(
+#[tauri::command]
+async fn stats_by_month_cmd(
     day_from: String,
     day_to: String,
-    state: State<'_, AppState>,
-) -> Vec<MonthStat> {
-    state.stats.by_month(&day_from, &day_to)
+    app: AppHandle,
+) -> Result<Vec<MonthStat>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.by_month(&day_from, &day_to)
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_by_game_cmd(
+#[tauri::command]
+async fn stats_by_game_cmd(
     day_from: String,
     day_to: String,
     limit: Option<i64>,
-    state: State<'_, AppState>,
-) -> Vec<GameStat> {
-    state.stats.by_game(&day_from, &day_to, limit.unwrap_or(60))
+    app: AppHandle,
+) -> Result<Vec<GameStat>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.by_game(&day_from, &day_to, limit.unwrap_or(60))
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_sessions_cmd(
+#[tauri::command]
+async fn stats_sessions_cmd(
     day_from: String,
     day_to: String,
     limit: Option<i64>,
     title: Option<String>,
     vndb_id: Option<String>,
     offset: Option<i64>,
-    state: State<'_, AppState>,
-) -> Vec<SessionRow> {
-    state.stats.sessions(
-        &day_from,
-        &day_to,
-        limit,
-        title.as_deref(),
-        vndb_id.as_deref(),
-        offset.unwrap_or(0),
-    )
+    app: AppHandle,
+) -> Result<Vec<SessionRow>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.sessions(
+            &day_from,
+            &day_to,
+            limit,
+            title.as_deref(),
+            vndb_id.as_deref(),
+            offset.unwrap_or(0),
+        )
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_count_sessions_cmd(
+#[tauri::command]
+async fn stats_count_sessions_cmd(
     day_from: String,
     day_to: String,
     title: Option<String>,
     vndb_id: Option<String>,
-    state: State<'_, AppState>,
-) -> i64 {
-    state
-        .stats
-        .count_sessions(&day_from, &day_to, title.as_deref(), vndb_id.as_deref())
+    app: AppHandle,
+) -> Result<i64, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .stats
+            .count_sessions(&day_from, &day_to, title.as_deref(), vndb_id.as_deref())
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_first_day_cmd(state: State<'_, AppState>) -> Option<String> {
-    state.stats.first_day()
+#[tauri::command]
+async fn stats_first_day_cmd(app: AppHandle) -> Result<Option<String>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.first_day()
+    }).await
 }
 
-#[tauri::command(async)]
-fn stats_heatmap_cmd(
+#[tauri::command]
+async fn stats_heatmap_cmd(
     day_from: String,
     day_to: String,
     today: String,
-    state: State<'_, AppState>,
-) -> HeatmapStats {
-    state.stats.heatmap(&day_from, &day_to, &today)
+    app: AppHandle,
+) -> Result<HeatmapStats, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.heatmap(&day_from, &day_to, &today)
+    }).await
 }
 
 #[tauri::command]
-fn stats_last_read_cmd(state: State<'_, AppState>) -> HashMap<String, String> {
-    state.stats.last_read()
+async fn stats_last_read_cmd(app: AppHandle) -> Result<HashMap<String, String>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.last_read()
+    }).await
 }
 
 #[tauri::command]
-fn stats_seconds_by_game_cmd(state: State<'_, AppState>) -> HashMap<String, f64> {
-    state.stats.seconds_by_game()
+async fn stats_seconds_by_game_cmd(app: AppHandle) -> Result<HashMap<String, f64>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.seconds_by_game()
+    }).await
 }
 
 #[tauri::command]
-fn stats_sum_seconds_cmd(
+async fn stats_sum_seconds_cmd(
     title: String,
     vndb_id: String,
-    state: State<'_, AppState>,
-) -> Option<f64> {
-    state.stats.sum_seconds(&title, &vndb_id)
+    app: AppHandle,
+) -> Result<Option<f64>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.sum_seconds(&title, &vndb_id)
+    }).await
 }
 
-// Hold the engine lock across both snapshots so live playtime cannot be
-// subtracted from a different game or from a manually entered baseline.
-fn delete_history(state: &AppState, remove: impl FnOnce(&StatsStore) -> usize) -> Result<usize, String> {
-    let mut engine = state.engine_service.engine.lock().unwrap_or_else(|e| e.into_inner());
-    let before = state.stats.try_seconds_by_game()?;
-    let count = remove(&state.stats);
-    if count == 0 { return Ok(0); }
-    engine.stats_changed();
-    let after = state.stats.try_seconds_by_game()?;
-    for game in &mut engine.games {
-        let key = ["vndb_id","original","title"].iter().find_map(|k|
-            game.get(k).and_then(Value::as_str).filter(|v| !v.is_empty())).unwrap_or("");
-        let delta = before.get(key).copied().unwrap_or_default() - after.get(key).copied().unwrap_or_default();
-        if delta > 0.0 {
-            let old = game["total_seconds"].as_f64().unwrap_or_default();
-            game["total_seconds"] = json!((old - delta).max(0.0));
+// Serialize both snapshots with clock updates and manual library edits.
+fn delete_history(state: &AppState, remove: impl FnOnce(&StatsStore) -> usize + Send + 'static) -> Result<usize, String> {
+    let stats = state.stats.clone();
+    state.engine_service.engine.call(move |engine| {
+        let before = stats.try_seconds_by_game()?;
+        let count = remove(&stats);
+        if count == 0 { return Ok(0); }
+        engine.stats_changed();
+        let after = stats.try_seconds_by_game()?;
+        for game in &mut engine.games {
+            let key = ["vndb_id","original","title"].iter().find_map(|k|
+                game.get(k).and_then(Value::as_str).filter(|v| !v.is_empty())).unwrap_or("");
+            let delta = before.get(key).copied().unwrap_or_default() - after.get(key).copied().unwrap_or_default();
+            if delta > 0.0 {
+                let old = game["total_seconds"].as_f64().unwrap_or_default();
+                game["total_seconds"] = json!((old - delta).max(0.0));
+            }
         }
-    }
-    engine.sync_session_bounds();
-    engine.sample_clock(None);
-    engine.refresh_active_preview();
-    store::save_games(&engine.games)?;
-    Ok(count)
+        engine.sync_session_bounds();
+        engine.sample_clock(None);
+        engine.refresh_active_preview();
+        store::save_games(&engine.games)?;
+        Ok(count)
+    })
 }
 
-#[tauri::command(async)]
-fn stats_delete_sessions_cmd(ids: Vec<i64>, state: State<'_, AppState>) -> Result<usize,String> {
-    delete_history(&state, |stats| stats.delete_sessions(&ids))
+#[tauri::command]
+async fn stats_delete_sessions_cmd(ids: Vec<i64>, app: AppHandle) -> Result<usize,String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        delete_history(&state, move |stats| stats.delete_sessions(&ids))
+    }).await?
 }
 
-#[tauri::command(async)]
-fn stats_delete_range_cmd(
+#[tauri::command]
+async fn stats_delete_range_cmd(
     day_from: String,
     day_to: String,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<usize,String> {
-    delete_history(&state, |stats| stats.delete_range(&day_from, &day_to))
+    blocking(move || {
+        let state = app.state::<AppState>();
+        delete_history(&state, move |stats| stats.delete_range(&day_from, &day_to))
+    }).await?
 }
 
-#[tauri::command(async)]
-fn stats_delete_range_for_cmd(
+#[tauri::command]
+async fn stats_delete_range_for_cmd(
     day_from: String,
     day_to: String,
     title: Option<String>,
     vndb_id: Option<String>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<usize,String> {
-    if title.as_deref().unwrap_or("").is_empty() && vndb_id.as_deref().unwrap_or("").is_empty() { return Err("Missing game filter".into()); }
-    delete_history(&state, |stats| stats.delete_range_for(&day_from, &day_to, title.as_deref(), vndb_id.as_deref()))
+    blocking(move || {
+        let state = app.state::<AppState>();
+        if title.as_deref().unwrap_or("").is_empty() && vndb_id.as_deref().unwrap_or("").is_empty() { return Err("Missing game filter".into()); }
+        delete_history(&state, move |stats| stats.delete_range_for(&day_from, &day_to, title.as_deref(), vndb_id.as_deref()))
+    }).await?
 }
 
 // ====================== VNDB & RATINGS COMMANDS ======================
@@ -1201,14 +1299,11 @@ async fn save_custom_cover_file_cmd(source_path: String) -> Result<String, Strin
 }
 
 // Snapshot the two options and release the engine lock before doing any I/O.
-fn cover_upload_options(state: &AppState) -> (Option<String>, Option<String>) {
-    let engine = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let option = |key: &str| engine.config.get(key).and_then(Value::as_str).map(str::to_owned);
-    (option("cover_upload_token"), option("cover_upload_url"))
+fn cover_upload_options(owner: &engine::EngineHandle) -> (Option<String>, Option<String>) {
+    owner.call(move |engine| {
+        let option = |key: &str| engine.config.get(key).and_then(Value::as_str).map(str::to_owned);
+        (option("cover_upload_token"), option("cover_upload_url"))
+    })
 }
 
 #[tauri::command]
@@ -1228,7 +1323,8 @@ async fn upload_custom_cover_bytes_cmd(
         .filter(|s| !s.is_empty())
         .unwrap_or("cover.png")
         .to_string();
-    let (token_override, endpoint_override) = cover_upload_options(&state);
+    let owner = state.engine_service.engine.clone();
+    let (token_override, endpoint_override) = blocking(move || cover_upload_options(&owner)).await?;
     tauri::async_runtime::spawn_blocking(move || {
         vndb::upload_custom_cover(
             &data,
@@ -1247,7 +1343,8 @@ async fn upload_custom_cover_cmd(
     local_path: String,
     filename: Option<String>,
 ) -> Result<String, String> {
-    let (token_override, endpoint_override) = cover_upload_options(&state);
+    let owner = state.engine_service.engine.clone();
+    let (token_override, endpoint_override) = blocking(move || cover_upload_options(&owner)).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let base_dir = vndb::custom_cover_dir();
         let canonical_base = std::fs::canonicalize(&base_dir)
@@ -1466,8 +1563,10 @@ fn ratings_cancel_bulk_cmd(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn ratings_format_summary_cmd(game: Value) -> String {
-    ratings::format_ratings_summary(&game)
+async fn ratings_format_summary_cmd(game: Value) -> Result<String, String> {
+    blocking(move || {
+        ratings::format_ratings_summary(&game)
+    }).await
 }
 
 #[tauri::command]
@@ -1480,21 +1579,17 @@ async fn folder_import_scan_cmd(
     let cancel = Arc::clone(&state.folder_import_cancel);
     cancel.store(false, Ordering::SeqCst);
 
-    let (existing_snapshot, token) = {
-        let eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let tok = eng
-            .config
-            .pointer("/vndb/api_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        (eng.games.clone(), tok)
-    };
+    let owner = state.engine_service.engine.clone();
+    let (existing_snapshot, token) = blocking(move || owner.call(|eng| {
+            let tok = eng
+                .config
+                .pointer("/vndb/api_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (eng.games.clone(), tok)
+    })).await?;
 
     let auto_exe = auto_select_single_exe.unwrap_or(true);
     let root_path = PathBuf::from(root_dir.trim());
@@ -1521,49 +1616,47 @@ async fn folder_import_scan_cmd(
     .await
     .map_err(|e| e.to_string())??;
 
-    // Safely append newly imported games at the end of `eng.games` under the engine lock,
+    // Safely append newly imported games at the end of `eng.games` on the engine queue,
     // leaving all existing games, playtime, and default add order 100% untouched.
     if !outcome.new_games.is_empty() {
-        let mut eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut live_index = folder_import::ExistingLibraryIndex::from_games(&eng.games);
-        let mut appended = false;
-        for entry in outcome.new_games {
-            let vid = entry
-                .get("vndb_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let exe = entry
-                .get("exe")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !vid.is_empty() && live_index.find_by_vndb_id(vid).is_some() {
-                continue;
+        let owner = state.engine_service.engine.clone();
+        blocking(move || owner.call(move |eng| {
+            let mut live_index = folder_import::ExistingLibraryIndex::from_games(&eng.games);
+            let mut appended = false;
+            for entry in outcome.new_games {
+                let vid = entry
+                    .get("vndb_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let exe = entry
+                    .get("exe")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !vid.is_empty() && live_index.find_by_vndb_id(vid).is_some() {
+                    continue;
+                }
+                if !exe.is_empty() && live_index.find_by_folder(std::path::Path::new(exe)).is_some() {
+                    continue;
+                }
+                let title = entry
+                    .get("original")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.get("title").and_then(Value::as_str))
+                    .unwrap_or("");
+                live_index.insert_imported(std::path::Path::new(exe), title, vid);
+                eng.games.push(entry);
+                appended = true;
             }
-            if !exe.is_empty() && live_index.find_by_folder(std::path::Path::new(exe)).is_some() {
-                continue;
+            if appended {
+                store::save_games(&eng.games)?;
+                eng.sync_session_bounds();
+                eng.sample_clock(None);
+                eng.invalidate_scan_cache();
+                eng.refresh_active_preview();
             }
-            let title = entry
-                .get("original")
-                .and_then(Value::as_str)
-                .or_else(|| entry.get("title").and_then(Value::as_str))
-                .unwrap_or("");
-            live_index.insert_imported(std::path::Path::new(exe), title, vid);
-            eng.games.push(entry);
-            appended = true;
-        }
-        if appended {
-            store::save_games(&eng.games)?;
-            eng.sync_session_bounds();
-            eng.sample_clock(None);
-            eng.invalidate_scan_cache();
-            eng.refresh_active_preview();
-        }
+            Ok::<_, String>(())
+        })).await??;
     }
-
     Ok(outcome.report)
 }
 
@@ -1576,73 +1669,92 @@ fn folder_import_cancel_cmd(state: State<'_, AppState>) {
 
 fn current_shot_store(state: &State<'_, AppState>) -> ScreenshotStore {
     let base_dir = {
-        let eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        screenshot::CaptureOptions::from_config(&eng.config).base_dir
+        state.engine_service.engine.call(move |eng| {
+            screenshot::CaptureOptions::from_config(&eng.config).base_dir
+        })
     };
     ScreenshotStore::new(base_dir)
 }
 
 #[tauri::command]
-fn screenshot_default_dir_cmd() -> String {
-    screenshot::default_base_dir()
-        .to_string_lossy()
-        .into_owned()
-}
-
-#[tauri::command(async)]
-fn screenshot_games_cmd(state: State<'_, AppState>) -> Vec<GameShotFolder> {
-    if let Some(watcher) = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        watcher.sync_paths();
-    }
-    current_shot_store(&state).games_with_shots()
-}
-
-#[tauri::command(async)]
-fn screenshot_list_cmd(folder: Option<String>, state: State<'_, AppState>) -> Vec<ShotFileInfo> {
-    current_shot_store(&state).shots_info_for(folder.as_deref().unwrap_or(""))
-}
-
-#[tauri::command(async)]
-fn screenshot_delete_cmd(paths: Vec<String>) -> usize {
-    paths
-        .iter()
-        .filter(|p| ScreenshotStore::delete(&PathBuf::from(p)))
-        .count()
-}
-
-#[tauri::command(async)]
-fn screenshot_copy_files_cmd(paths: Vec<String>) -> Result<(), String> {
-    let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    screenshot::copy_files_to_clipboard(&pbufs)
+async fn screenshot_default_dir_cmd() -> Result<String, String> {
+    blocking(move || {
+        screenshot::default_base_dir()
+            .to_string_lossy()
+            .into_owned()
+    }).await
 }
 
 #[tauri::command]
-fn screenshot_reveal_cmd(path: String) -> bool {
-    screenshot::reveal_in_explorer(&PathBuf::from(path))
+async fn screenshot_games_cmd(app: AppHandle) -> Result<Vec<GameShotFolder>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let watcher = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(watcher) = watcher {
+            watcher.sync_paths();
+        }
+        current_shot_store(&state).games_with_shots()
+    }).await
 }
 
 #[tauri::command]
-fn screenshot_open_folder_cmd(folder: Option<String>, state: State<'_, AppState>) -> bool {
-    let store = current_shot_store(&state);
-    let target = match folder.as_deref().filter(|s| !s.is_empty()) {
-        Some(f) => store.root().join(f),
-        None => store.root().to_path_buf(),
-    };
-    screenshot::open_folder(&target)
+async fn screenshot_list_cmd(folder: Option<String>, app: AppHandle) -> Result<Vec<ShotFileInfo>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        current_shot_store(&state).shots_info_for(folder.as_deref().unwrap_or(""))
+    }).await
 }
 
 #[tauri::command]
-fn screenshot_open_file_cmd(path: String) -> bool {
-    screenshot::open_shot(&PathBuf::from(path))
+async fn screenshot_delete_cmd(paths: Vec<String>) -> Result<usize, String> {
+    blocking(move || {
+        paths
+            .iter()
+            .filter(|p| ScreenshotStore::delete(&PathBuf::from(p)))
+            .count()
+    }).await
 }
 
 #[tauri::command]
-fn screenshot_play_sound_cmd(sound_path: Option<String>) -> bool {
-    screenshot::beep(sound_path.as_deref().unwrap_or(""))
+async fn screenshot_copy_files_cmd(paths: Vec<String>) -> Result<(), String> {
+    blocking(move || {
+        let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        screenshot::copy_files_to_clipboard(&pbufs)
+    }).await?
+}
+
+#[tauri::command]
+async fn screenshot_reveal_cmd(path: String) -> Result<bool, String> {
+    blocking(move || {
+        screenshot::reveal_in_explorer(&PathBuf::from(path))
+    }).await
+}
+
+#[tauri::command]
+async fn screenshot_open_folder_cmd(folder: Option<String>, app: AppHandle) -> Result<bool, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let store = current_shot_store(&state);
+        let target = match folder.as_deref().filter(|s| !s.is_empty()) {
+            Some(f) => store.root().join(f),
+            None => store.root().to_path_buf(),
+        };
+        screenshot::open_folder(&target)
+    }).await
+}
+
+#[tauri::command]
+async fn screenshot_open_file_cmd(path: String) -> Result<bool, String> {
+    blocking(move || {
+        screenshot::open_shot(&PathBuf::from(path))
+    }).await
+}
+
+#[tauri::command]
+async fn screenshot_play_sound_cmd(sound_path: Option<String>) -> Result<bool, String> {
+    blocking(move || {
+        screenshot::beep(sound_path.as_deref().unwrap_or(""))
+    }).await
 }
 
 #[tauri::command]
@@ -1660,12 +1772,16 @@ async fn screenshot_thumb_path_cmd(
 }
 
 #[tauri::command]
-fn screenshot_take_cmd(app: AppHandle, state: State<'_, AppState>) -> bool {
-    state.hotkey_service.trigger_capture(move |res| {
-        if let Ok(outcome) = res {
-            let _ = app.emit("screenshots://captured", &outcome);
-        }
-    })
+async fn screenshot_take_cmd(app: AppHandle) -> Result<bool, String> {
+    blocking(move || {
+        let handle = app.clone();
+        let state = handle.state::<AppState>();
+        state.hotkey_service.trigger_capture(move |res| {
+            if let Ok(outcome) = res {
+                let _ = app.emit("screenshots://captured", &outcome);
+            }
+        })
+    }).await
 }
 
 #[tauri::command]
@@ -1674,24 +1790,25 @@ fn hotkey_parse_describe_cmd(spec: String) -> Option<String> {
 }
 
 #[tauri::command]
-fn hotkey_set_cmd(spec: String, state: State<'_, AppState>) -> Result<(), String> {
-    store::update_config_section("screenshot", &json!({ "hotkey": spec }))?;
-    {
-        let mut eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !eng.config.is_object() {
-            eng.config = json!({});
-        }
-        if eng.config.get("screenshot").and_then(Value::as_object).is_none() {
-            eng.config["screenshot"] = json!({});
-        }
-        eng.config["screenshot"]["hotkey"] = json!(spec);
-    }
-    state.hotkey_service.set_hotkey_spec(&spec);
-    Ok(())
+async fn hotkey_set_cmd(spec: String, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let hotkey = spec.clone();
+        state.engine_service.engine.call(move |eng| {
+            let spec = hotkey;
+            store::update_config_section("screenshot", &json!({ "hotkey": spec }))?;
+            if !eng.config.is_object() {
+                eng.config = json!({});
+            }
+            if eng.config.get("screenshot").and_then(Value::as_object).is_none() {
+                eng.config["screenshot"] = json!({});
+            }
+            eng.config["screenshot"]["hotkey"] = json!(spec);
+            Ok::<_, String>(())
+        })?;
+        state.hotkey_service.set_hotkey_spec(&spec);
+        Ok(())
+    }).await?
 }
 
 // ====================== UPDATER COMMANDS ======================
@@ -1786,18 +1903,20 @@ async fn updater_download_cmd(
 }
 
 #[tauri::command]
-fn updater_schedule_install_cmd(
+async fn updater_schedule_install_cmd(
     app: AppHandle,
-    state: State<'_, AppState>,
-) -> bool {
-    match state.pending_update.schedule_verified_download() {
-        Ok(dl) => {
-            let ver = (!dl.version.is_empty()).then_some(dl.version.as_str());
-            state.tray.set_badge(&app, true, "", ver);
-            true
+) -> Result<bool, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        match state.pending_update.schedule_verified_download() {
+            Ok(dl) => {
+                let ver = (!dl.version.is_empty()).then_some(dl.version.as_str());
+                state.tray.set_badge(&app, true, "", ver);
+                true
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
-    }
+    }).await
 }
 
 // ====================== WINDOW FRAME & TRAY COMMANDS ======================
@@ -1818,58 +1937,74 @@ fn winframe_set_skip_rects_cmd(rects: Vec<LogicalRect>) {
 }
 
 #[tauri::command]
-fn winframe_set_dark_mode_cmd(dark: bool, app: AppHandle) {
-    #[cfg(windows)]
-    if let Some(window) = app.get_webview_window("main") {
-        if let Ok(hwnd) = window.hwnd() {
-            winframe::apply_dark_title(hwnd.0 as isize, dark);
+async fn winframe_set_dark_mode_cmd(dark: bool, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        #[cfg(windows)]
+        if let Some(window) = app.get_webview_window("main") {
+            if let Ok(hwnd) = window.hwnd() {
+                winframe::apply_dark_title(hwnd.0 as isize, dark);
+            }
         }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (dark, app);
-    }
+        #[cfg(not(windows))]
+        {
+            let _ = (dark, app);
+        }
+    }).await
 }
 
 #[tauri::command]
-fn tray_set_badge_cmd(
+async fn tray_set_badge_cmd(
     enabled: bool,
     tooltip: Option<String>,
     update_version: Option<String>,
     app: AppHandle,
-    state: State<'_, AppState>,
-) {
-    state.tray.set_badge(
-        &app,
-        enabled,
-        tooltip.as_deref().unwrap_or(""),
-        update_version.as_deref(),
-    );
+) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.tray.set_badge(
+            &app,
+            enabled,
+            tooltip.as_deref().unwrap_or(""),
+            update_version.as_deref(),
+        );
+    }).await
 }
 
 #[tauri::command]
-fn tray_refresh_cmd(app: AppHandle, state: State<'_, AppState>) {
-    state.tray.refresh(&app);
+async fn tray_refresh_cmd(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.tray.refresh(&app);
+    }).await
 }
 
 #[tauri::command]
-fn tray_menu_state_cmd(app: AppHandle, state: State<'_, AppState>) -> tray::TrayMenuState {
-    state.tray.menu_state(&app)
+async fn tray_menu_state_cmd(app: AppHandle) -> Result<tray::TrayMenuState, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.tray.menu_state(&app)
+    }).await
 }
 
 #[tauri::command]
-fn tray_menu_action_cmd(action: String, app: AppHandle) {
-    tray::execute_tray_action(&app, &action);
+async fn tray_menu_action_cmd(action: String, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        tray::execute_tray_action(&app, &action);
+    }).await
 }
 
 #[tauri::command]
-fn tray_menu_hide_cmd(app: AppHandle) {
-    tray::hide_tray_menu(&app);
+async fn tray_menu_hide_cmd(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        tray::hide_tray_menu(&app);
+    }).await
 }
 
 #[tauri::command]
-fn tray_menu_resize_cmd(height: f64, app: AppHandle) {
-    tray::resize_tray_menu(&app, height);
+async fn tray_menu_resize_cmd(height: f64, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        tray::resize_tray_menu(&app, height);
+    }).await
 }
 
 // ====================== TEXT HOOK COMMANDS ======================
@@ -1920,41 +2055,51 @@ fn active_game_hook_target(
 }
 
 #[tauri::command]
-fn texthook_state_cmd(state: State<'_, AppState>) -> TextHookSnapshot {
-    state.texthook.snapshot()
+async fn texthook_state_cmd(app: AppHandle) -> Result<TextHookSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.snapshot()
+    }).await
 }
 
 #[tauri::command]
-fn texthook_history_page_cmd(
+async fn texthook_history_page_cmd(
     game_key: Option<String>,
     before_byte_offset: Option<u64>,
     limit: Option<usize>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<HistoryPage, String> {
-    state
-        .texthook
-        .history_page(game_key.as_deref(), before_byte_offset, limit)
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .texthook
+            .history_page(game_key.as_deref(), before_byte_offset, limit)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_set_codepage_cmd(
+async fn texthook_set_codepage_cmd(
     codepage: u32,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    let (snap, updated_global) = state.texthook.set_codepage(codepage);
-    if updated_global {
-        let val = snap.settings.to_value();
-        store::update_config_section("texthook", &val)?;
-        if let Ok(mut eng) = state.engine_service.engine.lock() {
-            eng.config["texthook"] = val;
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let (snap, updated_global) = state.texthook.set_codepage(codepage);
+        if updated_global {
+            let val = snap.settings.to_value();
+            store::update_config_section("texthook", &val)?;
+            state.engine_service.engine.call(move |eng| eng.config["texthook"] = val);
         }
-    }
-    Ok(snap)
+        Ok(snap)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_refresh_status_cmd(state: State<'_, AppState>) -> RuntimeInstallStatus {
-    state.texthook.refresh_install_status()
+async fn texthook_refresh_status_cmd(app: AppHandle) -> Result<RuntimeInstallStatus, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.refresh_install_status()
+    }).await
 }
 
 #[tauri::command]
@@ -1978,180 +2123,206 @@ async fn texthook_uninstall_runtime_cmd(
     state: State<'_, AppState>,
 ) -> Result<TextHookSnapshot, String> {
     let svc = Arc::clone(&state.texthook);
-    let res = tauri::async_runtime::spawn_blocking(move || svc.uninstall_runtime())
-        .await
-        .map_err(|e| format!("Uninstall task failed: {e}"))??;
-    let _ = store::update_config_section("texthook", &res.settings.to_value());
-    let mut eng = state
-        .engine_service
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    eng.config["texthook"] = res.settings.to_value();
-    Ok(res)
+    let engine = state.engine_service.engine.clone();
+    blocking(move || {
+        let res = svc.uninstall_runtime()?;
+        let val = res.settings.to_value();
+        engine.call(move |eng| {
+            store::update_config_section("texthook", &val)?;
+            eng.config["texthook"] = val;
+            Ok::<_, String>(())
+        })?;
+        Ok(res)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_update_settings_cmd(
+async fn texthook_update_settings_cmd(
     settings: TextHookSettings,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    let snap = state.texthook.update_settings(settings);
-    let val = snap.settings.to_value();
-    store::update_config_section("texthook", &val)?;
-    {
-        let mut eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        eng.config["texthook"] = val;
-    }
-    Ok(snap)
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let snap = state.texthook.update_settings(settings);
+        let val = snap.settings.to_value();
+        state.engine_service.engine.call(move |eng| {
+            store::update_config_section("texthook", &val)?;
+            eng.config["texthook"] = val;
+            Ok::<_, String>(())
+        })?;
+        Ok(snap)
+    }).await?
 }
 
 #[tauri::command]
 async fn texthook_attach_active_cmd(
     state: State<'_, AppState>,
 ) -> Result<TextHookSnapshot, String> {
-    let (target, status_sync) = {
-        let eng = state
-            .engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (
-            active_game_hook_target(&eng),
-            (eng.status.clone(), eng.record_time, eng.idle_seconds),
-        )
-    };
-    let Some((pid, key, title, exe_lower, vndb_id, profile)) = target else {
-        return Err("No active tracked Visual Novel is currently running.".to_string());
-    };
-    let svc = Arc::clone(&state.texthook);
-    svc.on_engine_status_change(status_sync.0.as_deref(), status_sync.1, status_sync.2, 0.0);
-    tauri::async_runtime::spawn_blocking(move || {
+    let owner = state.engine_service.engine.clone();
+    let svc = state.texthook.clone();
+    blocking(move || {
+        let (target, status_sync) = owner.call(|eng| {
+            (active_game_hook_target(eng), (eng.status.clone(), eng.record_time, eng.idle_seconds))
+        });
+        let Some((pid, key, title, exe_lower, vndb_id, profile)) = target else {
+            return Err("No active tracked Visual Novel is currently running.".to_string());
+        };
+        svc.on_engine_status_change(status_sync.0.as_deref(), status_sync.1, status_sync.2, 0.0);
         svc.attach_pid(pid, key, title, exe_lower, vndb_id, Some(profile))
-    })
-    .await
-    .map_err(|e| format!("Attach task failed: {e}"))?
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_detach_cmd(state: State<'_, AppState>) -> TextHookSnapshot {
-    state.texthook.detach();
-    state.texthook.snapshot()
+async fn texthook_detach_cmd(app: AppHandle) -> Result<TextHookSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.detach();
+        state.texthook.snapshot()
+    }).await
 }
 
 #[tauri::command]
-fn texthook_select_thread_cmd(
+async fn texthook_select_thread_cmd(
     thread_id: String,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    state.texthook.select_thread(&thread_id)
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.select_thread(&thread_id)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_toggle_thread_cmd(
+async fn texthook_toggle_thread_cmd(
     thread_id: String,
     selected: Option<bool>,
     remember: Option<bool>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    state
-        .texthook
-        .toggle_thread(&thread_id, selected, remember.unwrap_or(true))
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .texthook
+            .toggle_thread(&thread_id, selected, remember.unwrap_or(true))
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_select_all_hookcode_cmd(
+async fn texthook_select_all_hookcode_cmd(
     hook_code: String,
     hook_name: Option<String>,
     remember: Option<bool>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    state.texthook.select_all_with_hookcode(
-        &hook_code,
-        hook_name.as_deref(),
-        remember.unwrap_or(true),
-    )
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.select_all_with_hookcode(
+            &hook_code,
+            hook_name.as_deref(),
+            remember.unwrap_or(true),
+        )
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_update_game_hook_settings_cmd(
+async fn texthook_update_game_hook_settings_cmd(
     use_custom: bool,
     host_settings: Option<HookHostSettings>,
     text_filters: Option<Vec<texthook::filters::TextFilterRule>>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    state
-        .texthook
-        .update_game_hook_settings(use_custom, host_settings, text_filters)
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .texthook
+            .update_game_hook_settings(use_custom, host_settings, text_filters)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_validate_filter_regex_cmd(pattern: String) -> Result<(), String> {
-    texthook::filters::validate_regex_pattern(&pattern)
+async fn texthook_validate_filter_regex_cmd(pattern: String) -> Result<(), String> {
+    blocking(move || {
+        texthook::filters::validate_regex_pattern(&pattern)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_reset_game_hook_settings_cmd(
-    state: State<'_, AppState>,
+async fn texthook_reset_game_hook_settings_cmd(
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    state.texthook.reset_game_hook_settings()
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.reset_game_hook_settings()
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_insert_hook_code_cmd(
+async fn texthook_insert_hook_code_cmd(
     hook_code: String,
     remember: Option<bool>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<TextHookSnapshot, String> {
-    state
-        .texthook
-        .insert_hook_code(&hook_code, remember.unwrap_or(true))
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .texthook
+            .insert_hook_code(&hook_code, remember.unwrap_or(true))
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_remove_hook_code_cmd(
+async fn texthook_remove_hook_code_cmd(
     hook_code: String,
-    state: State<'_, AppState>,
-) -> TextHookSnapshot {
-    state.texthook.remove_saved_hook_code(&hook_code)
+    app: AppHandle,
+) -> Result<TextHookSnapshot, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.remove_saved_hook_code(&hook_code)
+    }).await
 }
 
 #[tauri::command]
-fn texthook_toggle_pause_cmd(state: State<'_, AppState>) -> bool {
-    let paused = state.texthook.toggle_copy_paused();
-    let snap = state.texthook.snapshot();
-    let val = snap.settings.to_value();
-    let _ = store::update_config_section("texthook", &val);
-    if let Ok(mut eng) = state.engine_service.engine.lock() {
-        eng.config["texthook"] = val;
-    }
-    paused
+async fn texthook_toggle_pause_cmd(app: AppHandle) -> Result<bool, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let paused = state.texthook.toggle_copy_paused();
+        let snap = state.texthook.snapshot();
+        let val = snap.settings.to_value();
+        let _ = store::update_config_section("texthook", &val);
+            state.engine_service.engine.call(move |eng| eng.config["texthook"] = val);
+        paused
+    }).await
 }
 
 #[tauri::command]
-fn texthook_copy_last_lines_cmd(
+async fn texthook_copy_last_lines_cmd(
     count: usize,
     game_key: Option<String>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<usize, String> {
-    state.texthook.copy_last_lines(count, game_key.as_deref())
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.copy_last_lines(count, game_key.as_deref())
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_copy_text_cmd(text: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.texthook.copy_text(&text)
+async fn texthook_copy_text_cmd(text: String, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.copy_text(&text)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_clear_history_cmd(
+async fn texthook_clear_history_cmd(
     game_key: Option<String>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<(), String> {
-    state.texthook.clear_history(game_key.as_deref())
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.clear_history(game_key.as_deref())
+    }).await?
 }
 
 #[tauri::command]
@@ -2179,25 +2350,29 @@ async fn texthook_export_history_txt_cmd(
 }
 
 #[tauri::command]
-fn texthook_open_history_folder_cmd() -> Result<(), String> {
-    let dir = default_history_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if screenshot::open_folder(&dir) {
-        Ok(())
-    } else {
-        Err("Failed to open history folder".to_string())
-    }
+async fn texthook_open_history_folder_cmd() -> Result<(), String> {
+    blocking(move || {
+        let dir = default_history_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if screenshot::open_folder(&dir) {
+            Ok(())
+        } else {
+            Err("Failed to open history folder".to_string())
+        }
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_open_hook_folder_cmd() -> Result<(), String> {
-    let dir = default_hook_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if screenshot::open_folder(&dir) {
-        Ok(())
-    } else {
-        Err("Failed to open hook folder".to_string())
-    }
+async fn texthook_open_hook_folder_cmd() -> Result<(), String> {
+    blocking(move || {
+        let dir = default_hook_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if screenshot::open_folder(&dir) {
+            Ok(())
+        } else {
+            Err("Failed to open hook folder".to_string())
+        }
+    }).await?
 }
 
 #[tauri::command]
@@ -2214,37 +2389,42 @@ async fn texthook_analytics_cmd(
         if key.is_empty() || !svc.enabled() {
             return svc.snapshot().analytics;
         }
-        let game = {
-            let eng = engine.engine.lock().unwrap_or_else(|e| e.into_inner());
-            eng.games.iter().find(|g| {
-                let path = engine::game_str(g, "exe");
-                let id = engine::game_str(g, "vndb_id").trim();
-                let matches_key = if id.is_empty() { path.trim().to_lowercase() == key } else { id == key };
-                matches_key && exe.as_deref().filter(|s| !s.is_empty()).is_none_or(|s| {
-                    detector::paths_equal(std::path::Path::new(s), std::path::Path::new(path))
-                })
-            }).cloned()
-        };
+        let game = engine.engine.call({
+            let key = key.to_owned();
+            move |eng| {
+                eng.games.iter().find(|g| {
+                    let path = engine::game_str(g, "exe");
+                    let id = engine::game_str(g, "vndb_id").trim();
+                    let matches_key = if id.is_empty() { path.trim().to_lowercase() == key } else { id == key };
+                    matches_key && exe.as_deref().filter(|s| !s.is_empty()).is_none_or(|s| {
+                        detector::paths_equal(std::path::Path::new(s), std::path::Path::new(path))
+                    })
+                }).cloned()
+            }
+        });
         svc.reading_context(key, game.as_ref(), codepage_hint)
     }).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn texthook_update_progress_cmd(
+async fn texthook_update_progress_cmd(
     game_key: Option<String>,
     codepage_hint: Option<u32>,
     progress_mode: Option<ProgressMode>,
     cn_ratio: Option<f64>,
     custom_target_chars: Option<u64>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<HookAnalyticsSnapshot, String> {
-    state.texthook.update_progress_config(
-        game_key.as_deref(),
-        codepage_hint,
-        progress_mode,
-        cn_ratio,
-        custom_target_chars,
-    )
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.update_progress_config(
+            game_key.as_deref(),
+            codepage_hint,
+            progress_mode,
+            cn_ratio,
+            custom_target_chars,
+        )
+    }).await?
 }
 
 #[tauri::command]
@@ -2282,29 +2462,40 @@ async fn texthook_fetch_jiten_cmd(
 }
 
 #[tauri::command]
-fn texthook_reset_analytics_cmd(
+async fn texthook_reset_analytics_cmd(
     game_key: Option<String>,
     codepage_hint: Option<u32>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<HookAnalyticsSnapshot, String> {
-    state
-        .texthook
-        .reset_analytics(game_key.as_deref(), codepage_hint)
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .texthook
+            .reset_analytics(game_key.as_deref(), codepage_hint)
+    }).await?
 }
 
 #[tauri::command]
-fn texthook_logs_cmd(state: State<'_, AppState>) -> Vec<HookLogEntry> {
-    state.texthook.logs()
+async fn texthook_logs_cmd(app: AppHandle) -> Result<Vec<HookLogEntry>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.logs()
+    }).await
 }
 
 #[tauri::command]
-fn texthook_clear_logs_cmd(state: State<'_, AppState>) {
-    state.texthook.clear_logs();
+async fn texthook_clear_logs_cmd(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.texthook.clear_logs();
+    }).await
 }
 
 #[tauri::command]
-fn app_quit_cmd(app: AppHandle) {
-    tray::quit_application(&app);
+async fn app_quit_cmd(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        tray::quit_application(&app);
+    }).await
 }
 
 pub fn run() {
@@ -2431,25 +2622,16 @@ pub fn run() {
 
     let engine_service = EngineService::new(eng);
     let engine_service_setup = Arc::clone(&engine_service);
-    let engine_service_exit = Arc::clone(&engine_service);
 
     let hotkey_service = HotkeyService::new(Arc::clone(&engine_service.engine));
     let hotkey_service_setup = Arc::clone(&hotkey_service);
     let hotkey_service_engine = Arc::clone(&hotkey_service);
-    let hotkey_service_exit = Arc::clone(&hotkey_service);
 
-    let initial_texthook_settings = {
-        let eng = engine_service
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        TextHookSettings::from_config(&eng.config)
-    };
+    let initial_texthook_settings = engine_service.engine.call(|eng| TextHookSettings::from_config(&eng.config));
     let texthook_service = TextHookService::new(initial_texthook_settings);
     texthook_service.set_stats_store(Arc::clone(&stats_store));
     let texthook_setup = Arc::clone(&texthook_service);
     let texthook_engine = Arc::clone(&texthook_service);
-    let texthook_exit = Arc::clone(&texthook_service);
 
     let pending_update = Arc::new(PendingUpdateStore::new());
     let pending_update_exit = Arc::clone(&pending_update);
@@ -2459,6 +2641,8 @@ pub fn run() {
 
     let stats_for_backup = Arc::clone(&stats_store);
     let state = AppState {
+        quitting: AtomicBool::new(false),
+        exit_ready: AtomicBool::new(false),
         stats: stats_store,
         i18n: i18n_store,
         engine_service,
@@ -2586,7 +2770,7 @@ pub fn run() {
                         let wake_app = app.handle().clone();
                         core::debug_log("startup: installing wake listener & winframe subclasses");
                         single_instance::install_wake_listener(hwnd_raw, move || {
-                            tray::restore_main_window(&wake_app);
+                            tray::restore_async(&wake_app);
                         });
                         winframe::install_winframe(hwnd_raw, initial_title_height);
                         winframe::apply_dark_title(hwnd_raw, initial_dark);
@@ -2618,24 +2802,15 @@ pub fn run() {
                         }
                     }
                     WindowEvent::CloseRequested { api, .. } => {
-                        let app_st = app_events.state::<AppState>();
-                        let close_to_tray = {
-                            let eng = app_st
-                                .engine_service
-                                .engine
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            eng.config
-                                .get("close_to_tray")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true)
-                        };
                         api.prevent_close();
-                        if close_to_tray {
-                            tray::hide_main_window(&app_events);
-                        } else {
-                            tray::quit_application(&app_events);
-                        }
+                        let app = app_events.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let state = app.state::<AppState>();
+                            let to_tray = state.engine_service.engine.call(|eng|
+                                eng.config.get("close_to_tray").and_then(Value::as_bool).unwrap_or(true));
+                            if to_tray { tray::hide_main_window(&app); }
+                            else { tray::quit_application(&app); }
+                        });
                     }
                     _ => {}
                 });
@@ -2652,7 +2827,7 @@ pub fn run() {
                     if let Ok(hwnd) = window.hwnd() {
                         winframe::apply_native_frame(hwnd.0 as isize);
                     }
-                    app.state::<AppState>().tray.refresh(app.handle());
+                    tray::refresh_async(app.handle());
                     core::debug_log("startup: main window shown");
                 } else {
                     // tao records MAXIMIZED while hidden and applies it on first show.
@@ -2684,7 +2859,7 @@ pub fn run() {
             });
 
             // Wire TextHookService event emitters & per-game `games.json` profile persistence.
-            // Note: Zero worker threads or child processes are started until the user attaches.
+            // No hook worker threads or child processes while disabled.
             let th_state_handle = app.handle().clone();
             let th_hist_handle = app.handle().clone();
             let th_log_handle = app.handle().clone();
@@ -2700,10 +2875,11 @@ pub fn run() {
                     let _ = th_log_handle.emit("texthook://log-append", &log_ev);
                 }),
                 Arc::new(move |_key, exe_lower, vndb_id, profile| {
-                    let mut eng = th_engine_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    if upsert_game_profile_in_list(&mut eng.games, &exe_lower, &vndb_id, &profile) {
-                        eng.save_games_now();
-                    }
+                    th_engine_arc.call(move |eng| {
+                        if upsert_game_profile_in_list(&mut eng.games, &exe_lower, &vndb_id, &profile) {
+                            eng.save_games_now();
+                        }
+                    });
                 }),
             );
 
@@ -2716,35 +2892,15 @@ pub fn run() {
             let last_tray_key: Arc<Mutex<(String, String, bool, bool)>> =
                 Arc::new(Mutex::new((String::new(), String::new(), true, true)));
             let wordcount_launch = wordcount::LaunchObserver::default();
+            watchdog::start(app.handle().clone());
             engine_service_setup.start(move |snapshot| {
                 wordcount_launch.observe(&handle, snapshot.game.as_ref());
                 hotkey_service_engine.set_game_running(snapshot.game.is_some());
                 if texthook_engine.enabled() {
-                    // Sync active Reading/Paused/Idle + Record Time + Idle-after rollback for `hook_reading_seconds`.
-                    texthook_engine.on_engine_status_change(
-                        snapshot.status.as_deref(),
-                        snapshot.record_time,
-                        snapshot.idle_seconds,
-                        snapshot.idle_rollback_seconds,
-                    );
-                    // Notify TextHookService (instant no-op when Text Hook is disabled).
-                    if snapshot.game.is_some() {
-                        // State events are diff-based. A contended lock must not lose a PID change.
-                        let target = {
-                            let eng = engine_for_texthook.lock().unwrap_or_else(|e| e.into_inner());
-                            active_game_hook_target(&eng)
-                        };
-                        if let Some((pid, key, title, exe_lower, vndb_id, profile)) = target {
-                            texthook_engine.on_engine_game_change(
-                                Some((key, title, exe_lower, vndb_id, profile)),
-                                Some(pid),
-                            );
-                        } else {
-                            texthook_engine.on_engine_game_change(None, None);
-                        }
-                    } else {
-                        texthook_engine.on_engine_game_change(None, None);
-                    }
+                    let target = if snapshot.game.is_some() {
+                        engine_for_texthook.call(|eng| active_game_hook_target(eng))
+                    } else { None };
+                    texthook_engine.dispatch_engine(&snapshot, target);
                 }
                 let title = snapshot
                     .preview
@@ -2767,11 +2923,7 @@ pub fn run() {
                     }
                 };
                 if changed {
-                    let app = handle.clone();
-                    // Never make the engine wait on the UI thread during shutdown.
-                    let _ = handle.run_on_main_thread(move || {
-                        app.state::<AppState>().tray.refresh(&app);
-                    });
+                    tray::refresh_async(&handle);
                 }
                 let _ = handle.emit("engine://state", &snapshot);
             });
@@ -2950,20 +3102,17 @@ pub fn run() {
 
     core::debug_log("startup: Tauri app built, entering event loop");
     app.run(move |app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            if let Some(window) = app_handle.get_webview_window("main") {
-                app_handle
-                    .state::<AppState>()
-                    .window_tracker
-                    .save_once_to_config(&window);
+        // The pump must remain alive while workers finish their final
+        // UI posts. Route native exit requests through the same off-thread quit.
+        if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+            if !app_handle.state::<AppState>().exit_ready.load(Ordering::Acquire) {
+                api.prevent_exit();
+                let app = app_handle.clone();
+                tauri::async_runtime::spawn_blocking(move || tray::quit_application(&app));
             }
-            hotkey_service_exit.stop();
-            texthook_exit.shutdown();
-            engine_service_exit.stop();
-            // The notify callback holds an AppHandle. Break the ownership cycle on exit.
-            let watcher = app_handle.state::<AppState>().shot_watcher
-                .lock().unwrap_or_else(|e| e.into_inner()).take();
-            drop(watcher);
+        }
+        if let tauri::RunEvent::Exit = event {
+            watchdog::stop();
             if let Some(verified) = pending_update_exit.take_verified_for_install() {
                 let _ = updater::install_on_exit(&verified.path, None);
             }

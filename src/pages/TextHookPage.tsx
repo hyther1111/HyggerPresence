@@ -386,33 +386,36 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         }
         setHotkeyDraft(event.payload.settings.pause_hotkey || "");
       }),
-      listen<TextHookHistoryAppendEvent>("texthook://history-append", (event) => {
+      listen<TextHookHistoryAppendEvent[]>("texthook://history-append", (event) => {
         if (!alive || !event.payload) return;
-        const payload = event.payload;
-        if (payload.game_key !== effectiveGameKeyRef.current) return;
+        const batch = (Array.isArray(event.payload) ? event.payload : [event.payload])
+          .filter((item) => item.game_key === effectiveGameKeyRef.current);
+        if (!batch.length) return;
         setHistory((prev) => {
-          if (prev.length > 0 && prev[prev.length - 1].id === payload.entry.id) {
-            return [...prev.slice(0, -1), payload.entry];
+          const next = prev.slice();
+          for (const { entry } of batch) {
+            if (next.length && next[next.length - 1].id === entry.id) next.pop();
+            next.push(entry);
           }
-          return [...prev, payload.entry];
+          return next;
         });
-        if (!payload.replaces_tail) setHistoryTotalLines((n) => n + 1);
-        setHistoryFileBytes(payload.file_size_bytes || 0);
+        setHistoryTotalLines((n) => n + batch.filter((item) => !item.replaces_tail).length);
+        setHistoryFileBytes(batch[batch.length - 1].file_size_bytes || 0);
         if (stickToBottomRef.current) {
           requestAnimationFrame(() => {
             historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
           });
         }
       }),
-      listen<HookLogEntry>("texthook://log-append", (event) => {
+      listen<HookLogEntry[]>("texthook://log-append", (event) => {
         if (!alive || !event.payload) return;
-        const entry = event.payload;
+        const batch = Array.isArray(event.payload) ? event.payload : [event.payload];
         setLogs((prev) => {
-          if (prev.length > 0 && prev[prev.length - 1].id === entry.id) {
-            return prev;
+          const next = prev.slice();
+          for (const entry of batch) {
+            if (!next.length || next[next.length - 1].id !== entry.id) next.push(entry);
           }
-          const next = [...prev, entry];
-          return next.length > MAX_LOG_ITEMS ? next.slice(next.length - MAX_LOG_ITEMS) : next;
+          return next.slice(-MAX_LOG_ITEMS);
         });
         if (logStickToBottomRef.current) {
           requestAnimationFrame(() => {

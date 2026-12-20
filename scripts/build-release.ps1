@@ -48,7 +48,12 @@ try {
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     $env:CARGO_ENCODED_RUSTFLAGS = ($allFlags -join $sep)
     try {
-        & npm run tauri -- build --no-bundle
+        $cargoArgs = @()
+        if ($env:CARGO_BUILD_JOBS -eq "2") {
+            [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
+            $cargoArgs = @("--", "--jobs", "2")
+        }
+        & npm run tauri -- build --no-bundle @cargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "tauri build --no-bundle failed with exit code $LASTEXITCODE"
         }

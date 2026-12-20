@@ -10,12 +10,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 // ====================== CONFIG CONSTANTS ======================
 
 /// Match `hp2/core.py:39` (bump on every release to match the GitHub tag).
-pub const APP_VERSION: &str = "2.4.11";
+pub const APP_VERSION: &str = "2.4.12";
 pub const GITHUB_REPO: &str = "hyther1111/HyggerPresence";
 
 pub const DATA_DIR_NAME: &str = "HyggerPresence";
@@ -250,7 +250,13 @@ pub static DEBUG_ENV_DEFAULT: LazyLock<bool> = LazyLock::new(|| {
 static DEBUG_LOG_ENABLED: LazyLock<AtomicBool> =
     LazyLock::new(|| AtomicBool::new(*DEBUG_ENV_DEFAULT));
 
-static DEBUG_LOG_LOCK: Mutex<()> = Mutex::new(());
+static DEBUG_WRITER: LazyLock<std::sync::mpsc::SyncSender<String>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(512);
+    let _ = std::thread::Builder::new().name("hp-debug-log".into()).spawn(move || {
+        for msg in rx { debug_log_to(&debug_log_file(), true, DEBUG_LOG_MAX_BYTES, &msg); }
+    });
+    tx
+});
 
 /// Turn the debug log on/off at runtime.
 pub fn set_debug_enabled(value: bool) {
@@ -264,7 +270,7 @@ pub fn is_debug_enabled() -> bool {
 /// Write a timestamped line to `presence_debug.log` with 1 MB rotation.
 pub fn debug_log(msg: &str) {
     if is_debug_enabled() {
-        debug_log_to(&debug_log_file(), true, DEBUG_LOG_MAX_BYTES, msg);
+        let _ = DEBUG_WRITER.try_send(msg.to_owned());
     }
 }
 
@@ -273,7 +279,6 @@ pub fn debug_log_to(log_path: &Path, enabled: bool, max_bytes: u64, msg: &str) {
     if !enabled {
         return;
     }
-    let _guard = DEBUG_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(meta) = fs::metadata(log_path) {
         if meta.len() > max_bytes {
             let _ = fs::remove_file(log_path);
