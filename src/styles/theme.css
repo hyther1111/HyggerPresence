@@ -2550,13 +2550,10 @@ body.is-pointer-reordering * {
   font-size: 9.5pt;
 }
 
-.reading-speed {
+.reading-meta > .reading-rates {
   margin-inline-start: auto;
+  white-space: normal;
 }
-
-.reading-speed::before { content: var(--speed-prefix, ""); }
-.reading-speed::after { content: var(--speed-suffix, ""); }
-.reading-meta > .reading-speed { white-space: normal; }
 
 .rate-summary, .reading-rates {
   display: flex;
@@ -2569,10 +2566,14 @@ body.is-pointer-reordering * {
 }
 
 .rate-summary { justify-content: space-between; overflow-wrap: anywhere; }
-.reading-rates b { color: var(--text); white-space: nowrap; }
-.th-metric-box .reading-rates { display: grid; gap: 2px; }
-.th-metric-box .reading-rates > span { display: flex; justify-content: space-between; gap: 10px; }
-.th-metric-sub .reading-rates { font-size: inherit; }
+.reading-rates b {
+  color: var(--text);
+  font-size: 9pt;
+  font-weight: 700;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 
 .reading-language {
   padding: 1px 6px;
@@ -5243,30 +5244,27 @@ body.tray-popup-mode #root {
 }
 
 .th-analytics-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
 }
 
 .th-metrics-row {
-  display: flex;
-  align-items: stretch;
-  gap: 10px;
-  flex-wrap: wrap;
-  flex: 1 1 360px;
+  display: grid;
+  grid-template-columns: 1fr 1.6fr 1.6fr 1fr 1fr;
+  gap: 8px;
 }
 
 .th-metric-box {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 6px 11px;
+  gap: 4px;
+  padding: 7px 9px;
   border-radius: 8px;
   background: var(--surface2);
   border: 1px solid var(--border);
-  min-width: 112px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .th-metric-label {
@@ -5276,19 +5274,26 @@ body.tray-popup-mode #root {
 }
 
 .th-metric-value {
+  flex: 1;
   font-size: 10.5pt;
   font-weight: 700;
   color: var(--text);
   font-variant-numeric: tabular-nums;
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   gap: 5px;
 }
 
-.th-metric-sub {
-  font-size: 7.4pt;
-  color: var(--subtext);
-  font-variant-numeric: tabular-nums;
+.th-metric-box .reading-rates {
+  display: grid;
+  gap: 2px;
+}
+
+.th-metric-box .reading-rates > span {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px;
 }
 
 .th-analytics-controls {

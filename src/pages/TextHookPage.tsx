@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useI18n } from "../i18n";
 import { ToolBadge, useToolUpdates } from "../components/ToolUpdates";
-import { ReadingRates, readingRates } from "../components/Wordcount";
+import { ReadingRates } from "../components/Wordcount";
 import { languageLabel, publishReading, readingKey, useWordcountRevision } from "../lib/reading";
 import { fmtTr } from "../lib/format";
 import { MessageDialog } from "../components/Dialogs";
@@ -593,24 +593,6 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
   useEffect(() => {
     publishReading(enabled ? analytics : null);
   }, [enabled, analytics]);
-
-  // The detection hero uses the same published reading snapshot. Supply
-  // localized affixes for its existing numeric speed via the theme.
-  const { plain, full } = readingRates(enabled ? analytics : null);
-  useEffect(() => {
-    if (plain == null) return;
-    const style = document.documentElement.style;
-    style.setProperty("--speed-prefix", JSON.stringify(tr("Without punctuation") + " "));
-    if (full != null) {
-      style.setProperty("--speed-suffix", JSON.stringify(
-        " · " + tr("With punctuation") + " " + full.toLocaleString() + " " + tr("chars/hr"),
-      ));
-    }
-    return () => {
-      style.removeProperty("--speed-prefix");
-      style.removeProperty("--speed-suffix");
-    };
-  }, [plain, full, tr]);
 
   useEffect(() => {
     if (analytics) {
@@ -1437,15 +1419,21 @@ export function TextHookPage({ openUpdates, active, engineState, flash, configur
                   "Isolated hooked reading speed (requires >= 30s active reading and >= 50 chars)",
                 )}
               >
-                <span className="th-metric-label">{tr("Reading Speed")}</span>
-                {plain != null ? <ReadingRates plain={plain} full={full} /> : "—"}
-                {analytics?.session_speed_cph != null && analytics.overall_speed_cph != null &&
-                  (analytics.overall_speed_cph !== plain || analytics.overall_speed_with_punct_cph !== full) && (
-                    <span className="th-metric-sub">
-                      {tr("Average")}
-                      <ReadingRates plain={analytics.overall_speed_cph} full={analytics.overall_speed_with_punct_cph} />
-                    </span>
-                  )}
+                <span className="th-metric-label">{tr("Session (chars/hr)")}</span>
+                <ReadingRates
+                  inCard
+                  plain={analytics?.session_speed_cph}
+                  full={analytics?.session_speed_with_punct_cph}
+                />
+              </div>
+
+              <div className="th-metric-box">
+                <span className="th-metric-label">{tr("Average (chars/hr)")}</span>
+                <ReadingRates
+                  inCard
+                  plain={analytics?.overall_speed_cph}
+                  full={analytics?.overall_speed_with_punct_cph}
+                />
               </div>
 
               <div

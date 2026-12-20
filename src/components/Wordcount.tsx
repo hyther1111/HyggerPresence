@@ -41,13 +41,22 @@ export function readingRates(data?: HookAnalyticsSnapshot | null) {
     : { plain: data?.overall_speed_cph, full: data?.overall_speed_with_punct_cph };
 }
 
-export function ReadingRates({ plain, full }: { plain?: number | null; full?: number | null }) {
+export function ReadingRates({ plain, full, inCard = false }: {
+  plain?: number | null;
+  full?: number | null;
+  inCard?: boolean;
+}) {
   const { tr } = useI18n();
-  if (plain == null) return null;
+  if (!inCard && plain == null) return null;
+  const row = (label: string, rate?: number | null) => (
+    <span>
+      {label} <b>{rate == null ? "—" : rate.toLocaleString()}{!inCard && " " + tr("chars/hr")}</b>
+    </span>
+  );
   return (
     <span className="reading-rates">
-      <span>{tr("Without punctuation")} <b>{plain.toLocaleString()} {tr("chars/hr")}</b></span>
-      {full != null && <span>{tr("With punctuation")} <b>{full.toLocaleString()} {tr("chars/hr")}</b></span>}
+      {row(tr("No symbols"), plain)}
+      {(inCard || full != null) && row(tr("With symbols"), full)}
     </span>
   );
 }

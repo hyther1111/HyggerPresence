@@ -10,6 +10,7 @@ import {
   type MessageDialogState,
 } from "../components/Dialogs";
 import { GamepadIcon } from "../components/Icons";
+import { ReadingRates, readingRates } from "../components/Wordcount";
 import { RoutesEditor } from "../components/RoutesEditor";
 import { useI18n } from "../i18n";
 import {
@@ -40,7 +41,6 @@ function ReadingProgress({ gameKey }: { gameKey: string }) {
   const { tr } = useI18n();
   const data = useReading(gameKey);
   if (!data) return null;
-  const speed = data.session_speed_cph ?? data.overall_speed_cph;
   const pct = data.progress_percent;
   const target = data.target_chars;
   const source = data.progress_mode === "local_scan" ? "Local Scan"
@@ -55,7 +55,7 @@ function ReadingProgress({ gameKey }: { gameKey: string }) {
           {data.is_estimated && <span className="th-est-badge">{tr("~Est.")}</span>}
           <span>{tr(source)}</span>
         </> : <span>{tr("Unique Chars")} · {data.unique_chars_read.toLocaleString()}</span>}
-        {speed != null && <span className="reading-speed">{speed.toLocaleString()} {tr("chars/hr")}</span>}
+        <ReadingRates {...readingRates(data)} />
       </div>
       {target != null && pct != null && (
         <div className="th-analytics-bar" role="progressbar" aria-label={tr("Reading progress")}

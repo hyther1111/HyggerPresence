@@ -1433,6 +1433,57 @@ async function run() {
       return;
     }
     if (process.env.HYGGER_READING_TEST) {
+      const verifyLayout = async (selector, label) => {
+        const box = el(selector);
+        const result = await box.evaluate(root => {
+          const bounds = root.getBoundingClientRect();
+          const clipped = [root, ...root.querySelectorAll("*")].filter(e => {
+            const rect = e.getBoundingClientRect();
+            if (!e.getClientRects().length) return false;
+            return (e.clientWidth && e.scrollWidth > e.clientWidth) ||
+              (e.clientHeight && e.scrollHeight > e.clientHeight) ||
+              rect.left < Math.max(0, bounds.left) - 0.5 ||
+              rect.right > Math.min(innerWidth, bounds.right) + 0.5 ||
+              rect.top < bounds.top - 0.5 || rect.bottom > bounds.bottom + 0.5;
+          }).map(e => [e.className || e.tagName, e.textContent, e.clientWidth, e.scrollWidth]);
+          const styles = [...root.querySelectorAll(".reading-rates b")].map(e => {
+            const { fontSize, fontWeight, lineHeight, color, fontVariantNumeric } = getComputedStyle(e);
+            return { fontSize, fontWeight, lineHeight, color, fontVariantNumeric };
+          });
+          return { clipped, styles };
+        });
+        const context = label + " " + selector;
+        assert.deepEqual(result.clipped, [], context);
+        assert.equal(result.styles.length, selector === ".texthook-analytics-card" ? 4 : 2, context);
+        for (const style of result.styles) {
+          assert.equal(style.fontVariantNumeric, "tabular-nums", context);
+          assert.deepEqual(style, result.styles[0], context);
+        }
+        await check(context);
+      };
+      const verifyCards = async (t, label, values) => {
+        const row = el(".th-metrics-row");
+        await row.locator(".reading-rates b").first().filter({hasText:values[0]}).waitFor();
+        assert.deepEqual(await row.locator(".th-metric-label").allTextContents(),
+          ["Session Chars", "Session (chars/hr)", "Average (chars/hr)", "Unique Chars", "Skip Filtered"]
+            .map(key => t[key]), label);
+        const cards = row.locator(".th-metric-box");
+        for (const index of [1, 2]) {
+          const rows = cards.nth(index).locator(".reading-rates > span");
+          assert.deepEqual(await rows.allTextContents(), ["No symbols", "With symbols"].map(
+            (key, i) => t[key] + " " + values[2 * (index - 1) + i]), label);
+        }
+        const rects = await cards.evaluateAll(nodes => nodes.map(e => {
+          const { top, width, height } = e.getBoundingClientRect();
+          const rows = [...e.querySelectorAll(".reading-rates b")].map(b => b.getBoundingClientRect().top);
+          return { top, width, height, rows };
+        }));
+        assert.ok(rects.every(r => r.top === rects[0].top && r.height === rects[0].height), label);
+        assert.ok(Math.abs(rects[1].width - rects[2].width) < 1, label);
+        assert.deepEqual(rects[1].rows, rects[2].rows, label);
+        await verifyLayout(".texthook-analytics-card", label);
+        return rects[0].height;
+      };
       for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
         await p.goto("http://localhost/?" + theme);
         await el(".library-table tbody tr").first().waitFor();
@@ -1469,7 +1520,7 @@ async function run() {
         await el(".wordcount-language").selectOption("zh_tw");
         await el(".wordcount-row").filter({hasText:"50,010 characters (ZH-TW)"}).waitFor();
         assert.match(await el(".wordcount-rates").innerText(), /40,008/);
-        assert.doesNotMatch(await el(".wordcount-rates").innerText(), /With punctuation|NaN/);
+        assert.doesNotMatch(await el(".wordcount-rates").innerText(), /With symbols|NaN/);
         await el(".wordcount-language").selectOption("jp");
         await el(".wordcount-row").filter({hasText:"100,000 characters (JP)"}).waitFor();
         await esc();
@@ -1488,21 +1539,27 @@ async function run() {
           for (const [lang, t] of Object.entries(locales)) {
             const label = [theme, lang, vp.width].join(" ");
             const verifyRates = async (selector, plain, full) => {
-              const box = el(selector);
-              await box.filter({hasText:t["Without punctuation"]}).waitFor();
-              const text = await box.innerText();
-              for (const expected of [t["Without punctuation"],t["With punctuation"],plain,full,t["chars/hr"]]) {
-                assert.ok(text.includes(expected), label + " " + selector + " " + text);
-              }
-              assert.equal(await box.evaluate(b => [b, ...b.querySelectorAll("span,b")].some(
-                e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth)), false, label + " " + selector);
-              await check(label);
+              const rows = el(selector).locator(".reading-rates > span");
+              await rows.nth(1).filter({hasText:t["With symbols"]}).waitFor();
+              assert.deepEqual(await rows.allTextContents(), [
+                t["No symbols"] + " " + plain + " " + t["chars/hr"],
+                t["With symbols"] + " " + full + " " + t["chars/hr"],
+              ], label);
+              await verifyLayout(selector, label);
             };
             await nav(5);
             await el("select:has(option[value=en])").first().selectOption(lang);
             await nav(4);
-            await verifyRates(".th-metric-box > .reading-rates", "16,000","19,000");
-            await verifyRates(".th-metric-sub .reading-rates", "14,000","17,000");
+            const height = await verifyCards(t, label, ["16,000", "19,000", "14,000", "17,000"]);
+            await save("rates-" + theme + "-" + lang + "-" + vp.width);
+            await p.evaluate(() => window.hookState({
+              session_speed_cph:null, session_speed_with_punct_cph:null, overall_speed_with_punct_cph:null,
+            }));
+            assert.equal(await verifyCards(t, label, ["—", "—", "14,000", "—"]), height, label);
+            await p.evaluate(() => window.hookState({
+              session_speed_cph:16000, session_speed_with_punct_cph:19000, overall_speed_with_punct_cph:17000,
+            }));
+            await verifyCards(t, label, ["16,000", "19,000", "14,000", "17,000"]);
             await nav(2);
             await el(".stats-game").filter({hasText:"Alpha"}).click();
             await verifyRates(".stats-rates", "16,000","19,000");
@@ -1512,11 +1569,7 @@ async function run() {
             await verifyRates(".wordcount-rates", "40,000","48,000");
             await esc();
             await nav(1);
-            const affixes = await hero.locator(".reading-speed").evaluate(e =>
-              ["::before", "::after"].map(side => getComputedStyle(e, side).content));
-            assert.ok(affixes[0].includes(t["Without punctuation"]) &&
-              affixes[1].includes(t["With punctuation"]) && affixes[1].includes("19,000"), label);
-            await check(label);
+            await verifyRates(".detection-reading", "16,000","19,000");
           }
         }
         await p.setViewportSize({width:940,height:640});
@@ -1524,7 +1577,7 @@ async function run() {
         await hero.waitFor({state:"detached"});
         await check(theme);
       }
-      console.log("PASS four themes, hook gating, alignment, languages, scan events, estimates and lines");
+      console.log("PASS reading speed layout and unavailable rates (4 themes × 3 locales × 2 sizes), gating, scans and estimates");
       return;
     }
     if (process.env.HYGGER_CLOCK_TEST) {
