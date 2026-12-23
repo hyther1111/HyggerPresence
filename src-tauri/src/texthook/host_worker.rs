@@ -29,13 +29,14 @@ pub struct LunaSettingsParams {
     pub default_codepage: i32,
     pub max_buffer_size: i32,
     pub max_history_size: i32,
+    // Legacy field name. In LunaTranslator v12.1.4.11 this ABI slot is enablePCHooks.
     pub filter_repetition: bool,
 }
 
 /// Build the deterministic `Luna_Settings` parameter tuple from full `HookHostSettings`.
 /// Caps LunaHost's internal `textthreaddelay` at `min(flush_delay_ms, 20)` so our Rust
 /// per-thread coalescer enforces the exact user-configured `flush_delay_ms` (`0..=10000`)
-/// without double-buffering, while forwarding `codepage`, `max_buffer_size`, and `max_cache_len`.
+/// after the short native flush, while forwarding `codepage`, `max_buffer_size`, and `max_cache_len`.
 pub fn build_luna_settings_params_from_host(host: HookHostSettings) -> LunaSettingsParams {
     let h = host.normalized();
     LunaSettingsParams {
@@ -655,8 +656,7 @@ mod win_host {
                 cb_i18n_query,
                 cb_emu_game_info,
             );
-            // Use a fast internal LunaHost flush (40ms) so our Rust per-thread coalescer
-            // has deterministic control over the user-configured debounce delay (default 200ms).
+            // The helper caps this initial native delay at 20 ms, as on attach.
             let init_params = build_luna_settings_params(40, DEFAULT_CODEPAGE);
             (api.settings)(
                 init_params.text_thread_delay as c_int,

@@ -220,6 +220,15 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function appendHistory(entries: TextHookHistoryEntry[], batch: TextHookHistoryAppendEvent[]) {
+  const next = entries.slice();
+  for (const { entry } of batch) {
+    if (next.length && next[next.length - 1].id === entry.id) next.pop();
+    next.push(entry);
+  }
+  return next;
+}
+
 export function TextHookPage({ openUpdates, active, engineState, flash, autoFont, configuredEnabled, onSettings }: TextHookPageProps) {
   const { tr } = useI18n();
 
@@ -265,6 +274,12 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
   const stickToBottomRef = useRef<boolean>(true);
   const logStickToBottomRef = useRef<boolean>(true);
   const effectiveGameKeyRef = useRef<string>("");
+  const stateRevision = useRef(0);
+  const historyRead = useRef<{
+    gameKey: string;
+    pending: TextHookHistoryAppendEvent[] | null;
+    loadedBytes: number;
+  } | null>(null);
 
   const activeGame = engineState?.game ?? null;
   const activeGameTitle =
@@ -285,6 +300,9 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
   }, [effectiveGameKey]);
 
   const loadHistoryTail = useCallback(async (gameKey: string) => {
+    const pending: TextHookHistoryAppendEvent[] = [];
+    const read = { gameKey, pending, loadedBytes: 0 };
+    historyRead.current = gameKey ? read : null;
     if (!gameKey) {
       setHistory([]);
       setHistoryHasMore(false);
@@ -300,21 +318,25 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         beforeByteOffset: null,
         limit: INITIAL_PAGE_LIMIT,
       });
-      if (effectiveGameKeyRef.current && effectiveGameKeyRef.current !== gameKey) {
-        return;
-      }
-      setHistory(page.entries || []);
+      if (historyRead.current !== read || effectiveGameKeyRef.current !== gameKey) return;
+      // Appends and strict prefix extensions both grow the JSONL file. The
+      // page may already include some or all of the events received mid-read.
+      read.loadedBytes = page.file_size_bytes || 0;
+      const newer = pending.filter(item => item.file_size_bytes > read.loadedBytes);
+      setHistory(appendHistory(page.entries || [], newer));
       setHistoryHasMore(Boolean(page.has_more));
       setNextBeforeOffset(page.next_before_offset || 0);
-      setHistoryTotalLines(page.total_lines || 0);
+      setHistoryTotalLines((page.total_lines || 0) + newer.filter(item => !item.replaces_tail).length);
       setHistoryTotalExact(Boolean(page.total_lines_exact));
-      setHistoryFileBytes(page.file_size_bytes || 0);
+      setHistoryFileBytes(newer[newer.length - 1]?.file_size_bytes ?? read.loadedBytes);
       stickToBottomRef.current = true;
       requestAnimationFrame(() => {
         historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
       });
     } catch {
       // Non-Tauri preview fallback
+    } finally {
+      if (historyRead.current === read) historyRead.current.pending = null;
     }
   }, []);
 
@@ -361,8 +383,9 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
   useEffect(() => {
     if (!active || !local.lunahook) return;
     let current = true;
+    const revision = stateRevision.current;
     void invoke<TextHookSnapshot>("texthook_state_cmd").then(s => {
-      if (current && s) setSnap(s);
+      if (current && s && revision === stateRevision.current) setSnap(s);
     }).catch(() => {});
     return () => { current = false; };
   }, [active, local.lunahook]);
@@ -374,6 +397,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
     const listeners = [
       listen<TextHookSnapshot>("texthook://state", (event) => {
         if (!alive || !event.payload) return;
+        stateRevision.current++;
         setSnap(event.payload);
         if (!event.payload.installing) setProgress(null);
         onSettings(event.payload.settings);
@@ -388,17 +412,15 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
       }),
       listen<TextHookHistoryAppendEvent[]>("texthook://history-append", (event) => {
         if (!alive || !event.payload) return;
+        const read = historyRead.current;
+        const loaded = read?.gameKey === effectiveGameKeyRef.current ? read.loadedBytes : 0;
         const batch = (Array.isArray(event.payload) ? event.payload : [event.payload])
-          .filter((item) => item.game_key === effectiveGameKeyRef.current);
+          .filter(item => item.game_key === effectiveGameKeyRef.current && item.file_size_bytes > loaded);
         if (!batch.length) return;
-        setHistory((prev) => {
-          const next = prev.slice();
-          for (const { entry } of batch) {
-            if (next.length && next[next.length - 1].id === entry.id) next.pop();
-            next.push(entry);
-          }
-          return next;
-        });
+        if (read?.gameKey === effectiveGameKeyRef.current && read.pending) {
+          for (const item of batch) read.pending.push(item);
+        }
+        setHistory(prev => appendHistory(prev, batch));
         setHistoryTotalLines((n) => n + batch.filter((item) => !item.replaces_tail).length);
         setHistoryFileBytes(batch[batch.length - 1].file_size_bytes || 0);
         if (stickToBottomRef.current) {
@@ -1036,6 +1058,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
       await invoke("texthook_clear_history_cmd", {
         gameKey: effectiveGameKey || null,
       });
+      historyRead.current = null;
       setHistory([]);
       setHistoryHasMore(false);
       setNextBeforeOffset(0);

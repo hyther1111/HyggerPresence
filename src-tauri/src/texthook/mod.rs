@@ -2199,7 +2199,7 @@ impl TextHookService {
         let mut to_copy: Option<String> = None;
         let mut state_dirty = false;
         let mut pending_writes: Vec<(String, String, String, bool)> = Vec::new();
-        let mut replay_suppressed = false;
+        let mut replays = Vec::new();
         let mut output_len_dropped = false;
         let mut db_flush_batch = None;
         let mut burst_warn_to_log: Option<String> = None;
@@ -2272,8 +2272,8 @@ impl TextHookService {
                     }
 
                     let replace = match st.deduplicator.classify(&text, &pipe_cfg) {
-                        LineAction::Replay => {
-                            replay_suppressed = true;
+                        LineAction::Replay { matched, coverage_pct } => {
+                            replays.push((key, matched, coverage_pct));
                             continue;
                         }
                         LineAction::Duplicate => continue,
@@ -2342,8 +2342,11 @@ impl TextHookService {
             self.push_log("warn", "rust", msg);
         }
 
-        if replay_suppressed {
-            self.push_log("debug", "rust", "Suppressed LOG replay from recent dialogue");
+        for (key, matched, coverage_pct) in replays {
+            self.push_log("debug", "rust", format!(
+                "Suppressed LOG replay on {}: {matched} distinct recent lines, {coverage_pct}% coverage",
+                key.id_string()
+            ));
         }
         if output_len_dropped {
             self.push_log(
@@ -3116,6 +3119,87 @@ mod tests {
     }
 
     #[test]
+    fn willplus_narration_survives_ten_minutes_of_short_dialogue() {
+        use filters::{default_text_filters, set_filter_enabled, FilterKind::*};
+        let cases = [
+            ("「うん、そうだね」", "こうして、俺たちの初めての天体観測会は、様々な波乱を乗り越えつつなんとか無事終わった。"),
+            ("「ああ、全っ然平気」", "駆け寄ってきたひかりに、奥歯をガチガチ鳴らしながら、澄まして答える。"),
+        ];
+        // The report names five rules. Exercise them with and without control cleanup.
+        for controls in [false, true] {
+            let mut rules = default_text_filters();
+            for kind in [DedupCharRepeat, DedupLineRepeat, DedupSentenceRepeat, FilterLineBreaks, RemoveSpaces] {
+                set_filter_enabled(&mut rules, kind, true);
+            }
+            set_filter_enabled(&mut rules, FilterControlChars, controls);
+            let settings = TextHookSettings {
+                enabled: true, auto_copy: true, codepage: 932, flush_delay_ms: 300,
+                max_buffer_size: 3000, max_cache_len: 1000, max_output_len: 300,
+                inject_delay_ms: 0, win32_generic_hooks: true, text_filters: rules,
+                ..Default::default()
+            };
+            for (_, line) in cases {
+                assert_eq!(clean_text_line(line, &settings.pipeline_config()), line);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let svc = TextHookService::with_dirs(dir.path().join("hook"), dir.path().into(), settings);
+            let key = ThreadKey { pid: 1, addr: 0x54e73, ctx: 0, ctx2: 0 };
+            {
+                let mut st = svc.inner.lock().unwrap();
+                st.target_game_key = "willplus".into();
+                st.selected_threads.insert(key);
+            }
+            let mut seconds = 0;
+            let mut feed = |line: &str| {
+                // Advance the service clock without sleeping or touching the OS clipboard.
+                svc.inner.lock().unwrap().epoch = Instant::now() - Duration::from_secs(seconds);
+                for (addr, name, code) in [
+                    (key.addr, "EmbedWillplusW2", "EXHWXN0@54E73:AdvHD.exe"),
+                    (2, "GetGlyphOutlineW", "HW@2"),
+                ] {
+                    svc.handle_worker_event(HostEvent::TextOutput {
+                        pid: 1, addr, ctx: 0, ctx2: 0, hook_name: name.into(),
+                        hook_code: code.into(), text: line.into(),
+                    });
+                }
+                seconds += 5;
+                svc.inner.lock().unwrap().epoch = Instant::now() - Duration::from_secs(seconds);
+                let mut copy = None;
+                svc.flush_due_chunks(|text| { copy = Some(text.to_owned()); Ok(()) });
+                copy
+            };
+            for line in ["「っ……」", "「？」", "「さあね」", "「ひかり！」", "「俺？」", "「いや、別に」", "「大成功かな」"] {
+                assert_eq!(feed(line).as_deref(), Some(line));
+            }
+            for subject in ["星", "月", "空", "雲", "山", "海", "光", "学校", "駅", "公園", "屋上", "教室"] {
+                for end in ["が見える", "はどこ", "だよ", "だね", "かな", "が好き", "を見て", "は遠い", "だって", "なの"] {
+                    let line = format!("「{subject}{end}」");
+                    assert_eq!(feed(&line).as_deref(), Some(line.as_str()));
+                }
+            }
+            let mut results = Vec::new();
+            for (previous, line) in cases {
+                assert_eq!(feed(previous).as_deref(), Some(previous));
+                let before = svc.snapshot();
+                let copied = feed(line);
+                let snap = svc.snapshot();
+                let preview = |addr| &snap.threads.iter().find(|t| t.addr == addr).unwrap().last_text;
+                assert_eq!(preview(2), line);
+                let page = svc.history_page(Some("willplus"), None, Some(2)).unwrap();
+                let count = stats::count_jiten_chars(line);
+                results.push((
+                    preview(key.addr) == line,
+                    page.entries.last().unwrap().text == line && page.entries[0].text == previous,
+                    copied.as_deref() == Some(line),
+                    snap.analytics.total_chars_read == before.analytics.total_chars_read + count,
+                    snap.analytics.unique_chars_read == before.analytics.unique_chars_read + count,
+                ));
+            }
+            assert_eq!(results, [(true, true, true, true, true); 2], "{:?}", svc.logs());
+        }
+    }
+
+    #[test]
     fn selected_flush_guards_every_output_and_replaces_prefixes() {
         let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
         let svc = TextHookService::with_dirs(
@@ -3172,7 +3256,11 @@ mod tests {
             assert_eq!(snap.analytics.unique_chars_read, n);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
-        assert_eq!(svc.logs().iter().filter(|log| log.level == "debug").count(), 2);
+        let logs = svc.logs();
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().all(|log| log.level == "debug"
+            && log.message.contains(&key.id_string())
+            && log.message.contains("2 distinct recent lines, 100% coverage")));
         assert!(flush(&["「うん」"], 5).is_some());
         assert_eq!(flush(&["「うん」"], 6).unwrap(), format!("{a}\n{b}\n「うん」\n「うん」"));
 

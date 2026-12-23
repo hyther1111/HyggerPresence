@@ -250,7 +250,8 @@ async function run() {
           },
         ];
       }
-      window.setHookCodepage = (cp) => {
+      window.setHookCodepage = (cp, preview) => {
+        if (preview) hook.threads[0].last_text = preview;
         hook.active_codepage = cp;
         window.emit("texthook://state", structuredClone(hook));
       };
@@ -390,10 +391,17 @@ async function run() {
           if (!tools && cmd === "wordcount_get_status") return {installed:false, version:null, supported_engines_count:0};
           if (cmd === "texthook_refresh_status_cmd") return structuredClone(hook.install_status);
           if (hookParity) {
-            if (cmd === "texthook_state_cmd") return structuredClone(hook);
+            if (cmd === "texthook_state_cmd") {
+              const snapshot = structuredClone(hook);
+              if (window.delayHookState) await new Promise(resolve => { window.releaseState = resolve; });
+              return snapshot;
+            }
             if (cmd === "texthook_logs_cmd") return [];
             if (cmd === "texthook_history_page_cmd") {
               const entries = [{id: 1, ts: 1700000000, session: "a", text: "終のステラ"}];
+              if (location.search === "?hook-race") {
+                await new Promise(resolve => { window.releaseHistory = resolve; });
+              }
               return { game_key: "v1", entries, file_size_bytes: 20, total_lines: 1, total_lines_exact: true, has_more: false, next_before_offset: 0 };
             }
             if (cmd === "texthook_validate_filter_regex_cmd") {
@@ -1293,6 +1301,39 @@ async function run() {
       assert.deepEqual(await el(".th-history-text").allTextContents(), ["終のステラ", "First", "Second line"]);
       console.log("PASS batched selected dialogue, tail replacement and game isolation");
       await check("hook parity");
+
+      // A history read or a tab refresh can complete after the next live batch.
+      await p.goto("http://localhost/?hook-race");
+      await el(".library-table tbody tr").first().waitFor();
+      await nav(4);
+      await el(".th-thread-row").first().waitFor();
+      await p.waitForFunction(() => !!window.releaseHistory);
+      await p.evaluate(() => {
+        window.emit("texthook://history-append", [
+          { game_key: "v1", file_size_bytes: 90, entry: { id: 20, ts: 1700000000000, session: "a", text: "星空" } },
+          { game_key: "v1", file_size_bytes: 99, replaces_tail: true,
+            entry: { id: 20, ts: 1700000000000, session: "a", text: "星空を見よう" } },
+        ]);
+        window.releaseHistory();
+      });
+      await el(".th-history-text").filter({ hasText: "終のステラ" }).waitFor();
+      const liveHistory = await el(".th-history-text").allTextContents();
+      await nav(5);
+      await el(".settings-tabs-host").getByText("Updates", { exact: true }).click();
+      await el("#tool-settings").waitFor();
+      await p.evaluate(() => { window.delayHookState = true; });
+      await nav(4);
+      await p.waitForFunction(() => !!window.releaseState);
+      await p.evaluate(async () => {
+        window.setHookCodepage(950, "星空を見よう");
+        window.releaseState();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const livePreview = await el(".th-thread-preview").first().textContent();
+      assert.deepEqual({ liveHistory, livePreview }, {
+        liveHistory: ["終のステラ", "星空を見よう"], livePreview: "星空を見よう",
+      });
+      console.log("PASS live history and preview survive stale page and state replies");
 
       for (const scenario of ["missing-font", "no-fonts"]) {
         await p.goto("http://localhost/?" + scenario);

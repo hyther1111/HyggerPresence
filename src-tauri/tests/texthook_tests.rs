@@ -377,19 +377,45 @@ fn test_log_boundaries_distinct_coverage_eviction_and_session_reset() {
     guard.process(a, &cfg).unwrap();
     guard.reset_stream();
     assert_eq!(guard.classify(&format!("1234567{a}……"), &cfg), LineAction::Append); // 19
-    assert_eq!(guard.classify(&format!("12345678{a}"), &cfg), LineAction::Replay); // 60%
+    // One quotation (even at 60%), two tiny replies or repeated copies of
+    // the same phrase are all possible in ordinary narration.
+    assert_eq!(guard.classify(&format!("12345678{a}"), &cfg), LineAction::Append);
     assert_eq!(guard.classify(&format!("123456789{a}"), &cfg), LineAction::Append);
     guard.process("はい", &cfg).unwrap();
     guard.process("嗯", &cfg).unwrap();
-    assert_eq!(guard.classify("はい12345678901234567890嗯", &cfg), LineAction::Replay);
+    assert_eq!(guard.classify("はい12345678901234567890嗯", &cfg), LineAction::Append);
+    guard.process("abcdefghij", &cfg).unwrap();
+    assert_eq!(guard.classify("ABCDEFGHIJabcdefghij", &cfg), LineAction::Append);
+    let dump = format!("{a}abcdefghij");
+    assert!(matches!(guard.classify(&dump, &cfg), LineAction::Replay { .. }));
     guard.reset();
-    assert_eq!(guard.classify(&format!("12345678{a}"), &cfg), LineAction::Append);
-    guard.process("abcdef", &cfg).unwrap();
-    assert_eq!(guard.classify("ABCDEF12345678abcdef", &cfg), LineAction::Replay);
+    assert_eq!(guard.classify(&dump, &cfg), LineAction::Append);
+    let b = "abcdefgh";
+    let c = "星空を見上げる夜空色";
+    guard.process(b, &cfg).unwrap();
+    guard.process(c, &cfg).unwrap();
+    guard.reset_stream();
+    let boundary = format!("{b}123456789012{c}");
+    assert_eq!(guard.classify(&boundary, &cfg), LineAction::Replay { matched: 2, coverage_pct: 60 });
+    assert_eq!(guard.classify(&format!("{boundary}0"), &cfg), LineAction::Append);
     for i in 0..400 {
         guard.process(&format!("行{i:04}"), &cfg).unwrap();
     }
-    assert_eq!(guard.classify("ABCDEF12345678abcdef", &cfg), LineAction::Append);
+    assert_eq!(guard.classify(&boundary, &cfg), LineAction::Append);
+}
+
+#[test]
+fn replay_requires_disjoint_substantial_lines() {
+    let cfg = PipelineConfig::default();
+    let mut guard = LineDeduplicator::new();
+    for line in ["abcdefghij", "fghijklmno", "「あいうえおかき」", "ABCDEFGHIJ"] {
+        guard.remember(line, false);
+    }
+    assert_eq!(guard.classify("abcdefghijklmno12345", &cfg), LineAction::Append);
+    assert_eq!(guard.classify("abcdefghij123あいうえおかき", &cfg), LineAction::Append);
+    assert_eq!(guard.classify("abcdefghijabcdefghij", &cfg), LineAction::Append);
+    assert_eq!(guard.classify("abcdefghijfghijklmno", &cfg),
+        LineAction::Replay { matched: 2, coverage_pct: 100 });
 }
 
 #[test]

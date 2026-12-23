@@ -781,13 +781,14 @@ pub fn clean_text_line(raw: &str, cfg: &PipelineConfig) -> String {
 
 const SESSION_LINES: usize = 400;
 const LOG_MIN_CHARS: usize = 20;
+const LOG_MIN_LINE_CHARS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineAction {
     Append,
     Replace,
     Duplicate,
-    Replay,
+    Replay { matched: usize, coverage_pct: usize },
 }
 
 /// Session-only replay memory. Never seeded from cross-session clipboard history.
@@ -796,7 +797,8 @@ pub struct LineDeduplicator {
     last_emitted: Option<String>,
     // Keep the persisted prefix intact when reformatting a live preview.
     reformatted: Option<String>,
-    recent: VecDeque<String>,
+    // Short replies age older entries out of the 400-line window too.
+    recent: VecDeque<(String, usize)>,
     last_line_count: usize,
 }
 
@@ -805,47 +807,40 @@ impl LineDeduplicator {
         Self::default()
     }
 
-    fn is_replay(&self, text: &str, extending: bool) -> bool {
+    fn replay(&self, text: &str) -> Option<LineAction> {
         let len = text.chars().count();
         if len < LOG_MIN_CHARS {
-            return false;
+            return None;
         }
-        // Two distinct complete lines are sufficient, in either order. If
-        // there's only one distinct match, measure its union of occurrences.
-        let mut matched: Option<&str> = None;
-        for line in self.recent.iter().rev() {
-            if matched == Some(line.as_str()) || !text.contains(line) {
-                continue;
-            }
-            if matched.is_some() {
-                return true;
-            }
-            matched = Some(line);
+        // A name or interjection is common inside unrelated prose. A single
+        // long match can also just be the prefix of a growing live line.
+        let mut candidates: Vec<_> = self.recent.iter()
+            .filter(|(line, width)| *width >= LOG_MIN_LINE_CHARS && text.contains(line))
+            .collect();
+        if candidates.len() < 2 {
+            return None;
         }
-        let Some(line) = matched else { return false };
-        // The leading copy of the immediately preceding partial line is live
-        // typewriter text. Additional occurrences still count toward coverage.
-        let offset = if extending && text.starts_with(line)
-            && self.recent.back().is_some_and(|s| s == line) { line.len() } else { 0 };
-        // Use the Z table to count overlapping copies without re-searching a
-        // long repeated prefix at every scalar boundary.
-        let width = line.chars().count();
-        let joined: Vec<_> = line.chars().chain(text[offset..].chars()).collect();
-        let z = prefix_lengths(&joined);
-        let mut covered = 0;
-        let mut end = width;
-        for (start, &matched) in z.iter().enumerate().skip(width) {
-            if matched < width {
-                continue;
+        // Prefer complete longer lines over nested fragments. Consume each
+        // distinct line once, splitting only at UTF-8 boundaries. Byte slices
+        // locate matches, but coverage uses countable Unicode characters.
+        candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        candidates.dedup();
+        let mut remaining = vec![text];
+        let (mut matched, mut covered) = (0, 0);
+        for (line, width) in candidates {
+            if let Some((index, (left, right))) = remaining.iter().enumerate()
+                .find_map(|(i, part)| part.split_once(line).map(|halves| (i, halves)))
+            {
+                remaining[index] = left;
+                remaining.push(right);
+                matched += 1;
+                covered += width;
             }
-            let next_end = start + width;
-            covered += next_end - start.max(end);
-            if covered * 5 >= len * 3 {
-                return true;
-            }
-            end = next_end;
         }
-        false
+        (matched >= 2 && covered * 5 >= len * 3).then_some(LineAction::Replay {
+            matched,
+            coverage_pct: covered * 100 / len,
+        })
     }
 
     /// Decide before touching previews, burst counters, clipboard, history or stats.
@@ -858,8 +853,8 @@ impl LineDeduplicator {
             cleaned.len() > last.len() && cleaned.starts_with(last)
         });
         let normalized = normalize_for_counting(cleaned);
-        if self.is_replay(&normalized, extending) {
-            return LineAction::Replay;
+        if let Some(replay) = self.replay(&normalized) {
+            return replay;
         }
         // Preserve repeated one- and two-character replies (嗯, うん, はい).
         if cfg.drop_consecutive_duplicates
@@ -880,7 +875,8 @@ impl LineDeduplicator {
             if self.recent.len() == SESSION_LINES {
                 self.recent.pop_front();
             }
-            self.recent.push_back(line);
+            let width = line.chars().count();
+            self.recent.push_back((line, width));
             self.last_line_count += 1;
         }
         self.reformatted = None;
@@ -890,7 +886,7 @@ impl LineDeduplicator {
     pub fn process(&mut self, raw: &str, cfg: &PipelineConfig) -> Option<String> {
         let cleaned = clean_text_line(raw, cfg);
         let action = self.classify(&cleaned, cfg);
-        if matches!(action, LineAction::Duplicate | LineAction::Replay) {
+        if matches!(action, LineAction::Duplicate | LineAction::Replay { .. }) {
             return None;
         }
         self.remember(&cleaned, action == LineAction::Replace);
