@@ -770,3 +770,143 @@ fn test_i18n_bundled_locales_and_live_reload() {
     custom.set_language("zh_CN");
     assert_eq!(custom.tr("Hello"), "Hello");
 }
+
+// =====================================================================
+// PHASE 2: Config defaults/clamping & pure visual-only session merging
+// =====================================================================
+
+#[test]
+fn test_store_phase2_finished_and_merge_config_defaults_and_clamping() {
+    let dir = test_tempdir();
+    let cfg_path = dir.path().join("config.json");
+
+    // 1. Legacy config missing new keys loads safely with defaults OFF / 3 min.
+    fs::write(&cfg_path, r#"{"theme":"dark"}"#).unwrap();
+    let loaded = store::load_config_from(&cfg_path);
+    assert_eq!(loaded["stop_counting_finished_games"], json!(false));
+    assert_eq!(loaded["merge_sessions_enabled"], json!(false));
+    assert_eq!(loaded["merge_sessions_gap_minutes"], json!(3));
+
+    // 2. Out-of-bounds gap values clamp safely on load & save (1..=60).
+    fs::write(
+        &cfg_path,
+        r#"{"stop_counting_finished_games":true,"merge_sessions_enabled":true,"merge_sessions_gap_minutes":999}"#,
+    )
+    .unwrap();
+    let clamped_high = store::load_config_from(&cfg_path);
+    assert_eq!(clamped_high["stop_counting_finished_games"], json!(true));
+    assert_eq!(clamped_high["merge_sessions_enabled"], json!(true));
+    assert_eq!(clamped_high["merge_sessions_gap_minutes"], json!(60));
+
+    store::save_config_to(
+        &cfg_path,
+        &json!({
+            "stop_counting_finished_games": true,
+            "merge_sessions_enabled": true,
+            "merge_sessions_gap_minutes": 0,
+        }),
+    )
+    .unwrap();
+    let clamped_low = store::load_config_from(&cfg_path);
+    assert_eq!(clamped_low["merge_sessions_gap_minutes"], json!(1));
+
+    // 3. Invalid string value falls back to default 3, and saving defaults drops redundant keys cleanly.
+    assert_eq!(store::clamp_merge_sessions_gap(Some(&json!("not-a-num"))), 3);
+    assert_eq!(store::clamp_merge_sessions_gap(Some(&json!("15"))), 15);
+    store::save_config_to(
+        &cfg_path,
+        &json!({
+            "stop_counting_finished_games": false,
+            "merge_sessions_enabled": false,
+            "merge_sessions_gap_minutes": 3,
+        }),
+    )
+    .unwrap();
+    let raw_on_disk: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(raw_on_disk.get("stop_counting_finished_games").is_none());
+    assert!(raw_on_disk.get("merge_sessions_enabled").is_none());
+    assert!(raw_on_disk.get("merge_sessions_gap_minutes").is_none());
+}
+
+#[test]
+fn test_stats_visual_session_merging_chaining_pagination_and_atomic_delete() {
+    let dir = test_tempdir();
+    let store = stats::StatsStore::open(dir.path().join("stats.db"));
+
+    // Exact user example for Game A on 2026-06-10:
+    // 10s, 27s (gap 90s < 3m), 2m 10s = 130s (gap 120s < 3m) -> single merged chain of 167s (2m 47s)!
+    // Then a 4th session with exact 3m (180s >= 3m) gap -> MUST split into separate visual session!
+    // Then a 5th session overlapping (gap -5s <= 0) -> MUST merge with the 4th!
+    let t0 = ts_for_local_day(2026, 6, 10, 14, 0);
+    assert!(store.add("v100", "Novel A", "a.exe", t0, t0 + 10, 10.0, 0.0));
+    assert!(store.add("v100", "Novel A", "a.exe", t0 + 100, t0 + 127, 27.0, 0.0)); // gap = 90s < 180s
+    assert!(store.add("v100", "Novel A", "a.exe", t0 + 247, t0 + 377, 130.0, 0.0)); // gap = 120s < 180s
+    assert!(store.add("v100", "Novel A", "a.exe", t0 + 557, t0 + 617, 60.0, 0.0)); // gap = 180s >= 180s -> SPLIT!
+    assert!(store.add("v100", "Novel A", "a.exe", t0 + 612, t0 + 642, 30.0, 0.0)); // gap = -5s -> 0s < 180s -> MERGE!
+
+    // Different game (Novel B) interleaved inside the EXACT same timestamps -> MUST NEVER merge with Novel A!
+    assert!(store.add("v200", "Novel B", "b.exe", t0 + 50, t0 + 110, 60.0, 0.0));
+
+    // Snapshot raw DB before any visual merge calls
+    let raw_before = store.sessions("2026-06-01", "2026-06-30", None, None, None, 0);
+    let total_before = store.total("2026-06-01", "2026-06-30");
+    assert_eq!(raw_before.len(), 6);
+    assert_eq!(total_before, (317.0, 6));
+
+    // Visual merge with gap = 3 minutes across full range:
+    // Expect 3 merged blocks (sorted descending by Started):
+    //   [0] Novel A block 2 (t0 + 557): 60 + 30 = 90s (2 raw rows)
+    //   [1] Novel B (t0 + 50): 60s (1 raw row)
+    //   [2] Novel A block 1 (t0): 10 + 27 + 130 = 167s = 2m 47s (3 raw rows, AFK gaps excluded!)
+    let merged_all = store.merged_sessions("2026-06-01", "2026-06-30", None, None, None, 3, None, 0);
+    assert_eq!(merged_all.raw_count, 6);
+    assert_eq!(merged_all.merged_count, 3);
+    assert_eq!(merged_all.rows.len(), 3);
+
+    assert_eq!(merged_all.rows[0].title, "Novel A");
+    assert_eq!(merged_all.rows[0].start_ts, t0 + 557);
+    assert!((merged_all.rows[0].seconds - 90.0).abs() < 1e-6);
+    assert_eq!(merged_all.rows[0].raw_ids.len(), 2);
+
+    assert_eq!(merged_all.rows[1].title, "Novel B");
+    assert_eq!(merged_all.rows[1].start_ts, t0 + 50);
+    assert!((merged_all.rows[1].seconds - 60.0).abs() < 1e-6);
+    assert_eq!(merged_all.rows[1].raw_ids.len(), 1);
+
+    let chain_row = &merged_all.rows[2];
+    assert_eq!(chain_row.title, "Novel A");
+    assert_eq!(chain_row.start_ts, t0); // earliest constituent start time
+    assert!((chain_row.seconds - 167.0).abs() < 1e-6); // 10 + 27 + 130 = 167s = 2m 47s
+    assert_eq!(chain_row.raw_ids.len(), 3);
+    assert_eq!(chain_row.parts.len(), 3);
+    assert_eq!(core::format_time(chain_row.seconds, None), "2m 47s");
+
+    // Verify raw DB rows & totals are 100% untouched after visual merge
+    assert_eq!(store.sessions("2026-06-01", "2026-06-30", None, None, None, 0), raw_before);
+    assert_eq!(store.total("2026-06-01", "2026-06-30"), total_before);
+    assert_eq!(store.count_merged_sessions("2026-06-01", "2026-06-30", None, None, 3), 3);
+
+    // Verify post-merge pagination NEVER splits a merged block across page boundaries
+    let page0 = store.merged_sessions("2026-06-01", "2026-06-30", None, None, None, 3, Some(1), 0);
+    let page1 = store.merged_sessions("2026-06-01", "2026-06-30", None, None, None, 3, Some(1), 1);
+    let page2 = store.merged_sessions("2026-06-01", "2026-06-30", None, None, None, 3, Some(1), 2);
+    assert_eq!(page0.merged_count, 3);
+    assert_eq!(page0.raw_count, 6);
+    assert_eq!(page0.rows[0].raw_ids.len(), 2);
+    assert_eq!(page1.rows[0].title, "Novel B");
+    assert_eq!(page2.rows[0].raw_ids.len(), 3);
+    assert!((page2.rows[0].seconds - 167.0).abs() < 1e-6);
+
+    // Search filter + merge works cleanly
+    let only_a = store.merged_sessions("2026-06-01", "2026-06-30", None, None, Some("novel a"), 3, None, 0);
+    assert_eq!(only_a.merged_count, 2);
+    assert_eq!(only_a.raw_count, 5);
+
+    // Deleting the merged 3-session chain deletes ALL 3 underlying raw DB records atomically!
+    let deleted = store.delete_sessions(&chain_row.raw_ids);
+    assert_eq!(deleted, 3);
+    assert_eq!(store.total("2026-06-01", "2026-06-30"), (150.0, 3)); // 90s (Novel A) + 60s (Novel B)
+    let after_del = store.merged_sessions("2026-06-01", "2026-06-30", None, None, None, 3, None, 0);
+    assert_eq!(after_del.merged_count, 2);
+    assert_eq!(after_del.raw_count, 3);
+}

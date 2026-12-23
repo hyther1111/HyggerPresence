@@ -41,11 +41,15 @@ async function run() {
         return route.fulfill({ path: "dist" + (u.pathname === "/" ? "/index.html" : u.pathname) });
       return route.abort();
     });
-    await p.addInitScript(({ tables, profile, ratings, reading, tools, hookParity, libEnhance }) => {
+    await p.addInitScript(({ tables, profile, ratings, reading, tools, hookParity, libEnhance, phase2 }) => {
       let config = {
         theme: reading ? location.search.slice(1) || "dark" : "m3e_dark",
         language: "en",
         auto_check: tools,
+        stop_counting_finished_games: false,
+        merge_sessions_enabled: false,
+        merge_sessions_gap_minutes: 3,
+        texthook: phase2 ? { enabled: true } : undefined,
         ui: location.search === "?missing-font" ? {font_family: "Absent Family"} : {},
         vndb: { api_token: "fixture", enable_search: true, enable_list_sync: Boolean(libEnhance) },
       };
@@ -122,13 +126,62 @@ async function run() {
         bangumi_rating: "6.3", bangumi_rank: "#5799", bangumi_votes: "22",
       };
       const today = new Date().toLocaleDateString("sv-SE");
-      const history = Array.from({ length: 121 }, (_, i) => ({
-        title: titles[i % 9],
-        id: i + 1,
-        seconds: 60,
-        day: today,
-        start_ts: 1700000000 + i,
-      }));
+      const baseTs = Math.floor(new Date(today + "T14:00:00").getTime() / 1000);
+      const phase2History = [
+        // Exact user example: 10s, 27s (gap 90s), 2m 10s (gap 120s) -> 2m 47s (167s)
+        { id: 101, vndb_id: "v1", title: "Alpha", day: today, start_ts: baseTs, seconds: 10 },
+        { id: 102, vndb_id: "v1", title: "Alpha", day: today, start_ts: baseTs + 100, seconds: 27 },
+        { id: 103, vndb_id: "v1", title: "Alpha", day: today, start_ts: baseTs + 247, seconds: 130 },
+        // Gap >= 3m (180s) -> separate visual session, plus overlapping 5th session -> 2 raw merged into 90s
+        { id: 104, vndb_id: "v1", title: "Alpha", day: today, start_ts: baseTs + 557, seconds: 60 },
+        { id: 105, vndb_id: "v1", title: "Alpha", day: today, start_ts: baseTs + 612, seconds: 30 },
+        // Different game interleaved inside the same window -> NEVER merges with Alpha
+        { id: 106, vndb_id: "v2", title: "Beta", day: today, start_ts: baseTs + 50, seconds: 60 },
+      ];
+      const mergeVisualFixture = (list, gapMin, q) => {
+        const needle = (q || "").trim().toLowerCase();
+        const filtered = needle
+          ? list.filter((s) => (s.title + " " + s.day).toLowerCase().includes(needle))
+          : list.slice();
+        const threshold = Math.max(1, Math.min(60, Math.round(gapMin || 3))) * 60;
+        const byGame = new Map();
+        for (const s of filtered) {
+          const gk = s.vndb_id || s.title;
+          if (!byGame.has(gk)) byGame.set(gk, []);
+          byGame.get(gk).push(s);
+        }
+        const merged = [];
+        for (const group of byGame.values()) {
+          group.sort((a, b) => a.start_ts - b.start_ts || a.id - b.id);
+          let cur = null, curEnd = 0;
+          for (const s of group) {
+            const part = { id: s.id, day: s.day, start_ts: s.start_ts, seconds: s.seconds };
+            const sEnd = s.start_ts + s.seconds;
+            if (cur && Math.max(0, s.start_ts - curEnd) < threshold) {
+              cur.seconds += s.seconds;
+              curEnd = Math.max(curEnd, sEnd);
+              cur.raw_ids.push(s.id);
+              cur.parts.push(part);
+            } else {
+              if (cur) merged.push(cur);
+              cur = { id: s.id, day: s.day, title: s.title, seconds: s.seconds, start_ts: s.start_ts, raw_ids: [s.id], parts: [part] };
+              curEnd = sEnd;
+            }
+          }
+          if (cur) merged.push(cur);
+        }
+        merged.sort((a, b) => b.day.localeCompare(a.day) || b.start_ts - a.start_ts || b.id - a.id);
+        return { all: merged, rawCount: filtered.length };
+      };
+      const history = phase2
+        ? phase2History
+        : Array.from({ length: 121 }, (_, i) => ({
+            title: titles[i % 9],
+            id: i + 1,
+            seconds: 60,
+            day: today,
+            start_ts: 1700000000 + i,
+          }));
       const shots = Array.from({ length: 64 }, (_, i) => ({
         path: "C:\\Fixture\\" + i + ".png",
         name: i + ".png",
@@ -139,6 +192,7 @@ async function run() {
       let lang = "en",
         callbacks = {},
         listeners = {};
+      window.__totalListeners = () => Object.values(listeners).reduce((sum, s) => sum + s.size, 0);
       window.emit = (k, payload = {}) => listeners[k]?.forEach(id => callbacks[id]?.({ payload }));
       let selected = null;
       const analytics = {
@@ -554,6 +608,60 @@ async function run() {
             }[args.site];
           }
           if (cmd === "update_config_section_cmd") Object.assign(config[args.section] ??= {}, args.values);
+          if (phase2) {
+            if (cmd === "texthook_state_cmd") {
+              hook.state = "attached";
+              hook.attached_pid = 4242;
+              hook.target_arch = "x86";
+              hook.target_arch_label = "32-bit";
+              hook.target_game_key = "v1";
+              hook.target_game_title = "Alpha";
+              hook.settings.enabled = true;
+              hook.threads = Array.from({ length: 12 }, (_, i) => ({
+                handle: i + 1, id: `4242:1000:${i + 1}:0`, pid: 4242, addr: 0x1000, ctx: i + 1, ctx2: 0,
+                hook_code: "HSN@1000:Alpha.exe", hook_name: "Hook" + i, is_embed: false,
+                signature: `Hook${i}|HSN@1000:Alpha.exe|${i + 1}|0`, last_text: "テスト台詞 " + i, line_count: 100 + i,
+              }));
+              hook.selected_thread_id = "4242:1000:1:0";
+              hook.selected_thread_ids = ["4242:1000:1:0"];
+              hook.selected_handles = [1];
+              return structuredClone(hook);
+            }
+            if (cmd === "texthook_logs_cmd") return [];
+            if (cmd === "texthook_analytics_cmd") return structuredClone(analytics);
+            if (cmd === "texthook_history_page_cmd") {
+              return { game_key: "v1", entries: [], file_size_bytes: 0, total_lines: 0, total_lines_exact: true, has_more: false, next_before_offset: 0 };
+            }
+            if (cmd === "stats_total_cmd") {
+              const rawSecs = history.reduce((a, b) => a + b.seconds, 0);
+              const res = { seconds: rawSecs, sessions: history.length };
+              if (args.mergeGapMinutes > 0) {
+                res.merged_sessions = mergeVisualFixture(history, args.mergeGapMinutes, "").all.length;
+              }
+              return res;
+            }
+            if (cmd === "stats_count_sessions_cmd") {
+              return history.filter((r) => !args.title || args.title === r.title).length;
+            }
+            if (cmd === "stats_merged_sessions_cmd") {
+              const filtered = history.filter((r) => !args.title || args.title === r.title);
+              const { all, rawCount } = mergeVisualFixture(filtered, args.gapMinutes, args.query);
+              const off = args.offset || 0;
+              const rows = args.limit > 0 ? all.slice(off, off + args.limit) : all.slice(off);
+              return { rows, merged_count: all.length, raw_count: rawCount };
+            }
+            if (cmd === "stats_delete_sessions_cmd") {
+              const delSet = new Set(args.ids || []);
+              let removed = 0;
+              for (let i = history.length - 1; i >= 0; i--) {
+                if (delSet.has(history[i].id)) {
+                  history.splice(i, 1);
+                  removed++;
+                }
+              }
+              return removed;
+            }
+          }
           if (cmd === "stats_sessions_cmd")
             return history
               .filter((r) => !args.title || args.title === r.title)
@@ -624,7 +732,7 @@ async function run() {
           );
         },
       };
-    }, { tables: locales, tools: !!process.env.HYGGER_TOOLS_TEST, profile: !!benchmark, reading: !!process.env.HYGGER_READING_TEST, ratings: !!process.env.HYGGER_RATINGS_TEST, hookParity: !!process.env.HYGGER_HOOK_PARITY_TEST, libEnhance: !!process.env.HYGGER_LIBRARY_ENHANCEMENTS_TEST });
+    }, { tables: locales, tools: !!process.env.HYGGER_TOOLS_TEST, profile: !!benchmark, reading: !!process.env.HYGGER_READING_TEST, ratings: !!process.env.HYGGER_RATINGS_TEST, hookParity: !!process.env.HYGGER_HOOK_PARITY_TEST, libEnhance: !!process.env.HYGGER_LIBRARY_ENHANCEMENTS_TEST, phase2: !!process.env.HYGGER_PHASE2_TEST });
     await p.goto("http://localhost/");
     const el = (s) => p.locator(s),
       nav = (i) => el(".btn-nav").nth(i).click(),
@@ -654,6 +762,222 @@ async function run() {
     const saveSettings = () => el(".settings-save-bar button").click();
     const appFont = () => p.evaluate(() => document.documentElement.style.getPropertyValue("--app-font"));
     const computedFont = (locator) => locator.evaluate((node) => getComputedStyle(node).fontFamily);
+    if (process.env.HYGGER_PHASE2_TEST) {
+      // 1. Simulated 8-hour / 5,000-line stress benchmark + listener leak check
+      await p.setViewportSize({ width: 1120, height: 780 });
+      for (const idx of [4, 2, 5, 0, 4]) {
+        await nav(idx);
+        await p.waitForTimeout(60);
+      }
+      const pumpStart = Date.now();
+      await p.evaluate(async () => {
+        const baseMs = 1700000000000;
+        let offset = 100;
+        for (let b = 0; b < 100; b++) {
+          const batch = [];
+          for (let i = 0; i < 50; i++) {
+            const n = b * 50 + i + 1;
+            const text = `「第${n}行の台詞テスト：春の風が桜並木を揺らし、遠くでチャイムが鳴り響いている。」`;
+            offset += 140;
+            batch.push({
+              replaces_tail: false,
+              game_key: "v1",
+              file_size_bytes: offset,
+              entry: { id: offset - 140, ts: baseMs + n * 5000, session: "s-1", text },
+            });
+          }
+          window.emit("texthook://history-append", batch);
+          if (b < 20) {
+            const logBatch = [];
+            for (let j = 0; j < 25; j++) {
+              const lid = b * 25 + j + 1;
+              logBatch.push({ id: lid, ts: baseMs + lid * 1000, level: "info", source: "lunahook", message: `Hook log #${lid}` });
+            }
+            window.emit("texthook://log-append", logBatch);
+          }
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        // Pump 1-second timer / engine state ticks
+        for (let t = 1; t <= 5; t++) {
+          const now = Date.now() / 1000;
+          window.emit("engine://state", {
+            sequence: 10 + t, sampled_at: now, status_since: now - 100, clock_running: true,
+            pending_seconds: 10 + t, stats_revision: 1,
+            game: { title: "Alpha", original: "Alpha", exe: "C:\\Fixture\\Alpha.exe", vndb_id: "v1", total_seconds: 4500 },
+            status: "Reading",
+            preview: { title: "Alpha", details: "Dev | 2024", state: `Reading • Total 1h 15m ${10 + t}s`, status: "Reading", start: Math.floor(now - (10 + t)), image: "", large_image: "", small_image: "", large_text: "", small_text: "", vars: {}, vndb_id: "v1" },
+            session_seconds: 10 + t, total_seconds: 4510 + t, presence_enabled: true, record_time: true,
+            time_suppressed_finished: false, idle_seconds: 300, pinned_exe: null, last_error: "", rpc_connected: true, card_shown: true,
+          });
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      const pumpMs = Date.now() - pumpStart;
+      const bench = await p.evaluate(async () => {
+        const thPanel = document.querySelectorAll(".page-panel")[4];
+        const thNodes = thPanel.querySelectorAll("*").length;
+        const historyRows = thPanel.querySelectorAll(".th-history-row").length;
+        const docNodes = document.querySelectorAll("*").length;
+        const listenersBefore = window.__totalListeners();
+        const buttons = [...document.querySelectorAll(".btn-nav")];
+        const panels = [...document.querySelectorAll(".page-panel")];
+        const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve(performance.now())));
+        const seq = [0, 4, 2, 4, 5, 4, 0, 2, 5, 4, 0, 4];
+        const switches = [];
+        for (const tabIdx of seq) {
+          await frame();
+          const t0 = performance.now();
+          buttons[tabIdx].click();
+          await Promise.resolve();
+          const commitMs = performance.now() - t0;
+          const paintMs = (await frame()) - t0;
+          switches.push({ tab: tabIdx, active: panels[tabIdx].dataset.active, commitMs: +commitMs.toFixed(2), paintMs: +paintMs.toFixed(2) });
+        }
+        const listenersAfter = window.__totalListeners();
+        return {
+          thNodes, historyRows, docNodes, listenersBefore, listenersAfter, switches,
+          maxCommitMs: Math.max(...switches.map((s) => s.commitMs)),
+          avgCommitMs: +(switches.reduce((a, b) => a + b.commitMs, 0) / switches.length).toFixed(2),
+          maxPaintMs: Math.max(...switches.map((s) => s.paintMs)),
+          avgPaintMs: +(switches.reduce((a, b) => a + b.paintMs, 0) / switches.length).toFixed(2),
+        };
+      });
+      console.log("PHASE2_5000_BENCH:", JSON.stringify({ pumpMs, ...bench }));
+      assert.ok(bench.historyRows <= 200, "history rows must stay strictly O(1) bounded: " + bench.historyRows);
+      assert.ok(bench.thNodes < 2500, "TextHookPage DOM nodes must stay bounded: " + bench.thNodes);
+      assert.ok(bench.docNodes < 4000, "Whole-app DOM nodes must stay bounded: " + bench.docNodes);
+      assert.equal(bench.listenersAfter, bench.listenersBefore, "zero leaked Tauri event listeners");
+      assert.ok(bench.maxCommitMs < 50, "tab switch commit must stay fast after 5000 lines: " + bench.maxCommitMs);
+      assert.ok(bench.avgPaintMs < 80, "tab switch avg paint must stay fast after 5000 lines: " + bench.avgPaintMs);
+      assert.ok((await el(".th-right-tab").first().innerText()).includes("5,000"), "total count reflects full 5,000 lines");
+      assert.equal(await el(".th-load-older-btn").count(), 1, "older lines remain accessible via Load older lines");
+
+      // 2. Settings toggles for Finished-game suppression & Visual session merge (defaults OFF)
+      await nav(5);
+      await tab(0);
+      const stopFinBox = p.getByRole("checkbox", { name: "Stop counting time for Finished games", exact: true });
+      const mergeBox = p.getByRole("checkbox", { name: "Merge adjacent sessions visually", exact: true });
+      const gapInput = p.getByRole("spinbutton", { name: "Max gap (minutes)", exact: true });
+      assert.ok(!(await stopFinBox.isChecked()), "stop_counting_finished_games defaults OFF");
+      assert.ok(!(await mergeBox.isChecked()), "merge_sessions_enabled defaults OFF");
+      assert.ok(await gapInput.isDisabled(), "gap input disabled when merge is OFF");
+      assert.equal(await gapInput.inputValue(), "3");
+
+      // Verify Stats SESSIONS card when OFF shows raw count (6) without raw sub-label
+      await nav(2);
+      await el(".kpi2 .metric").filter({ hasText: "6" }).waitFor();
+      assert.equal(await el(".kpi2 .metric-sub").count(), 0);
+      await click("All Sessions…");
+      await el(".sessions-count-summary").filter({ hasText: "6 sessions" }).waitFor();
+      assert.equal(await el(".session-merge-badge").count(), 0);
+      await esc();
+
+      // Enable both settings & Save
+      await nav(5);
+      await tab(0);
+      await stopFinBox.check();
+      await mergeBox.check();
+      assert.ok(!(await gapInput.isDisabled()), "gap input enabled when merge is ON");
+      await saveSettings();
+      const savedCfg = (await calls("save_config_cmd")).at(-1).config;
+      assert.equal(savedCfg.stop_counting_finished_games, true);
+      assert.equal(savedCfg.merge_sessions_enabled, true);
+      assert.equal(savedCfg.merge_sessions_gap_minutes, 3);
+
+      // 3. Finished-game suppression hint on DetectionPage & StatusBar
+      await nav(1);
+      await p.evaluate(() => {
+        const now = Date.now() / 1000;
+        window.emit("engine://state", {
+          sequence: 99, sampled_at: now, status_since: now, clock_running: false,
+          pending_seconds: 0, stats_revision: 1,
+          game: { title: "Alpha", original: "Alpha", exe: "C:\\Fixture\\Alpha.exe", vndb_id: "v1", vndb_labels: ["Finished"], total_seconds: 4500 },
+          status: "Reading",
+          preview: { title: "Alpha", details: "Dev | 2024", state: "Reading • Total 1h 15m 00s", status: "Reading", start: null, image: "", large_image: "", small_image: "", large_text: "", small_text: "", vars: {}, vndb_id: "v1" },
+          session_seconds: 0, total_seconds: 4500, presence_enabled: true, record_time: true,
+          time_suppressed_finished: true, idle_seconds: 300, pinned_exe: null, last_error: "", rpc_connected: true, card_shown: true,
+        });
+      });
+      await el(".detection-suppressed-hint").filter({ hasText: "Finished — time not recorded" }).waitFor();
+      assert.match(await el(".status-bar").innerText(), /Finished — time not recorded/);
+
+      // 4. Visual-only session merging on Statistics KPI card & All Sessions Dialog
+      await nav(2);
+      await el(".kpi2 .metric-sub").filter({ hasText: "6 raw" }).waitFor();
+      assert.match(await el(".kpi2 .metric").innerText(), /3[\s\S]*6 raw/);
+      const kpiHeights = await el(".kpi-grid > div").evaluateAll((nodes) =>
+        nodes.map((n) => Math.round(n.getBoundingClientRect().height)),
+      );
+      assert.ok(
+        Math.abs(kpiHeights[2] - kpiHeights[0]) <= 1 && Math.abs(kpiHeights[2] - kpiHeights[1]) <= 1,
+        "SESSIONS KPI card height must match TIME READ and VISUAL NOVELS: " + JSON.stringify(kpiHeights),
+      );
+
+      await click("All Sessions…");
+      await el(".sessions-count-summary").filter({ hasText: "3 sessions (6 raw)" }).waitFor();
+      await el(".history-table tbody tr").first().waitFor();
+      assert.equal(await el(".history-table tbody tr").count(), 3);
+      // Verify 2m 47s chain has ×3 badge and constituent tooltip
+      const chainRow = el(".history-table tbody tr").filter({ hasText: "2m 47s" });
+      await chainRow.locator(".session-merge-badge").filter({ hasText: "×3" }).waitFor();
+      const tip = await chainRow.locator(".session-merge-badge").getAttribute("title");
+      assert.match(tip || "", /Merged from 3 raw sessions:/);
+      assert.match(tip || "", /2m 10s/);
+
+      // Delete the merged ×3 row -> confirms raw DB count & sends all 3 raw IDs atomically!
+      await chainRow.click();
+      await click("Delete selected");
+      await el(".modal-dialog").last().getByText(/1 merged session\(s\) \(3 raw database records\)/).waitFor();
+      await click("Delete");
+      await p.waitForTimeout(120);
+      const delIds = (await calls("stats_delete_sessions_cmd")).at(-1).ids;
+      assert.deepEqual(delIds.sort((a, b) => a - b), [101, 102, 103]);
+      await el(".sessions-count-summary").filter({ hasText: "2 sessions (3 raw)" }).waitFor();
+      await esc();
+
+      // 5. Full 4 themes × 3 locales × 2 sizes (940x640, 1120x780) zero-overflow audit
+      for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
+        await nav(5);
+        await tab(0);
+        await el("select:has(option[value=dark])").first().selectOption(theme);
+        for (const lang of Object.keys(locales)) {
+          await nav(5);
+          await tab(0);
+          await el("select:has(option[value=en])").first().selectOption(lang);
+          await p.waitForFunction(
+            (t) => document.querySelector(".btn-nav")?.textContent.includes(t),
+            locales[lang].Library || "Library",
+          );
+          for (const [width, height] of [[940, 640], [1120, 780]]) {
+            await p.setViewportSize({ width, height });
+            const label = `phase2 ${theme} ${lang} ${width}x${height}`;
+            await nav(5);
+            await check(label + " Settings");
+            const settingsOverflow = await el(".settings-page").evaluate((page) => {
+              const nodes = [page, ...page.querySelectorAll(".settings-tab-pane, .settings-scroll-body, .settings-field-group")];
+              return nodes.filter((n) => n.scrollWidth > n.clientWidth + 1).map((n) => [n.className, n.scrollWidth - n.clientWidth]);
+            });
+            assert.deepEqual(settingsOverflow, [], label + " Settings overflow");
+            await nav(1);
+            await check(label + " Detection");
+            await nav(2);
+            await check(label + " Statistics");
+            const kh = await el(".kpi-grid > div").evaluateAll((nodes) =>
+              nodes.map((n) => Math.round(n.getBoundingClientRect().height)),
+            );
+            assert.ok(Math.abs(kh[2] - kh[0]) <= 1, label + " KPI height mismatch " + JSON.stringify(kh));
+            await el(".stats-head .btn").nth(1).click(); // All Sessions…
+            await el(".sessions-count-summary").waitFor();
+            const modalOverflow = await el(".modal-dialog").last().evaluate((m) => m.scrollWidth - m.clientWidth);
+            assert.ok(modalOverflow <= 1, label + " AllSessions modal overflow " + modalOverflow);
+            await esc();
+          }
+        }
+      }
+      assert.equal(errors.length, 0, errors.join("\n"));
+      console.log("PASS Phase 2: 5000-line O(1) DOM benchmark, listener hygiene, Finished suppression, visual session merge & 4x3x2 layout audit");
+      return;
+    }
     if (process.env.HYGGER_LIBRARY_ENHANCEMENTS_TEST) {
       const rowTitles = () =>
         el(".library-table tbody tr td:first-child").allInnerTexts();

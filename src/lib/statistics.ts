@@ -38,6 +38,16 @@ export type GameStat = {
   image?: string;
 };
 export type Session = { id: number; title: string; day: string; seconds: number; start_ts: number };
+export type ConstituentSession = { id: number; day: string; start_ts: number; seconds: number };
+export type VisualSessionRow = Session & {
+  raw_ids: number[];
+  parts: ConstituentSession[];
+};
+export type MergedSessionsPage = {
+  rows: VisualSessionRow[];
+  merged_count: number;
+  raw_count: number;
+};
 export type Bar = { date: string; label: string; total: number; parts: [string, number][] };
 export type Dashboard = Range & {
   label: string;
@@ -45,6 +55,7 @@ export type Dashboard = Range & {
   monthly: boolean;
   seconds: number;
   sessions: number;
+  mergedSessions?: number;
   rows: GameStat[];
   bars: Bar[];
   palette: Map<string, string>;
@@ -109,10 +120,13 @@ export function period(key: string, today: string, first: string, custom?: Range
   return { dayFrom: add(today, key === "7d" ? -6 : key === "90d" ? -89 : -29), dayTo: today };
 }
 
-export async function readStats(range: Range) {
+export async function readStats(range: Range, mergeGapMinutes?: number) {
   const monthly = span(range) > 60;
+  const totalArgs = mergeGapMinutes && mergeGapMinutes > 0
+    ? { ...range, mergeGapMinutes }
+    : range;
   const [total, rows, parts, buckets] = await Promise.all([
-    invoke<{ seconds: number; sessions: number }>("stats_total_cmd", range),
+    invoke<{ seconds: number; sessions: number; merged_sessions?: number }>("stats_total_cmd", totalArgs),
     invoke<GameStat[]>("stats_by_game_cmd", { ...range, limit: -1 }),
     invoke<{ day: string; vn: string; seconds: number }[]>("stats_by_day_game_cmd", range),
     invoke<{ day?: string; month?: string; seconds: number }[]>(
@@ -159,6 +173,7 @@ export async function readStats(range: Range) {
     days: span(range),
     seconds: total.seconds,
     sessions: total.sessions,
+    mergedSessions: total.merged_sessions,
     rows: rows.sort((a, b) => b.seconds - a.seconds),
     bars,
   };

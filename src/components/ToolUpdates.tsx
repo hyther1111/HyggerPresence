@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import { fmtTr } from "../lib/format";
@@ -107,7 +107,7 @@ export function useToolChecks(
     return () => timers.forEach(window.clearTimeout);
   }, [check, current]);
 
-  const install = async (key: Tool) => {
+  const install = useCallback(async (key: Tool) => {
     sequence.current[key]++;
     setBusy(old => ({ ...old, [key]: "Installing…" }));
     setMessages(old => ({ ...old, [key]: "" }));
@@ -126,10 +126,14 @@ export function useToolChecks(
     } finally {
       setBusy(old => ({ ...old, [key]: "" }));
     }
-  };
+  }, []);
 
-  return { offers, pending: pendingUpdates(config, offers), config, save, info, busy,
-    messages, local, current, check, clear, refresh, install };
+  const pending = useMemo(() => pendingUpdates(config, offers), [config, offers]);
+
+  return useMemo(() => ({
+    offers, pending, config, save, info, busy,
+    messages, local, current, check, clear, refresh, install,
+  }), [offers, pending, config, save, info, busy, messages, local, current, check, clear, refresh, install]);
 }
 
 export const ToolUpdates = createContext<ReturnType<typeof useToolChecks> | null>(null);

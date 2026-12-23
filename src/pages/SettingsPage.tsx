@@ -144,6 +144,16 @@ function clampIdle(val: unknown): number {
   return Math.max(IDLE_SECONDS_MIN, Math.min(IDLE_SECONDS_MAX, Math.round(num)));
 }
 
+const MERGE_GAP_DEFAULT = 3;
+const MERGE_GAP_MIN = 1;
+const MERGE_GAP_MAX = 60;
+
+function clampMergeGap(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return MERGE_GAP_DEFAULT;
+  return Math.max(MERGE_GAP_MIN, Math.min(MERGE_GAP_MAX, Math.round(num)));
+}
+
 function buildTemplatesDraft(config: AppConfig): Record<"Reading" | "Paused" | "Idle", TemplateConfig> {
   const src = config.templates || {};
   return {
@@ -231,6 +241,15 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     config.library_title_mode === "romanized" ? "romanized" : "original",
   );
   const [idleSeconds, setIdleSeconds] = useState<number>(clampIdle(config.idle_seconds));
+  const [stopCountingFinished, setStopCountingFinished] = useState<boolean>(
+    Boolean(config.stop_counting_finished_games),
+  );
+  const [mergeSessionsEnabled, setMergeSessionsEnabled] = useState<boolean>(
+    Boolean(config.merge_sessions_enabled),
+  );
+  const [mergeSessionsGap, setMergeSessionsGap] = useState<number>(
+    clampMergeGap(config.merge_sessions_gap_minutes),
+  );
   const [backupStatus, setBackupStatus] = useState<BackupStatus | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
 
@@ -340,6 +359,9 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       setAutoFetchVndb(Boolean(cfg.auto_fetch_vndb));
       setTitleMode(cfg.library_title_mode === "romanized" ? "romanized" : "original");
       setIdleSeconds(clampIdle(cfg.idle_seconds));
+      setStopCountingFinished(Boolean(cfg.stop_counting_finished_games));
+      setMergeSessionsEnabled(Boolean(cfg.merge_sessions_enabled));
+      setMergeSessionsGap(clampMergeGap(cfg.merge_sessions_gap_minutes));
 
       setTemplates(buildTemplatesDraft(cfg));
       const p = cfg.presence || {};
@@ -431,6 +453,9 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     }
   }, [active, language, refreshStartupStatus, refreshBackupStatus]);
 
+  const trRef = useRef(tr);
+  trRef.current = tr;
+
   // Listen to updater download progress
   useEffect(() => {
     let alive = true;
@@ -443,11 +468,11 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
         if (total > 0) {
           const pct = Math.max(0, Math.min(99, Math.floor((received * 100) / total)));
           setUpdatePercent(pct);
-          setUpdateNotes(fmtTr(tr("Downloading the new version\u2026 %d%%"), pct));
+          setUpdateNotes(fmtTr(trRef.current("Downloading the new version\u2026 %d%%"), pct));
         } else {
           setUpdatePercent(-1);
           setUpdateNotes(
-            fmtTr(tr("Downloading the new version\u2026 %.1f MB"), received / (1024 * 1024)),
+            fmtTr(trRef.current("Downloading the new version\u2026 %.1f MB"), received / (1024 * 1024)),
           );
         }
       },
@@ -456,7 +481,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       alive = false;
       void unlistenP.then((u) => u()).catch(() => {});
     };
-  }, [tr]);
+  }, []);
 
   useEffect(() => () => {
     if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
@@ -967,6 +992,9 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       debug_log: debugLog,
       close_to_tray: closeToTray,
       idle_seconds: clampIdle(idleSeconds),
+      stop_counting_finished_games: stopCountingFinished,
+      merge_sessions_enabled: mergeSessionsEnabled,
+      merge_sessions_gap_minutes: clampMergeGap(mergeSessionsGap),
       auto_fetch_vndb: autoFetchVndb,
       vndb: nextVndb,
       ratings: {
@@ -1309,6 +1337,55 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                 <div className="help">
                   {tr(
                     "Marks your status as Idle after this many seconds without keyboard or mouse input (10 s to 4 h). Idle time is excluded from your session, total playtime, and statistics.",
+                  )}
+                </div>
+              </div>
+
+              <div className="settings-field-group" style={{ marginTop: 14 }}>
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    className="checkbox"
+                    checked={stopCountingFinished}
+                    onChange={(e) => setStopCountingFinished(e.target.checked)}
+                  />
+                  <span>{tr("Stop counting time for Finished games")}</span>
+                </label>
+                <div className="help">
+                  {tr(
+                    "Games marked Finished will not record playtime or sessions. Discord Rich Presence still follows the Detection Presence toggle.",
+                  )}
+                </div>
+              </div>
+
+              <div className="settings-field-group" style={{ marginTop: 14 }}>
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    className="checkbox"
+                    checked={mergeSessionsEnabled}
+                    onChange={(e) => setMergeSessionsEnabled(e.target.checked)}
+                  />
+                  <span>{tr("Merge adjacent sessions visually")}</span>
+                </label>
+                <div className="row settings-inline-number" data-disabled={!mergeSessionsEnabled ? "true" : "false"}>
+                  <span className="sub">{tr("Max gap (minutes)")}</span>
+                  <NumberInput
+                    value={mergeSessionsGap}
+                    min={MERGE_GAP_MIN}
+                    max={MERGE_GAP_MAX}
+                    step={1}
+                    suffix="m"
+                    width={110}
+                    disabled={!mergeSessionsEnabled}
+                    ariaLabel={tr("Max gap (minutes)")}
+                    onChange={(v) => setMergeSessionsGap(v)}
+                    onBlur={() => setMergeSessionsGap((v) => clampMergeGap(v))}
+                  />
+                </div>
+                <div className="help">
+                  {tr(
+                    "Visually combines back-to-back sessions of the same game separated by less than the gap (AFK gaps are never added). Actual database records and raw playtime are never modified.",
                   )}
                 </div>
               </div>

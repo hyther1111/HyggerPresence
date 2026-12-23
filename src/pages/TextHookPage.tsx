@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useI18n } from "../i18n";
@@ -9,11 +9,12 @@ import { dialogueFonts } from "../lib/fonts";
 import { fmtTr } from "../lib/format";
 import { MessageDialog } from "../components/Dialogs";
 import type {
-  EngineStateSnapshot,
   FilterKind,
+  GameEntry,
   HookAnalyticsSnapshot,
   HookHostSettings,
   HookLogEntry,
+  HookThreadInfo,
   ProgressMode,
   ReplaceRule,
   TextFilterRule,
@@ -31,7 +32,7 @@ interface TextHookPageProps {
   configuredEnabled: boolean;
   onSettings: (settings: TextHookConfig) => void;
   active: boolean;
-  engineState: EngineStateSnapshot | null;
+  activeGame: GameEntry | null;
   flash: (message: string, seconds?: number) => void;
 }
 
@@ -46,6 +47,7 @@ const CODEPAGE_PRESETS: ReadonlyArray<{ value: number; key: string }> = [
 const AUTO_COPY_LINE_CHOICES: ReadonlyArray<number> = [1, 3, 5, 10];
 const INITIAL_PAGE_LIMIT = 150;
 const OLDER_PAGE_LIMIT = 100;
+const MAX_LIVE_HISTORY_ENTRIES = 200;
 
 const DEFAULT_HOST_SETTINGS: HookHostSettings = {
   codepage: 932,
@@ -189,10 +191,23 @@ function formatRemainingDuration(seconds: number): string {
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
+const LINE_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+const SESSION_DATE_FMT = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
 function formatLineTime(ms: number): string {
   try {
-    const d = new Date(ms);
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    return LINE_TIME_FMT.format(ms);
   } catch {
     return "";
   }
@@ -200,14 +215,7 @@ function formatLineTime(ms: number): string {
 
 function formatSessionDate(ms: number): string {
   try {
-    const d = new Date(ms);
-    return d.toLocaleString([], {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    return SESSION_DATE_FMT.format(ms);
   } catch {
     return "";
   }
@@ -220,16 +228,175 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function appendHistory(entries: TextHookHistoryEntry[], batch: TextHookHistoryAppendEvent[]) {
-  const next = entries.slice();
-  for (const { entry } of batch) {
+function appendHistoryBounded(
+  entries: TextHookHistoryEntry[],
+  batch: TextHookHistoryAppendEvent[],
+): { entries: TextHookHistoryEntry[]; trimmed: boolean; nextBeforeOffset: number } {
+  const startIdx =
+    batch.length > MAX_LIVE_HISTORY_ENTRIES ? batch.length - MAX_LIVE_HISTORY_ENTRIES : 0;
+  const next = startIdx > 0 ? [] : entries.slice();
+  for (let i = startIdx; i < batch.length; i++) {
+    const { entry } = batch[i];
     if (next.length && next[next.length - 1].id === entry.id) next.pop();
     next.push(entry);
   }
-  return next;
+  if (next.length > MAX_LIVE_HISTORY_ENTRIES) {
+    const sliced = next.slice(next.length - MAX_LIVE_HISTORY_ENTRIES);
+    return {
+      entries: sliced,
+      trimmed: true,
+      nextBeforeOffset: sliced[0]?.id ?? 0,
+    };
+  }
+  return {
+    entries: next,
+    trimmed: startIdx > 0,
+    nextBeforeOffset: next[0]?.id ?? 0,
+  };
 }
 
-export function TextHookPage({ openUpdates, active, engineState, flash, autoFont, configuredEnabled, onSettings }: TextHookPageProps) {
+interface HistoryBufferState {
+  entries: TextHookHistoryEntry[];
+  hasMore: boolean;
+  nextBeforeOffset: number;
+  totalLines: number;
+  totalExact: boolean;
+  fileBytes: number;
+  detachedTail: boolean;
+  unreadBelow: number;
+}
+
+const EMPTY_HISTORY_BUFFER: HistoryBufferState = {
+  entries: [],
+  hasMore: false,
+  nextBeforeOffset: 0,
+  totalLines: 0,
+  totalExact: true,
+  fileBytes: 0,
+  detachedTail: false,
+  unreadBelow: 0,
+};
+
+const HistoryRow = memo(function HistoryRow({
+  entry,
+  showDivider,
+  isLatest,
+  copyLabel,
+  onCopy,
+}: {
+  entry: TextHookHistoryEntry;
+  showDivider: boolean;
+  isLatest: boolean;
+  copyLabel: string;
+  onCopy: (text: string) => void;
+}) {
+  return (
+    <Fragment>
+      {showDivider && (
+        <div className="th-session-divider">
+          <span>{formatSessionDate(entry.ts)}</span>
+        </div>
+      )}
+      <div className="th-history-row" data-latest={isLatest ? "true" : "false"}>
+        <div className="th-history-text selectable-text">{entry.text}</div>
+        <div className="th-history-row-meta">
+          <span className="th-history-time">{formatLineTime(entry.ts)}</span>
+          <button
+            type="button"
+            className="btn th-copy-line-btn"
+            onClick={() => onCopy(entry.text)}
+          >
+            {copyLabel}
+          </button>
+        </div>
+      </div>
+    </Fragment>
+  );
+});
+
+const LogRow = memo(function LogRow({ entry }: { entry: HookLogEntry }) {
+  return (
+    <div className="th-log-row">
+      <span className="th-log-time">{formatLineTime(entry.ts)}</span>
+      <span className="th-log-level" data-level={entry.level}>
+        {entry.level}
+      </span>
+      <span className="th-log-source">[{entry.source}]</span>
+      <span className="th-log-msg selectable-text">{entry.message}</span>
+    </div>
+  );
+});
+
+const ThreadRow = memo(function ThreadRow({
+  thread,
+  selected,
+  sharedCodeCount,
+  embedLabel,
+  selectSameLabel,
+  waitingLabel,
+  onToggle,
+  onSelectSame,
+}: {
+  thread: HookThreadInfo;
+  selected: boolean;
+  sharedCodeCount: number;
+  embedLabel: string;
+  selectSameLabel: string;
+  waitingLabel: string;
+  onToggle: (threadId: string, selected?: boolean) => void;
+  onSelectSame: (hookCode: string, hookName: string) => void;
+}) {
+  // ThreadKey IDs preserve all 64 bits across the JSON number boundary.
+  const [, , ctx, ctx2] = thread.id.split(":");
+  const ctxHex = (ctx ?? (thread.ctx ?? 0).toString(16)).toUpperCase();
+  const ctx2Hex = (ctx2 ?? (thread.ctx2 ?? 0).toString(16)).toUpperCase();
+  const showCtx = thread.ctx !== 0 || sharedCodeCount > 1;
+  const showCtx2 = thread.ctx2 !== 0;
+  const isEmbed = Boolean(thread.is_embed || thread.hook_code?.startsWith("E"));
+
+  return (
+    <div
+      role="listitem"
+      className="th-thread-row"
+      data-selected={selected ? "true" : "false"}
+      onClick={() => onToggle(thread.id)}
+    >
+      <div className="th-thread-meta">
+        <input
+          type="checkbox"
+          className="th-thread-checkbox"
+          checked={selected}
+          aria-label={`${thread.hook_name || "Hook"} ${thread.hook_code} ctx 0x${ctxHex}`}
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => onToggle(thread.id, e.target.checked)}
+        />
+        <span className="th-thread-name">{thread.hook_name || "Hook"}</span>
+        <span className="th-thread-code">{thread.hook_code}</span>
+        {showCtx && <span className="th-ctx-badge">ctx 0x{ctxHex}</span>}
+        {showCtx2 && <span className="th-ctx-badge">ctx2 0x{ctx2Hex}</span>}
+        {isEmbed && <span className="th-embed-badge">{embedLabel}</span>}
+        {thread.hook_code && (
+          <button
+            type="button"
+            className="th-select-same-btn"
+            title={selectSameLabel}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectSame(thread.hook_code, thread.hook_name);
+            }}
+          >
+            {selectSameLabel}
+          </button>
+        )}
+      </div>
+      <div className="th-thread-preview selectable-text">
+        {thread.last_text || waitingLabel}
+      </div>
+    </div>
+  );
+});
+
+export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont, configuredEnabled, onSettings }: TextHookPageProps) {
   const { tr } = useI18n();
 
   const { pending, clear, local } = useToolUpdates();
@@ -240,6 +407,8 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
   const [historyTotalLines, setHistoryTotalLines] = useState<number>(0);
   const [historyTotalExact, setHistoryTotalExact] = useState<boolean>(true);
   const [historyFileBytes, setHistoryFileBytes] = useState<number>(0);
+  const [detachedTail, setDetachedTail] = useState<boolean>(false);
+  const [unreadBelowCount, setUnreadBelowCount] = useState<number>(0);
   const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
 
   const [progress, setProgress] = useState<TextHookInstallProgress | null>(null);
@@ -262,6 +431,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
 
   const [rightTab, setRightTab] = useState<"history" | "log">("history");
   const [logs, setLogs] = useState<HookLogEntry[]>([]);
+  const [logCount, setLogCount] = useState<number>(0);
   const [analyticsOverride, setAnalyticsOverride] = useState<HookAnalyticsSnapshot | null>(null);
   const [jitenBusy, setJitenBusy] = useState<boolean>(false);
   const [cnRatioDraft, setCnRatioDraft] = useState<string>("0.50");
@@ -274,6 +444,21 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
   const stickToBottomRef = useRef<boolean>(true);
   const logStickToBottomRef = useRef<boolean>(true);
   const effectiveGameKeyRef = useRef<string>("");
+  const activeRef = useRef<boolean>(active);
+  activeRef.current = active;
+  const rightTabRef = useRef<"history" | "log">(rightTab);
+  rightTabRef.current = rightTab;
+  const hasHydratedSnapRef = useRef<boolean>(false);
+  const pendingSnapRef = useRef<TextHookSnapshot | null>(null);
+  const pendingAnalyticsRef = useRef<HookAnalyticsSnapshot | null>(null);
+  const snapDirtyRef = useRef<boolean>(false);
+  const lastAppliedHotkeyRef = useRef<string>(DEFAULT_SETTINGS.pause_hotkey);
+  const historyBufferRef = useRef<HistoryBufferState>({ ...EMPTY_HISTORY_BUFFER });
+  const historyDirtyRef = useRef<boolean>(false);
+  const logsBufferRef = useRef<HookLogEntry[]>([]);
+  const logsDirtyRef = useRef<boolean>(false);
+  const historyScrollRafRef = useRef<number>(0);
+  const logScrollRafRef = useRef<number>(0);
   const stateRevision = useRef(0);
   const historyRead = useRef<{
     gameKey: string;
@@ -281,7 +466,68 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
     loadedBytes: number;
   } | null>(null);
 
-  const activeGame = engineState?.game ?? null;
+  const scheduleHistoryScrollToBottom = useCallback(() => {
+    if (!activeRef.current) return;
+    if (historyScrollRafRef.current) cancelAnimationFrame(historyScrollRafRef.current);
+    historyScrollRafRef.current = requestAnimationFrame(() => {
+      historyScrollRafRef.current = 0;
+      if (activeRef.current && stickToBottomRef.current) {
+        historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      }
+    });
+  }, []);
+
+  const scheduleLogScrollToBottom = useCallback(() => {
+    if (!activeRef.current || rightTabRef.current !== "log") return;
+    if (logScrollRafRef.current) cancelAnimationFrame(logScrollRafRef.current);
+    logScrollRafRef.current = requestAnimationFrame(() => {
+      logScrollRafRef.current = 0;
+      if (activeRef.current && rightTabRef.current === "log" && logStickToBottomRef.current) {
+        logEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      }
+    });
+  }, []);
+
+  useEffect(() => () => {
+    if (historyScrollRafRef.current) cancelAnimationFrame(historyScrollRafRef.current);
+    if (logScrollRafRef.current) cancelAnimationFrame(logScrollRafRef.current);
+  }, []);
+
+  const commitHistoryBuffer = useCallback((buf: HistoryBufferState) => {
+    historyBufferRef.current = buf;
+    historyDirtyRef.current = false;
+    setHistory(buf.entries);
+    setHistoryHasMore(buf.hasMore);
+    setNextBeforeOffset(buf.nextBeforeOffset);
+    setHistoryTotalLines(buf.totalLines);
+    setHistoryTotalExact(buf.totalExact);
+    setHistoryFileBytes(buf.fileBytes);
+    setDetachedTail(buf.detachedTail);
+    setUnreadBelowCount(buf.unreadBelow);
+  }, []);
+
+  const commitSnap = useCallback((nextSnap: TextHookSnapshot, overrideAnalytics?: HookAnalyticsSnapshot | null) => {
+    pendingSnapRef.current = nextSnap;
+    hasHydratedSnapRef.current = true;
+    snapDirtyRef.current = false;
+    setSnap(nextSnap);
+    if (!nextSnap.installing) setProgress(null);
+    const chosenAnalytics = overrideAnalytics !== undefined ? overrideAnalytics : nextSnap.analytics;
+    if (
+      chosenAnalytics &&
+      (!effectiveGameKeyRef.current ||
+        chosenAnalytics.game_key === effectiveGameKeyRef.current)
+    ) {
+      pendingAnalyticsRef.current = chosenAnalytics;
+      setAnalyticsOverride(chosenAnalytics);
+    }
+    const nextHotkey = nextSnap.settings.pause_hotkey || "";
+    if (nextHotkey !== lastAppliedHotkeyRef.current) {
+      lastAppliedHotkeyRef.current = nextHotkey;
+      setHotkeyDraft(nextHotkey);
+    }
+  }, []);
+
   const activeGameTitle =
     activeGame?.original || activeGame?.title || activeGame?.exe || "";
   const engineKey = readingKey(activeGame);
@@ -304,12 +550,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
     const read = { gameKey, pending, loadedBytes: 0 };
     historyRead.current = gameKey ? read : null;
     if (!gameKey) {
-      setHistory([]);
-      setHistoryHasMore(false);
-      setNextBeforeOffset(0);
-      setHistoryTotalLines(0);
-      setHistoryTotalExact(true);
-      setHistoryFileBytes(0);
+      commitHistoryBuffer({ ...EMPTY_HISTORY_BUFFER });
       return;
     }
     try {
@@ -323,26 +564,40 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
       // page may already include some or all of the events received mid-read.
       read.loadedBytes = page.file_size_bytes || 0;
       const newer = pending.filter(item => item.file_size_bytes > read.loadedBytes);
-      setHistory(appendHistory(page.entries || [], newer));
-      setHistoryHasMore(Boolean(page.has_more));
-      setNextBeforeOffset(page.next_before_offset || 0);
-      setHistoryTotalLines((page.total_lines || 0) + newer.filter(item => !item.replaces_tail).length);
-      setHistoryTotalExact(Boolean(page.total_lines_exact));
-      setHistoryFileBytes(newer[newer.length - 1]?.file_size_bytes ?? read.loadedBytes);
+      const merged = appendHistoryBounded(page.entries || [], newer);
+      const hasMore = Boolean(page.has_more) || merged.trimmed;
+      const nextOffset = merged.trimmed
+        ? merged.nextBeforeOffset
+        : page.next_before_offset || 0;
+      const nextBuf: HistoryBufferState = {
+        entries: merged.entries,
+        hasMore,
+        nextBeforeOffset: nextOffset,
+        totalLines: (page.total_lines || 0) + newer.filter(item => !item.replaces_tail).length,
+        totalExact: Boolean(page.total_lines_exact),
+        fileBytes: newer[newer.length - 1]?.file_size_bytes ?? read.loadedBytes,
+        detachedTail: false,
+        unreadBelow: 0,
+      };
       stickToBottomRef.current = true;
-      requestAnimationFrame(() => {
-        historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-      });
+      if (activeRef.current) {
+        commitHistoryBuffer(nextBuf);
+        scheduleHistoryScrollToBottom();
+      } else {
+        historyBufferRef.current = nextBuf;
+        historyDirtyRef.current = true;
+      }
     } catch {
       // Non-Tauri preview fallback
     } finally {
       if (historyRead.current === read) historyRead.current.pending = null;
     }
-  }, []);
+  }, [commitHistoryBuffer, scheduleHistoryScrollToBottom]);
 
   const loadAnalyticsForGame = useCallback(async (gameKey: string, codepageHint?: number) => {
     const id = ++requestId.current;
     if (!gameKey) {
+      pendingAnalyticsRef.current = null;
       setAnalyticsOverride(null);
       return;
     }
@@ -352,6 +607,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         codepageHint: codepageHint ?? null,
       });
       if (id === requestId.current && effectiveGameKeyRef.current === gameKey && a?.game_key === gameKey) {
+        pendingAnalyticsRef.current = a;
         setAnalyticsOverride(a);
       }
     } catch {
@@ -365,10 +621,26 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         invoke<TextHookSnapshot>("texthook_state_cmd"),
         invoke<HookLogEntry[]>("texthook_logs_cmd").catch(() => [] as HookLogEntry[]),
       ]);
-      if (s) setSnap(current => current ?? s);
-      setLogs(initialLogs || []);
-      if (s?.settings) {
-        setHotkeyDraft(s.settings.pause_hotkey || "");
+      if (s) {
+        if (!hasHydratedSnapRef.current) {
+          hasHydratedSnapRef.current = true;
+          pendingSnapRef.current = s;
+          setSnap(current => current ?? s);
+          if (s.settings) {
+            const hk = s.settings.pause_hotkey || "";
+            lastAppliedHotkeyRef.current = hk;
+            setHotkeyDraft(hk);
+          }
+        }
+      }
+      const boundedLogs = (initialLogs || []).slice(-MAX_LOG_ITEMS);
+      logsBufferRef.current = boundedLogs;
+      setLogCount(boundedLogs.length);
+      if (activeRef.current && rightTabRef.current === "log") {
+        setLogs(boundedLogs);
+        logsDirtyRef.current = false;
+      } else {
+        logsDirtyRef.current = true;
       }
     } catch {
       // Non-Tauri preview fallback
@@ -379,16 +651,47 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
     if (!snap && (configuredEnabled || active)) void loadInitial();
   }, [active, configuredEnabled, snap, loadInitial]);
 
+  // Flush any buffered live updates once when returning to the Text Hook tab.
+  useLayoutEffect(() => {
+    if (!active) return;
+    if (snapDirtyRef.current && pendingSnapRef.current) {
+      commitSnap(pendingSnapRef.current, pendingAnalyticsRef.current ?? pendingSnapRef.current.analytics);
+    }
+    if (historyDirtyRef.current) {
+      commitHistoryBuffer(historyBufferRef.current);
+      if (stickToBottomRef.current && !historyBufferRef.current.detachedTail) {
+        scheduleHistoryScrollToBottom();
+      }
+    }
+    if (logsDirtyRef.current) {
+      setLogCount(logsBufferRef.current.length);
+      if (rightTab === "log") {
+        setLogs(logsBufferRef.current.slice());
+        logsDirtyRef.current = false;
+        scheduleLogScrollToBottom();
+      }
+    }
+  }, [active, rightTab, commitSnap, commitHistoryBuffer, scheduleHistoryScrollToBottom, scheduleLogScrollToBottom]);
+
+  // Sync logs when switching to the Hook Log sub-tab while active.
+  useEffect(() => {
+    if (active && rightTab === "log" && logsDirtyRef.current) {
+      setLogs(logsBufferRef.current.slice());
+      logsDirtyRef.current = false;
+      scheduleLogScrollToBottom();
+    }
+  }, [active, rightTab, scheduleLogScrollToBottom]);
+
   // When Text Hook is disabled its event listeners sleep off-page.
   useEffect(() => {
     if (!active || !local.lunahook) return;
     let current = true;
     const revision = stateRevision.current;
     void invoke<TextHookSnapshot>("texthook_state_cmd").then(s => {
-      if (current && s && revision === stateRevision.current) setSnap(s);
+      if (current && s && revision === stateRevision.current) commitSnap(s);
     }).catch(() => {});
     return () => { current = false; };
-  }, [active, local.lunahook]);
+  }, [active, local.lunahook, commitSnap]);
 
   useEffect(() => {
     if (!listenForHook) return;
@@ -397,18 +700,23 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
     const listeners = [
       listen<TextHookSnapshot>("texthook://state", (event) => {
         if (!alive || !event.payload) return;
+        const payload = event.payload;
         stateRevision.current++;
-        setSnap(event.payload);
-        if (!event.payload.installing) setProgress(null);
-        onSettings(event.payload.settings);
+        onSettings(payload.settings);
+        publishReading(payload.settings.enabled ? payload.analytics : null);
+        pendingSnapRef.current = payload;
         if (
-          event.payload.analytics &&
+          payload.analytics &&
           (!effectiveGameKeyRef.current ||
-            event.payload.analytics.game_key === effectiveGameKeyRef.current)
+            payload.analytics.game_key === effectiveGameKeyRef.current)
         ) {
-          setAnalyticsOverride(event.payload.analytics);
+          pendingAnalyticsRef.current = payload.analytics;
         }
-        setHotkeyDraft(event.payload.settings.pause_hotkey || "");
+        if (activeRef.current || !hasHydratedSnapRef.current) {
+          commitSnap(payload);
+        } else {
+          snapDirtyRef.current = true;
+        }
       }),
       listen<TextHookHistoryAppendEvent[]>("texthook://history-append", (event) => {
         if (!alive || !event.payload) return;
@@ -420,29 +728,76 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         if (read?.gameKey === effectiveGameKeyRef.current && read.pending) {
           for (const item of batch) read.pending.push(item);
         }
-        setHistory(prev => appendHistory(prev, batch));
-        setHistoryTotalLines((n) => n + batch.filter((item) => !item.replaces_tail).length);
-        setHistoryFileBytes(batch[batch.length - 1].file_size_bytes || 0);
-        if (stickToBottomRef.current) {
-          requestAnimationFrame(() => {
-            historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-          });
+        const cur = historyBufferRef.current;
+        const addedLines = batch.filter((item) => !item.replaces_tail).length;
+        const latestBytes = batch[batch.length - 1].file_size_bytes || cur.fileBytes;
+        let nextBuf: HistoryBufferState;
+        if (stickToBottomRef.current && !cur.detachedTail) {
+          const merged = appendHistoryBounded(cur.entries, batch);
+          nextBuf = {
+            ...cur,
+            entries: merged.entries,
+            hasMore: cur.hasMore || merged.trimmed,
+            nextBeforeOffset: merged.trimmed ? merged.nextBeforeOffset : cur.nextBeforeOffset,
+            totalLines: cur.totalLines + addedLines,
+            fileBytes: latestBytes,
+            detachedTail: false,
+            unreadBelow: 0,
+          };
+        } else {
+          let nextEntries = cur.entries;
+          if (
+            !cur.detachedTail &&
+            cur.unreadBelow === 0 &&
+            batch.length === 1 &&
+            batch[0].replaces_tail &&
+            cur.entries.length > 0 &&
+            cur.entries[cur.entries.length - 1].id === batch[0].entry.id
+          ) {
+            nextEntries = cur.entries.slice();
+            nextEntries[nextEntries.length - 1] = batch[0].entry;
+          }
+          nextBuf = {
+            ...cur,
+            entries: nextEntries,
+            totalLines: cur.totalLines + addedLines,
+            fileBytes: latestBytes,
+            unreadBelow: cur.unreadBelow + addedLines,
+          };
+        }
+        if (activeRef.current) {
+          commitHistoryBuffer(nextBuf);
+          if (stickToBottomRef.current && !nextBuf.detachedTail) {
+            scheduleHistoryScrollToBottom();
+          }
+        } else {
+          historyBufferRef.current = nextBuf;
+          historyDirtyRef.current = true;
         }
       }),
       listen<HookLogEntry[]>("texthook://log-append", (event) => {
         if (!alive || !event.payload) return;
         const batch = Array.isArray(event.payload) ? event.payload : [event.payload];
-        setLogs((prev) => {
-          const next = prev.slice();
-          for (const entry of batch) {
-            if (!next.length || next[next.length - 1].id !== entry.id) next.push(entry);
+        const buf = logsBufferRef.current;
+        for (const entry of batch) {
+          if (!buf.length || buf[buf.length - 1].id !== entry.id) buf.push(entry);
+        }
+        if (buf.length > MAX_LOG_ITEMS) {
+          buf.splice(0, buf.length - MAX_LOG_ITEMS);
+        }
+        if (activeRef.current) {
+          setLogCount(buf.length);
+          if (rightTabRef.current === "log") {
+            setLogs(buf.slice());
+            logsDirtyRef.current = false;
+            if (logStickToBottomRef.current) {
+              scheduleLogScrollToBottom();
+            }
+          } else {
+            logsDirtyRef.current = true;
           }
-          return next.slice(-MAX_LOG_ITEMS);
-        });
-        if (logStickToBottomRef.current) {
-          requestAnimationFrame(() => {
-            logEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-          });
+        } else {
+          logsDirtyRef.current = true;
         }
       }),
       listen<TextHookInstallProgress>("texthook://install-progress", (event) => {
@@ -457,7 +812,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         void p.then((un) => un()).catch(() => {});
       }
     };
-  }, [listenForHook, onSettings]);
+  }, [listenForHook, onSettings, commitSnap, commitHistoryBuffer, scheduleHistoryScrollToBottom, scheduleLogScrollToBottom]);
 
   // Reload the latest 150 lines & analytics immediately whenever the active/selected game changes.
   useEffect(() => {
@@ -474,12 +829,12 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
   // Keep the latest dialogue line / log entry visible when switching back to the Text Hook tab.
   useEffect(() => {
     if (!active) return;
-    if (rightTab === "history" && history.length > 0 && stickToBottomRef.current) {
-      historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    if (rightTab === "history" && history.length > 0 && stickToBottomRef.current && !detachedTail) {
+      scheduleHistoryScrollToBottom();
     } else if (rightTab === "log" && logs.length > 0 && logStickToBottomRef.current) {
-      logEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      scheduleLogScrollToBottom();
     }
-  }, [active, rightTab, history.length, logs.length]);
+  }, [active, rightTab, history.length, logs.length, detachedTail, scheduleHistoryScrollToBottom, scheduleLogScrollToBottom]);
 
   const handleLoadOlder = useCallback(async () => {
     if (loadingOlder || !historyHasMore || !effectiveGameKey || nextBeforeOffset <= 0) {
@@ -496,19 +851,29 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         beforeByteOffset: nextBeforeOffset,
         limit: OLDER_PAGE_LIMIT,
       });
-      setHistory((prev) => {
-        const existingIds = new Set(prev.map((e) => e.id));
-        const older = (page.entries || []).filter((e) => !existingIds.has(e.id));
-        return [...older, ...prev];
-      });
-      setHistoryHasMore(Boolean(page.has_more));
-      setNextBeforeOffset(page.next_before_offset || 0);
-      setHistoryFileBytes(page.file_size_bytes || 0);
+      const cur = historyBufferRef.current;
+      const existingIds = new Set(cur.entries.map((e) => e.id));
+      const older = (page.entries || []).filter((e) => !existingIds.has(e.id));
+      let combined = [...older, ...cur.entries];
+      let droppedBottom = false;
+      if (combined.length > MAX_LIVE_HISTORY_ENTRIES) {
+        combined = combined.slice(0, MAX_LIVE_HISTORY_ENTRIES);
+        droppedBottom = true;
+      }
+      const nextBuf: HistoryBufferState = {
+        ...cur,
+        entries: combined,
+        hasMore: Boolean(page.has_more),
+        nextBeforeOffset: page.next_before_offset || 0,
+        fileBytes: page.file_size_bytes || cur.fileBytes,
+        detachedTail: cur.detachedTail || droppedBottom,
+      };
       stickToBottomRef.current = false;
+      commitHistoryBuffer(nextBuf);
       requestAnimationFrame(() => {
         if (listEl) {
           const delta = listEl.scrollHeight - prevScrollHeight;
-          listEl.scrollTop = prevScrollTop + delta;
+          listEl.scrollTop = Math.max(0, prevScrollTop + delta);
         }
       });
     } catch (err) {
@@ -516,7 +881,12 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
     } finally {
       setLoadingOlder(false);
     }
-  }, [loadingOlder, historyHasMore, effectiveGameKey, nextBeforeOffset, flash]);
+  }, [loadingOlder, historyHasMore, effectiveGameKey, nextBeforeOffset, flash, commitHistoryBuffer]);
+
+  const handleJumpToLatest = useCallback(() => {
+    stickToBottomRef.current = true;
+    void loadHistoryTail(effectiveGameKey);
+  }, [effectiveGameKey, loadHistoryTail]);
 
   const handleHistoryScroll = useCallback(() => {
     const el = historyListRef.current;
@@ -1059,17 +1429,13 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
         gameKey: effectiveGameKey || null,
       });
       historyRead.current = null;
-      setHistory([]);
-      setHistoryHasMore(false);
-      setNextBeforeOffset(0);
-      setHistoryTotalLines(0);
-      setHistoryTotalExact(true);
-      setHistoryFileBytes(0);
+      stickToBottomRef.current = true;
+      commitHistoryBuffer({ ...EMPTY_HISTORY_BUFFER });
       flash(tr("Dialogue history cleared"), 2.0);
     } catch (err) {
       flash(String(err), 2.5);
     }
-  }, [effectiveGameKey, flash, tr]);
+  }, [effectiveGameKey, flash, tr, commitHistoryBuffer]);
 
   const handleExportHistory = useCallback(async () => {
     try {
@@ -1187,8 +1553,9 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
   );
 
   const handleCopyLog = useCallback(async () => {
-    if (logs.length === 0) return;
-    const formatted = logs
+    const currentLogs = logsBufferRef.current;
+    if (currentLogs.length === 0) return;
+    const formatted = currentLogs
       .map(
         (e) =>
           `[${formatLineTime(e.ts)}] [${e.level.toUpperCase()}] [${e.source}] ${e.message}`,
@@ -1200,12 +1567,15 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
     } catch (err) {
       flash(String(err), 2.5);
     }
-  }, [logs, flash, tr]);
+  }, [flash, tr]);
 
   const handleClearLog = useCallback(async () => {
     try {
       await invoke("texthook_clear_logs_cmd");
+      logsBufferRef.current = [];
+      logsDirtyRef.current = false;
       setLogs([]);
+      setLogCount(0);
       flash(tr("Hook log cleared"), 1.8);
     } catch (err) {
       flash(String(err), 2.5);
@@ -1709,66 +2079,19 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
                 </div>
               ) : (
                 <div className="th-thread-list" role="list">
-                  {snap.threads.map((t) => {
-                    const selected = selectedThreadIdSet.has(t.id);
-                    const sharedCodeCount = hookCodeCounts.get(t.hook_code) ?? 0;
-                    // ThreadKey IDs preserve all 64 bits across the JSON number boundary.
-                    const [, , ctx, ctx2] = t.id.split(":");
-                    const ctxHex = (ctx ?? (t.ctx ?? 0).toString(16)).toUpperCase();
-                    const ctx2Hex = (ctx2 ?? (t.ctx2 ?? 0).toString(16)).toUpperCase();
-                    const showCtx = t.ctx !== 0 || sharedCodeCount > 1;
-                    const showCtx2 = t.ctx2 !== 0;
-                    const isEmbed = Boolean(t.is_embed || t.hook_code?.startsWith("E"));
-                    return (
-                      <div
-                        key={t.id}
-                        role="listitem"
-                        className="th-thread-row"
-                        data-selected={selected ? "true" : "false"}
-                        onClick={() => void handleToggleThread(t.id)}
-                      >
-                        <div className="th-thread-meta">
-                          <input
-                            type="checkbox"
-                            className="th-thread-checkbox"
-                            checked={selected}
-                            aria-label={`${t.hook_name || "Hook"} ${t.hook_code} ctx 0x${ctxHex}`}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => void handleToggleThread(t.id, e.target.checked)}
-                          />
-                          <span className="th-thread-name">{t.hook_name || "Hook"}</span>
-                          <span className="th-thread-code">{t.hook_code}</span>
-                          {showCtx && (
-                            <span className="th-ctx-badge">
-                              ctx 0x{ctxHex}
-                            </span>
-                          )}
-                          {showCtx2 && (
-                            <span className="th-ctx-badge">
-                              ctx2 0x{ctx2Hex}
-                            </span>
-                          )}
-                          {isEmbed && <span className="th-embed-badge">{tr("Embed")}</span>}
-                          {t.hook_code && (
-                            <button
-                              type="button"
-                              className="th-select-same-btn"
-                              title={tr("Select all with same hookcode")}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleSelectAllHookCode(t.hook_code, t.hook_name);
-                              }}
-                            >
-                              {tr("Select all with same hookcode")}
-                            </button>
-                          )}
-                        </div>
-                        <div className="th-thread-preview selectable-text">
-                          {t.last_text || tr("(waiting for text…)")}
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {snap.threads.map((t) => (
+                    <ThreadRow
+                      key={t.id}
+                      thread={t}
+                      selected={selectedThreadIdSet.has(t.id)}
+                      sharedCodeCount={hookCodeCounts.get(t.hook_code) ?? 0}
+                      embedLabel={tr("Embed")}
+                      selectSameLabel={tr("Select all with same hookcode")}
+                      waitingLabel={tr("(waiting for text…)")}
+                      onToggle={handleToggleThread}
+                      onSelectSame={handleSelectAllHookCode}
+                    />
+                  ))}
                 </div>
               )}
 
@@ -2487,7 +2810,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
                     onClick={() => setRightTab("log")}
                   >
                     <span>{tr("Hook Log")}</span>
-                    <span className="th-count-pill">{logs.length}</span>
+                    <span className="th-count-pill">{logCount}</span>
                   </button>
                 </div>
 
@@ -2562,31 +2885,29 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
                         const prevSession = idx > 0 ? history[idx - 1].session : null;
                         const showDivider = idx === 0 || entry.session !== prevSession;
                         return (
-                          <Fragment key={entry.id}>
-                            {showDivider && (
-                              <div className="th-session-divider">
-                                <span>{formatSessionDate(entry.ts)}</span>
-                              </div>
-                            )}
-                            <div
-                              className="th-history-row"
-                              data-latest={idx === history.length - 1 ? "true" : "false"}
-                            >
-                              <div className="th-history-text selectable-text">{entry.text}</div>
-                              <div className="th-history-row-meta">
-                                <span className="th-history-time">{formatLineTime(entry.ts)}</span>
-                                <button
-                                  type="button"
-                                  className="btn th-copy-line-btn"
-                                  onClick={() => void handleCopyText(entry.text)}
-                                >
-                                  {tr("Copy")}
-                                </button>
-                              </div>
-                            </div>
-                          </Fragment>
+                          <HistoryRow
+                            key={entry.id}
+                            entry={entry}
+                            showDivider={showDivider}
+                            isLatest={!detachedTail && idx === history.length - 1}
+                            copyLabel={tr("Copy")}
+                            onCopy={handleCopyText}
+                          />
                         );
                       })}
+                      {(detachedTail || unreadBelowCount > 0) && (
+                        <div className="th-jump-latest-wrap">
+                          <button
+                            type="button"
+                            className="btn th-jump-latest-btn"
+                            onClick={handleJumpToLatest}
+                          >
+                            {unreadBelowCount > 0
+                              ? fmtTr(tr("Jump to latest (%d new)"), unreadBelowCount)
+                              : tr("Jump to latest")}
+                          </button>
+                        </div>
+                      )}
                       <div ref={historyEndRef} />
                     </div>
                   )}
@@ -2652,14 +2973,7 @@ export function TextHookPage({ openUpdates, active, engineState, flash, autoFont
                       onScroll={handleLogScroll}
                     >
                       {logs.map((entry) => (
-                        <div key={entry.id} className="th-log-row">
-                          <span className="th-log-time">{formatLineTime(entry.ts)}</span>
-                          <span className="th-log-level" data-level={entry.level}>
-                            {entry.level}
-                          </span>
-                          <span className="th-log-source">[{entry.source}]</span>
-                          <span className="th-log-msg selectable-text">{entry.message}</span>
-                        </div>
+                        <LogRow key={entry.id} entry={entry} />
                       ))}
                       <div ref={logEndRef} />
                     </div>

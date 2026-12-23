@@ -1305,5 +1305,17 @@
   "Estimated speed (full script ÷ playtime)": "預估閱讀速度（全文字數 ÷ 遊玩時間）",
   "Show the game file in Explorer": "在檔案總管中顯示遊戲檔案",
   "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?": "此遊戲只連結了資料夾。\n\n要開啟遊戲詳情選擇遊戲檔案（.exe、.lnk、.bat）嗎？",
-  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "尚未連結遊戲檔案。\n\n要開啟編輯器選擇檔案（.exe、.lnk、.bat）嗎？"
+  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "尚未連結遊戲檔案。\n\n要開啟編輯器選擇檔案（.exe、.lnk、.bat）嗎？",
+  "Jump to latest": "跳至最新",
+  "Jump to latest (%d new)": "跳至最新（%d 筆新內容）",
+  "Finished — time not recorded": "已完成 — 不記錄時間",
+  "Stop counting time for Finished games": "已完成的遊戲停止計算遊玩時間",
+  "Games marked Finished will not record playtime or sessions. Discord Rich Presence still follows the Detection Presence toggle.": "標記為「已完成」的遊戲將不會記錄遊玩時間或閱讀紀錄。Discord 動態狀態仍會依偵測頁面的狀態開關運作。",
+  "Merge adjacent sessions visually": "視覺合併相鄰閱讀紀錄",
+  "Max gap (minutes)": "最大間隔（分鐘）",
+  "Visually combines back-to-back sessions of the same game separated by less than the gap (AFK gaps are never added). Actual database records and raw playtime are never modified.": "將同一作品間隔小於設定值的連續閱讀紀錄在畫面上合併顯示（不會計入閒置間隔）。實際資料庫紀錄與原始遊玩時間絕不會被修改。",
+  "%d raw": "原始 %d 筆",
+  "%d sessions (%d raw)": "%d 次閱讀（原始 %d 筆）",
+  "Merged from %d raw sessions:": "合併自 %d 筆原始紀錄：",
+  "Delete %d merged session(s) (%d raw database records)? This cannot be undone.": "確定要刪除 %d 筆合併紀錄（共 %d 筆原始資料庫紀錄）嗎？此動作無法復原。"
 }

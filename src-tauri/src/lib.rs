@@ -41,7 +41,8 @@ use crate::screenshot::{
 };
 use crate::single_instance::{InstanceGuard, LaunchOptions, SingleInstanceStatus};
 use crate::stats::{
-    DayGameStat, DayStat, GameStat, HeatmapStats, MonthStat, SessionRow, StatsStore, TotalStat,
+    DayGameStat, DayStat, GameStat, HeatmapStats, MergedSessionsPage, MonthStat, SessionRow,
+    StatsStore, TotalStat,
 };
 use crate::store::DataSummary;
 use crate::texthook::config::{
@@ -178,13 +179,19 @@ async fn save_config_cmd(
             if let Some(rt) = config.get("record_time").and_then(Value::as_bool) {
                 eng.set_record_time(rt);
             }
+            if let Some(stop_fin) = config
+                .get("stop_counting_finished_games")
+                .and_then(Value::as_bool)
+            {
+                eng.set_stop_counting_finished_games(stop_fin);
+            }
             if let Some(dbg) = config.get("debug_log").and_then(Value::as_bool) {
                 core::set_debug_enabled(dbg);
             }
             eng.config = config.clone();
             eng.refresh_active_preview();
             eng.wake_for_new_settings();
-            Ok::<_, String>((eng.status.clone(), eng.record_time, eng.idle_seconds))
+            Ok::<_, String>((eng.status.clone(), eng.effective_record_time(), eng.idle_seconds))
         })?;
 
         state
@@ -295,16 +302,26 @@ async fn save_games_cmd(
 ) -> Result<Vec<(usize, f64)>, String> {
     blocking(move || {
         let state = app.state::<AppState>();
-        state.engine_service.engine.call(move |eng| {
+        let (corrections, th_sync) = state.engine_service.engine.call(move |eng| {
+            let now = engine::unix_now();
+            let was_effective = eng.flush_before_games_update(&games, now);
             let corrections = preserve_banked_totals(&eng.games, &mut games, edited_total_index);
             store::save_games(&games)?;
             eng.games = games;
             eng.sync_session_bounds();
-            eng.sample_clock(None);
+            eng.sample_clock(Some(now));
             eng.invalidate_scan_cache();
+            eng.reconcile_after_games_update(was_effective, now);
             eng.refresh_active_preview();
-            Ok(corrections)
-        })
+            Ok::<_, String>((
+                corrections,
+                (eng.status.clone(), eng.effective_record_time(), eng.idle_seconds),
+            ))
+        })?;
+        state
+            .texthook
+            .on_engine_status_change(th_sync.0.as_deref(), th_sync.1, th_sync.2, 0.0);
+        Ok(corrections)
     }).await?
 }
 
@@ -430,15 +447,24 @@ fn reload_state_from_disk(
         if let Some(rt) = fresh_cfg.get("record_time").and_then(Value::as_bool) {
             eng.set_record_time(rt);
         }
+        if let Some(stop_fin) = fresh_cfg
+            .get("stop_counting_finished_games")
+            .and_then(Value::as_bool)
+        {
+            eng.set_stop_counting_finished_games(stop_fin);
+        }
         if let Some(dbg) = fresh_cfg.get("debug_log").and_then(Value::as_bool) {
             core::set_debug_enabled(dbg);
         }
+        let now = engine::unix_now();
+        let was_effective = eng.flush_before_games_update(&fresh_games, now);
         eng.config = fresh_cfg.clone();
         eng.games = fresh_games.clone();
         eng.sync_session_bounds();
-        eng.sample_clock(None);
+        eng.sample_clock(Some(now));
         eng.stats_changed();
         eng.invalidate_scan_cache();
+        eng.reconcile_after_games_update(was_effective, now);
         eng.refresh_active_preview();
         eng.wake_for_new_settings();
         (fresh_cfg, fresh_games, summary, eng.state_snapshot())
@@ -462,7 +488,7 @@ fn reload_state_from_disk(
     }
     state.texthook.on_engine_status_change(
         engine_state.status.as_deref(),
-        engine_state.record_time,
+        engine_state.record_time && !engine_state.time_suppressed_finished,
         engine_state.idle_seconds,
         engine_state.idle_rollback_seconds,
     );
@@ -756,7 +782,7 @@ async fn engine_set_record_time_cmd(
         };
         state.texthook.on_engine_status_change(
             snap.status.as_deref(),
-            snap.record_time,
+            snap.record_time && !snap.time_suppressed_finished,
             snap.idle_seconds,
             snap.idle_rollback_seconds,
         );
@@ -1009,12 +1035,48 @@ async fn share_export_cmd(app: AppHandle, request: tauri::ipc::Request<'_>) -> R
 async fn stats_total_cmd(
     day_from: String,
     day_to: String,
+    merge_gap_minutes: Option<i64>,
     app: AppHandle,
 ) -> Result<TotalStat, String> {
     blocking(move || {
         let state = app.state::<AppState>();
         let (seconds, sessions) = state.stats.total(&day_from, &day_to);
-        TotalStat { seconds, sessions }
+        let merged_sessions = merge_gap_minutes
+            .filter(|&g| g > 0)
+            .map(|gap| state.stats.count_merged_sessions(&day_from, &day_to, None, None, gap) as i64);
+        TotalStat {
+            seconds,
+            sessions,
+            merged_sessions,
+        }
+    }).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn stats_merged_sessions_cmd(
+    day_from: String,
+    day_to: String,
+    gap_minutes: i64,
+    limit: Option<i64>,
+    title: Option<String>,
+    vndb_id: Option<String>,
+    query: Option<String>,
+    offset: Option<i64>,
+    app: AppHandle,
+) -> Result<MergedSessionsPage, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        state.stats.merged_sessions(
+            &day_from,
+            &day_to,
+            title.as_deref(),
+            vndb_id.as_deref(),
+            query.as_deref(),
+            gap_minutes,
+            limit,
+            offset.unwrap_or(0),
+        )
     }).await
 }
 
@@ -2891,16 +2953,49 @@ pub fn run() {
             let engine_for_texthook = Arc::clone(&engine_service_setup.engine);
             let last_tray_key: Arc<Mutex<(String, String, bool, bool)>> =
                 Arc::new(Mutex::new((String::new(), String::new(), true, true)));
+            let last_hook_dispatch: Arc<Mutex<Option<(Option<engine::GameKey>, Option<String>, bool, u64, u64)>>> =
+                Arc::new(Mutex::new(None));
             let wordcount_launch = wordcount::LaunchObserver::default();
             watchdog::start(app.handle().clone());
             engine_service_setup.start(move |snapshot| {
                 wordcount_launch.observe(&handle, snapshot.game.as_ref());
                 hotkey_service_engine.set_game_running(snapshot.game.is_some());
                 if texthook_engine.enabled() {
-                    let target = if snapshot.game.is_some() {
-                        engine_for_texthook.call(|eng| active_game_hook_target(eng))
-                    } else { None };
-                    texthook_engine.dispatch_engine(&snapshot, target);
+                    let effective_record =
+                        snapshot.record_time && !snapshot.time_suppressed_finished;
+                    let hook_key = (
+                        snapshot.game.as_ref().map(engine::game_key),
+                        snapshot.status.clone(),
+                        effective_record,
+                        snapshot.idle_seconds,
+                        snapshot.idle_rollback_seconds.to_bits(),
+                    );
+                    let hook_changed = {
+                        let mut prev = last_hook_dispatch
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if prev.as_ref() != Some(&hook_key) {
+                            *prev = Some(hook_key);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if hook_changed {
+                        let target = if snapshot.game.is_some() {
+                            engine_for_texthook.call(|eng| active_game_hook_target(eng))
+                        } else {
+                            None
+                        };
+                        texthook_engine.dispatch_engine(&snapshot, target);
+                    }
+                } else {
+                    let mut prev = last_hook_dispatch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if prev.is_some() {
+                        *prev = None;
+                    }
                 }
                 let title = snapshot
                     .preview
@@ -2993,6 +3088,7 @@ pub fn run() {
             detect_running_emulator_cmd,
             share_export_cmd,
             stats_total_cmd,
+            stats_merged_sessions_cmd,
             stats_by_day_cmd,
             stats_by_day_game_cmd,
             stats_by_month_cmd,

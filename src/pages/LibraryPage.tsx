@@ -51,6 +51,7 @@ export interface LibraryPageHandle {
 }
 
 interface LibraryPageProps {
+  active: boolean;
   games: GameEntry[];
   config: AppConfig;
   runningKey: string;
@@ -364,13 +365,14 @@ function buildTitleTooltip(
 // Memoized CoverCard (1:1 port of `hp2/ui.py:CoverCard` 168x262)
 // ============================================================================
 
-function LiveTotal() {
-  const { total } = usePlayback();
+function LiveTotal({ active }: { active: boolean }) {
+  const { total } = usePlayback(active);
   const text = formatTime(total);
   return <span title={text}>{text}</span>;
 }
 
 interface CoverCardProps {
+  active: boolean;
   game: GameEntry;
   reorderIdx: number;
   title: string;
@@ -391,6 +393,7 @@ interface CoverCardProps {
 }
 
 const CoverCard = memo(function CoverCard({
+  active,
   game,
   reorderIdx,
   title,
@@ -454,7 +457,7 @@ const CoverCard = memo(function CoverCard({
         <div className="cover-card-title">{title}</div>
         <div className="cover-card-meta-row">
           <span className="cover-card-meta-label">{tr("Total time")}</span>
-          <span className="cover-card-meta-val">{totalSeconds === null ? <LiveTotal /> : formatTime(totalSeconds)}</span>
+          <span className="cover-card-meta-val">{totalSeconds === null ? <LiveTotal active={active} /> : formatTime(totalSeconds)}</span>
         </div>
         <div className="cover-card-meta-row">
           <span className="cover-card-meta-label">{tr("Last read")}</span>
@@ -474,6 +477,7 @@ const CoverCard = memo(function CoverCard({
 // ============================================================================
 
 interface LibraryRowProps {
+  active: boolean;
   game: GameEntry;
   reorderIdx: number;
   title: string;
@@ -495,6 +499,7 @@ interface LibraryRowProps {
 }
 
 const LibraryRow = memo(function LibraryRow({
+  active,
   game,
   reorderIdx,
   title,
@@ -519,7 +524,7 @@ const LibraryRow = memo(function LibraryRow({
       case 0:
         return title;
       case 1:
-        return totalSeconds === null ? <LiveTotal /> : formatTime(totalSeconds);
+        return totalSeconds === null ? <LiveTotal active={active} /> : formatTime(totalSeconds);
       case 2:
         return lastRead;
       case 3:
@@ -568,6 +573,7 @@ const LibraryRow = memo(function LibraryRow({
 
 export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(function LibraryPage(
   {
+    active,
     games,
     config,
     runningKey,
@@ -743,6 +749,9 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
     refreshLastRead();
   }, [games.length, refreshLastRead]);
 
+  const trRef = useRef(tr);
+  trRef.current = tr;
+
   // Listen to bulk ratings progress events
   useEffect(() => {
     let alive = true;
@@ -754,14 +763,14 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
         const total = ev.payload?.total ?? 0;
         setProgressMax(total);
         setProgressValue(done);
-        setNotesText(fmtTr(tr("Refreshing %d of %d game(s)\u2026"), done, total));
+        setNotesText(fmtTr(trRef.current("Refreshing %d of %d game(s)\u2026"), done, total));
       },
     );
     return () => {
       alive = false;
       void unlistenP.then((u) => u()).catch(() => {});
     };
-  }, [tr]);
+  }, []);
 
   const scheduleHideNotes = useCallback((ms = 6000) => {
     if (notesTimerRef.current !== null) window.clearTimeout(notesTimerRef.current);
@@ -2218,6 +2227,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                   return (
                     <LibraryRow
                       key={key}
+                      active={active}
                       game={game}
                       reorderIdx={idx}
                       title={displayName}
@@ -2265,6 +2275,7 @@ export const LibraryPage = forwardRef<LibraryPageHandle, LibraryPageProps>(funct
                 return (
                   <CoverCard
                     key={key}
+                    active={active}
                     game={game}
                     reorderIdx={idx}
                     title={displayName}

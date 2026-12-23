@@ -22,21 +22,23 @@ export function PlaybackClock({ engine, children }: {
     return performance.now() - delay;
   }, [engine]);
   const age = Math.max(0, (performance.now() - origin) / 1000);
-  const running = engine?.clock_running && engine.record_time && engine.game;
+  const counting = Boolean(engine?.record_time && !engine?.time_suppressed_finished);
+  const running = Boolean(engine?.clock_running && counting && engine?.game);
   const elapsed = running ? age : 0;
   const session = Math.max(0, (engine?.session_seconds ?? 0) + elapsed);
   const total = Math.max(session, (engine?.total_seconds ?? 0) + elapsed);
   const pending = Math.max(0, (engine?.pending_seconds ?? 0) + elapsed);
-  const paused = !!(engine?.record_time && engine.game && engine.preview &&
+  const paused = Boolean(counting && engine?.game && engine?.preview &&
     (engine.status === "Paused" || engine.status === "Idle"));
-  const pauseTime = paused ? Math.max(0, engine.sampled_at - engine.status_since + age) : 0;
+  const pauseTime = paused && engine ? Math.max(0, engine.sampled_at - engine.status_since + age) : 0;
   const preview = paused ? Math.floor(pauseTime) :
-    engine?.record_time && engine.preview?.start ? Math.floor(session) : null;
+    counting && engine?.preview?.start ? Math.floor(session) : null;
   const displaySession = Math.floor(session);
   const displayTotal = Math.max(displaySession, Math.floor(total));
+  const displayPending = Math.floor(pending);
   const value = useMemo(() => ({
-    session: displaySession, total: displayTotal, pending, preview,
-  }), [displaySession, displayTotal, pending, preview]);
+    session: displaySession, total: displayTotal, pending: displayPending, preview,
+  }), [displaySession, displayTotal, displayPending, preview]);
 
   // Schedule only the next visible second boundary. Sampling after waking
   // also corrects a throttled WebView immediately when restored from tray.

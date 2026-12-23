@@ -144,6 +144,17 @@ pub fn game_str<'a>(game: &'a Value, key: &str) -> &'a str {
     game.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// True when `game.vndb_labels` contains the `"Finished"` status label (matching Library/Games).
+pub fn is_game_finished(game: &Value) -> bool {
+    game.get("vndb_labels")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|label| label.trim().eq_ignore_ascii_case("finished"))
+        })
+}
+
 /// The Discord preview and the actual RPC must agree, including after a failed crop.
 fn discord_covers(game: &Value) -> (&str, &str) {
     let remote = |key| {
@@ -300,6 +311,8 @@ pub struct EngineStateSnapshot {
     pub total_seconds: f64,
     pub presence_enabled: bool,
     pub record_time: bool,
+    #[serde(default)]
+    pub time_suppressed_finished: bool,
     pub idle_seconds: u64,
     #[serde(default)]
     pub idle_rollback_seconds: f64,
@@ -308,6 +321,8 @@ pub struct EngineStateSnapshot {
     pub rpc_error: String,
     pub rpc_connected: bool,
     pub card_shown: bool,
+    #[serde(skip)]
+    pub preview_revision: u64,
 }
 
 /// Compact diff key so we only emit Tauri frontend events when visible UI state changed.
@@ -315,16 +330,17 @@ pub struct EngineStateSnapshot {
 pub struct StateDiffKey {
     pub clock_running: bool,
     pub stats_revision: u64,
+    pub preview_revision: u64,
     pub game_key: Option<GameKey>,
     pub status: Option<String>,
     pub preview_title: String,
     pub preview_details: String,
     pub preview_state: String,
     pub preview_image: String,
-    pub session_whole_sec: u64,
-    pub total_whole_sec: u64,
+    pub banked_total_whole_sec: u64,
     pub presence_enabled: bool,
     pub record_time: bool,
+    pub time_suppressed_finished: bool,
     pub idle_seconds: u64,
     pub pinned_exe: Option<String>,
     pub last_error: String,
@@ -333,11 +349,40 @@ pub struct StateDiffKey {
     pub card_shown: bool,
 }
 
+impl StateDiffKey {
+    /// True when everything except timer-formatted preview lines (`preview_details`, `preview_state`) matches.
+    pub fn structural_eq(&self, other: &Self) -> bool {
+        self.clock_running == other.clock_running
+            && self.stats_revision == other.stats_revision
+            && self.preview_revision == other.preview_revision
+            && self.game_key == other.game_key
+            && self.status == other.status
+            && self.preview_title == other.preview_title
+            && self.preview_image == other.preview_image
+            && self.banked_total_whole_sec == other.banked_total_whole_sec
+            && self.presence_enabled == other.presence_enabled
+            && self.record_time == other.record_time
+            && self.time_suppressed_finished == other.time_suppressed_finished
+            && self.idle_seconds == other.idle_seconds
+            && self.pinned_exe == other.pinned_exe
+            && self.last_error == other.last_error
+            && self.rpc_error == other.rpc_error
+            && self.rpc_connected == other.rpc_connected
+            && self.card_shown == other.card_shown
+    }
+}
+
 impl EngineStateSnapshot {
     pub fn diff_key(&self) -> StateDiffKey {
+        let banked = self
+            .game
+            .as_ref()
+            .map(|g| game_f64(g, "total_seconds").max(0.0) as u64)
+            .unwrap_or(0);
         StateDiffKey {
             clock_running: self.clock_running,
             stats_revision: self.stats_revision,
+            preview_revision: self.preview_revision,
             game_key: self.game.as_ref().map(game_key),
             status: self.status.clone(),
             preview_title: self
@@ -360,10 +405,10 @@ impl EngineStateSnapshot {
                 .as_ref()
                 .map(|p| p.image.clone())
                 .unwrap_or_default(),
-            session_whole_sec: self.session_seconds.max(0.0) as u64,
-            total_whole_sec: self.total_seconds.max(0.0) as u64,
+            banked_total_whole_sec: banked,
             presence_enabled: self.presence_enabled,
             record_time: self.record_time,
+            time_suppressed_finished: self.time_suppressed_finished,
             idle_seconds: self.idle_seconds,
             pinned_exe: self.pinned_exe.clone(),
             last_error: self.last_error.clone(),
@@ -717,6 +762,8 @@ pub struct Engine {
     pub pinned_exe: Option<String>,
     pub presence_enabled: bool,
     pub record_time: bool,
+    pub stop_counting_finished_games: bool,
+    preview_revision: u64,
     pub active_game_key: Option<GameKey>,
     pub status: Option<String>,
     pub preview: Option<PreviewState>,
@@ -777,6 +824,10 @@ impl Engine {
     ) -> Self {
         let rpc = Arc::new(RpcSupervisor::new(client_id.clone(), rpc_connector));
         let (am_tx, am_rx) = mpsc::channel();
+        let stop_counting_finished_games = config
+            .get("stop_counting_finished_games")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Self {
             games: Vec::new(),
             detector: Detector::new(env),
@@ -827,6 +878,8 @@ impl Engine {
             pinned_exe: None,
             presence_enabled: true,
             record_time,
+            stop_counting_finished_games,
+            preview_revision: 0,
             active_game_key: None,
             status: None,
             preview: None,
@@ -871,11 +924,31 @@ impl Engine {
         self.game_index_by_key(key)
     }
 
+    /// True when the option is enabled and `game` has the `"Finished"` status label.
+    pub fn is_time_suppressed_for_game(&self, game: &Value) -> bool {
+        self.stop_counting_finished_games && is_game_finished(game)
+    }
+
+    pub fn active_game_time_suppressed(&self) -> bool {
+        self.active_game()
+            .is_some_and(|g| self.is_time_suppressed_for_game(g))
+    }
+
+    pub fn effective_record_time(&self) -> bool {
+        self.record_time && !self.active_game_time_suppressed()
+    }
+
+    pub fn effective_record_time_for_game(&self, game: &Value) -> bool {
+        self.record_time && !self.is_time_suppressed_for_game(game)
+    }
+
     pub fn state_snapshot(&self) -> EngineStateSnapshot {
         static SEQUENCE: AtomicU64 = AtomicU64::new(1);
         let rpc_st = self.rpc.snapshot();
         let now = unix_now();
         let game = self.active_game();
+        let suppressed = game.is_some_and(|g| self.is_time_suppressed_for_game(g));
+        let eff_record = self.record_time && !suppressed;
         let open = self.open_seconds(now, None);
         let session_seconds = (self.session_accumulated + open).max(0.0);
         let total_seconds = game
@@ -886,7 +959,7 @@ impl Engine {
             sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
             sampled_at: now,
             status_since: self.status_since,
-            clock_running: self.reading_start.is_some() && self.record_time,
+            clock_running: self.reading_start.is_some() && eff_record,
             pending_seconds: self.stat_buffer + open,
             stats_revision: self.stats_revision,
             game: game.cloned(),
@@ -896,6 +969,7 @@ impl Engine {
             total_seconds,
             presence_enabled: self.presence_enabled,
             record_time: self.record_time,
+            time_suppressed_finished: suppressed,
             idle_seconds: self.idle_seconds,
             idle_rollback_seconds: if self.status.as_deref() == Some("Idle") {
                 self.last_idle_rollback
@@ -907,6 +981,7 @@ impl Engine {
             rpc_error: rpc_st.last_error,
             rpc_connected: rpc_st.connected,
             card_shown: rpc_st.card_shown,
+            preview_revision: self.preview_revision,
         }
     }
 
@@ -1593,7 +1668,11 @@ impl Engine {
             self.total_seconds = stored_total.max(self.session_seconds);
         }
 
-        if !self.record_time {
+        if !self.effective_record_time_for_game(&self.games[game_idx]) {
+            if self.reading_start.is_some() {
+                self.flush(now);
+                self.reading_start = None;
+            }
             self.last_idle_rollback = 0.0;
             return;
         }
@@ -1832,7 +1911,7 @@ impl Engine {
     // the idle threshold spans several checkpoints. Keep cadence separate
     // from reading_start so a long idle tail never triggers per-tick writes.
     fn checkpoint_reading(&mut self, now: f64, idle: f64) {
-        if !self.record_time || self.status.as_deref() != Some("Reading")
+        if !self.effective_record_time() || self.status.as_deref() != Some("Reading")
             || !self.checkpoint_at.is_some_and(|due| now >= due) {
             return;
         }
@@ -2296,7 +2375,7 @@ impl Engine {
             details: clip(&details, MAX_LINE),
             state: clip(&state, MAX_LINE),
             status: status.to_string(),
-            start: if status == "Reading" && self.record_time {
+            start: if status == "Reading" && self.effective_record_time_for_game(game) {
                 Some((now - self.session_seconds) as i64)
             } else {
                 None
@@ -2320,8 +2399,13 @@ impl Engine {
     }
 
     pub fn refresh_active_preview(&mut self) {
+        self.refresh_active_preview_at(unix_now());
+    }
+
+    pub fn refresh_active_preview_at(&mut self, now: f64) {
         if let (Some(game), Some(status)) = (self.active_game().cloned(), self.status.clone()) {
-            self.preview = Some(self.build_preview(&game, &status, unix_now()));
+            self.preview_revision = self.preview_revision.wrapping_add(1);
+            self.preview = Some(self.build_preview(&game, &status, now));
             self.pushed_identity = None;
             self.notify();
         }
@@ -2504,24 +2588,103 @@ impl Engine {
         if enabled == self.record_time {
             return enabled;
         }
-        if !enabled {
-            self.flush(unix_now());
+        let now = unix_now();
+        let was_effective = self.effective_record_time();
+        self.record_time = enabled;
+        let now_effective = self.effective_record_time();
+        self.reconcile_effective_record_time_change(was_effective, now_effective, now);
+        enabled
+    }
+
+    pub fn set_stop_counting_finished_games(&mut self, enabled: bool) -> bool {
+        self.set_stop_counting_finished_games_at(enabled, unix_now())
+    }
+
+    pub fn set_stop_counting_finished_games_at(&mut self, enabled: bool, now: f64) -> bool {
+        if enabled == self.stop_counting_finished_games {
+            return enabled;
+        }
+        let was_effective = self.effective_record_time();
+        self.stop_counting_finished_games = enabled;
+        let now_effective = self.effective_record_time();
+        self.reconcile_effective_record_time_change(was_effective, now_effective, now);
+        enabled
+    }
+
+    fn reconcile_effective_record_time_change(
+        &mut self,
+        was_effective: bool,
+        now_effective: bool,
+        now: f64,
+    ) {
+        if was_effective && !now_effective {
+            self.flush(now);
             self.reading_start = None;
         }
-        self.record_time = enabled;
-        let now = unix_now();
-        if enabled && self.status.as_deref() == Some("Reading")
-            && self.missing_since.is_none() && self.active_game_key.is_some() {
+        if !was_effective
+            && now_effective
+            && self.status.as_deref() == Some("Reading")
+            && self.missing_since.is_none()
+            && self.active_game_key.is_some()
+        {
             self.reading_start = Some(now);
             self.checkpoint_at = Some(now + READING_CHECKPOINT_INTERVAL);
         }
         self.status_since = now;
         self.sample_clock(Some(now));
-        self.refresh_active_preview();
+        self.refresh_active_preview_at(now);
         self.pushed_status = None;
         self.rpc.set_last_sent(0.0);
         self.notify();
-        enabled
+    }
+
+    /// Call before replacing `self.games` so any open active reading segment is flushed cleanly
+    /// if the active game just became `Finished` while `stop_counting_finished_games` is ON.
+    /// Returns `was_effective` for pairing with `reconcile_after_games_update`.
+    pub fn flush_before_games_update(&mut self, next_games: &[Value], now: f64) -> bool {
+        let was_effective = self.effective_record_time();
+        if was_effective && self.stop_counting_finished_games {
+            let next_finished = self.active_game_key.as_ref().is_some_and(|key| {
+                next_games
+                    .iter()
+                    .find(|g| game_key(g) == *key)
+                    .is_some_and(is_game_finished)
+            });
+            if next_finished {
+                self.flush(now);
+                self.reading_start = None;
+            }
+        }
+        was_effective
+    }
+
+    /// Call after replacing `self.games` to start/stop counting cleanly if the active game's
+    /// `Finished` status changed mid-session.
+    pub fn reconcile_after_games_update(&mut self, was_effective: bool, now: f64) {
+        let now_effective = self.effective_record_time();
+        if was_effective != now_effective {
+            self.reconcile_effective_record_time_change(was_effective, now_effective, now);
+        }
+    }
+
+    /// Convenience helper for updating `games` with clean mid-session Finished suppression sync.
+    pub fn update_games_at(&mut self, mut next_games: Vec<Value>, now: f64) {
+        let was_effective = self.flush_before_games_update(&next_games, now);
+        if let Some(ref key) = self.active_game_key {
+            if let Some(cur_idx) = self.game_index_by_key(key) {
+                let flushed_total = game_f64(&self.games[cur_idx], "total_seconds");
+                if let Some(next_g) = next_games.iter_mut().find(|g| game_key(g) == *key) {
+                    if flushed_total > game_f64(next_g, "total_seconds") {
+                        set_game_f64(next_g, "total_seconds", flushed_total);
+                    }
+                }
+            }
+        }
+        self.games = next_games;
+        self.sync_session_bounds();
+        self.sample_clock(Some(now));
+        self.invalidate_scan_cache();
+        self.reconcile_after_games_update(was_effective, now);
     }
 
     pub fn set_idle_seconds(&mut self, value: f64) -> u64 {
@@ -2776,7 +2939,7 @@ impl Engine {
         self.ensure_metadata(game_idx, now);
         self.missing_since = None;
         crate::watchdog::engine_stage("clock");
-        if self.record_time && status == "Reading" {
+        if self.effective_record_time_for_game(&self.games[game_idx]) && status == "Reading" {
             self.retry_stats();
             self.maybe_heal(now);
         }
@@ -3105,11 +3268,22 @@ impl EngineService {
 
                     let key = snap.diff_key();
                     let min_gap = Duration::from_millis(120);
-                    let transition = last_diff.as_ref().is_some_and(|old|
-                        old.game_key != key.game_key || old.status != key.status ||
-                        old.clock_running != key.clock_running || old.stats_revision != key.stats_revision);
-                    if last_diff.as_ref() != Some(&key)
-                        && (transition || last_emit.elapsed() >= min_gap || !woke_early)
+                    let timer_keepalive = Duration::from_secs(KEEPALIVE as u64);
+                    let structural_changed = last_diff
+                        .as_ref()
+                        .is_none_or(|old| !old.structural_eq(&key));
+                    let preview_text_changed =
+                        last_diff.as_ref().is_some_and(|old| old != &key);
+                    let transition = last_diff.as_ref().is_some_and(|old| {
+                        old.game_key != key.game_key
+                            || old.status != key.status
+                            || old.clock_running != key.clock_running
+                            || old.stats_revision != key.stats_revision
+                            || old.time_suppressed_finished != key.time_suppressed_finished
+                    });
+                    if (structural_changed
+                        && (transition || last_emit.elapsed() >= min_gap || !woke_early))
+                        || (preview_text_changed && last_emit.elapsed() >= timer_keepalive)
                     {
                         last_diff = Some(key);
                         last_emit = Instant::now();

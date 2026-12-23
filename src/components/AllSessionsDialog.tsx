@@ -5,7 +5,15 @@ import { ContextMenu } from "./ContextMenu";
 import { useI18n } from "../i18n";
 import { usePointerReorder } from "../lib/pointerReorder";
 import { fmtTr, formatStartTime, formatTime } from "../lib/format";
-import { selectItems, type GameStat, type Range, type Session, type UiSave } from "../lib/statistics";
+import {
+  selectItems,
+  type GameStat,
+  type MergedSessionsPage,
+  type Range,
+  type Session,
+  type UiSave,
+  type VisualSessionRow,
+} from "../lib/statistics";
 import type { AppConfig, LibraryHeaderState } from "../types";
 
 let pageSize = 100;
@@ -15,10 +23,23 @@ type Props = Range & {
   busy: boolean;
   config: AppConfig;
   saveUi: UiSave;
-  onDelete: (ids?: number[]) => void;
+  onDelete: (ids?: number[], mergedRowCount?: number) => void;
   onClose: () => void;
   onPick: (title: string) => void;
 };
+
+function formatMergedPartsTooltip(row: VisualSessionRow, tr: (s: string) => string): string | undefined {
+  if (!row.parts || row.parts.length <= 1) return undefined;
+  const spansDays = row.parts.some((p) => p.day !== row.day);
+  const header = fmtTr(tr("Merged from %d raw sessions:"), row.parts.length);
+  const lines = row.parts.map((p) => {
+    const stamp = formatStartTime(p.start_ts) || "—";
+    const prefix = spansDays ? `${p.day} ${stamp}` : stamp;
+    return `${prefix} · ${formatTime(p.seconds)}`;
+  });
+  return [header, ...lines].join("\n");
+}
+
 export function AllSessionsDialog({
   game,
   dayFrom,
@@ -32,11 +53,17 @@ export function AllSessionsDialog({
   onPick,
 }: Props) {
   const { tr } = useI18n();
+  const mergeEnabled = Boolean(config.merge_sessions_enabled);
+  const mergeGapMinutes = Math.max(
+    1,
+    Math.min(60, Math.round(Number(config.merge_sessions_gap_minutes) || 3)),
+  );
   const [page, setPage] = useState(0),
     [size, setSize] = useState(pageSize);
   const [query, search] = useState(""),
-    [rows, setRows] = useState<Session[]>([]),
-    [count, setCount] = useState(0);
+    [rows, setRows] = useState<VisualSessionRow[]>([]),
+    [count, setCount] = useState(0),
+    [rawCount, setRawCount] = useState(0);
   const [ids, choose] = useState<number[]>([]),
     anchor = useRef<number>(undefined);
   const [menu, show] = useState<{ x: number; y: number } | null>(null);
@@ -64,6 +91,25 @@ export function AllSessionsDialog({
     },
   });
   const save = (patch: LibraryHeaderState) => saveUi({ sessions_header: { ...header, ...patch } });
+  const deleteSelectedRows = () => {
+    if (!ids.length || busy) return;
+    const selectedSet = new Set(ids);
+    const rawIds: number[] = [];
+    const seen = new Set<number>();
+    let visualCount = 0;
+    for (const row of rows) {
+      if (!selectedSet.has(row.id)) continue;
+      visualCount++;
+      const underlying = row.raw_ids?.length ? row.raw_ids : [row.id];
+      for (const rid of underlying) {
+        if (!seen.has(rid)) {
+          seen.add(rid);
+          rawIds.push(rid);
+        }
+      }
+    }
+    if (rawIds.length) onDelete(rawIds, mergeEnabled ? visualCount : undefined);
+  };
   useEffect(() => {
     let valid = true;
     choose([]);
@@ -73,6 +119,27 @@ export function AllSessionsDialog({
     const timer = setTimeout(
       async () => {
         try {
+          if (mergeEnabled) {
+            const res = await invoke<MergedSessionsPage>("stats_merged_sessions_cmd", {
+              ...args,
+              gapMinutes: mergeGapMinutes,
+              query: q || null,
+              limit: size,
+              offset: page * size,
+            });
+            if (!valid) return;
+            const n = res.merged_count;
+            setCount(n);
+            setRawCount(res.raw_count);
+            const clampedPage = Math.min(page, Math.max(0, Math.ceil(n / size) - 1));
+            if (clampedPage !== page) {
+              setPage(clampedPage);
+              return;
+            }
+            setRows(res.rows || []);
+            setError("");
+            return;
+          }
           const [total, items] = await Promise.all([
             invoke<number>("stats_count_sessions_cmd", args),
             invoke<Session[]>("stats_sessions_cmd", {
@@ -87,8 +154,16 @@ export function AllSessionsDialog({
             : items;
           const n = q ? matches.length : total;
           setCount(n);
+          setRawCount(n);
           setPage(Math.min(page, Math.max(0, Math.ceil(n / size) - 1)));
-          setRows(q ? matches.slice(page * size, (page + 1) * size) : matches);
+          const sliced = q ? matches.slice(page * size, (page + 1) * size) : matches;
+          setRows(
+            sliced.map((s) => ({
+              ...s,
+              raw_ids: [s.id],
+              parts: [{ id: s.id, day: s.day, start_ts: s.start_ts, seconds: s.seconds }],
+            })),
+          );
           setError("");
         } catch (e) {
           if (valid) setError(String(e));
@@ -100,7 +175,7 @@ export function AllSessionsDialog({
       valid = false;
       clearTimeout(timer);
     };
-  }, [dayFrom, dayTo, title, vndbId, page, size, revision, query]);
+  }, [dayFrom, dayTo, title, vndbId, page, size, revision, query, mergeEnabled, mergeGapMinutes]);
   return (
     <ModalShell
       width={720}
@@ -128,7 +203,12 @@ export function AllSessionsDialog({
               setPage(0);
             }}
           />
-          <span className="sub">{error || fmtTr(tr("%d sessions"), count)}</span>
+          <span className="sub sessions-count-summary">
+            {error ||
+              (mergeEnabled
+                ? fmtTr(tr("%d sessions (%d raw)"), count, rawCount)
+                : fmtTr(tr("%d sessions"), count))}
+          </span>
         </div>
         <div className="row">
           {tr("Rows per page")}
@@ -162,7 +242,7 @@ export function AllSessionsDialog({
               e.preventDefault();
               choose(rows.map((r) => r.id));
             }
-            if (e.key === "Delete" && ids.length && !busy) onDelete(ids);
+            if (e.key === "Delete" && ids.length && !busy) deleteSelectedRows();
           }}
         >
           <table className="table" style={{ minWidth: visible.reduce((n, i) => n + widths[i], 0) }}>
@@ -209,42 +289,56 @@ export function AllSessionsDialog({
               </tr>
             </thead>
             <tbody>
-              {rows.map((r) => (
-                <tr
-                  key={r.id}
-                  data-selected={ids.includes(r.id)}
-                  onClick={(e) => {
-                    choose(
-                      selectItems(
-                        rows.map((x) => x.id),
-                        ids,
-                        r.id,
-                        anchor.current,
-                        e,
-                      ),
-                    );
-                    if (!e.shiftKey) anchor.current = r.id;
-                  }}
-                >
-                  {visible.map((i) => (
-                    <td key={i} title={i === 1 ? r.title : undefined}>
-                      {
-                        [
-                          r.day,
-                          r.title,
-                          formatTime(r.seconds),
-                          formatStartTime(r.start_ts),
-                        ][i]
-                      }
-                    </td>
-                  ))}
-                </tr>
-              ))}
+              {rows.map((r) => {
+                const mergeCount = r.raw_ids?.length ?? 1;
+                const partsTip = formatMergedPartsTooltip(r, tr);
+                return (
+                  <tr
+                    key={r.id}
+                    data-selected={ids.includes(r.id)}
+                    onClick={(e) => {
+                      choose(
+                        selectItems(
+                          rows.map((x) => x.id),
+                          ids,
+                          r.id,
+                          anchor.current,
+                          e,
+                        ),
+                      );
+                      if (!e.shiftKey) anchor.current = r.id;
+                    }}
+                  >
+                    {visible.map((i) => (
+                      <td
+                        key={i}
+                        title={i === 1 ? r.title : i === 2 ? partsTip : undefined}
+                      >
+                        {i === 2 && mergeCount > 1 ? (
+                          <span className="session-length-cell">
+                            <span>{formatTime(r.seconds)}</span>
+                            <span className="session-merge-badge" title={partsTip}>
+                              ×{mergeCount}
+                            </span>
+                          </span>
+                        ) : (
+                          [
+                            r.day,
+                            r.title,
+                            formatTime(r.seconds),
+                            formatStartTime(r.start_ts),
+                          ][i]
+                        )}
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
         <div className="row">
-          <button className="btn-primary" disabled={busy || !ids.length} onClick={() => onDelete(ids)}>
+          <button className="btn-primary" disabled={busy || !ids.length} onClick={deleteSelectedRows}>
             {tr("Delete selected")}
           </button>
           <button

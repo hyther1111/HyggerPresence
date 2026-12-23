@@ -70,15 +70,18 @@ export function TrayMenuApp() {
 
   useEffect(() => {
     // The popup may be created after the main window's initial font event.
+    let alive = true;
     let initial = true;
     const subscription = listen<string>("config://font", ({ payload }) => {
+      if (!alive) return;
       initial = false;
       setAppFont(payload);
     });
     void invoke<AppConfig>("load_config_cmd").then((cfg) => {
-      if (initial && cfg) setAppFont(fontStack(cfg.language, cfg.ui?.font_family, cfg.ui?.font_apply_all));
+      if (alive && initial && cfg) setAppFont(fontStack(cfg.language, cfg.ui?.font_family, cfg.ui?.font_apply_all));
     }).catch(() => {});
     return () => {
+      alive = false;
       initial = false;
       void subscription.then((unlisten) => unlisten()).catch(() => {});
     };
@@ -91,6 +94,7 @@ export function TrayMenuApp() {
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    let alive = true;
     document.documentElement.classList.add("tray-popup-mode");
     document.body.classList.add("tray-popup-mode");
 
@@ -111,15 +115,16 @@ export function TrayMenuApp() {
 
     void invoke<TrayMenuState>("tray_menu_state_cmd")
       .then((initial) => {
-        if (initial) setState(initial);
+        if (alive && initial) setState(initial);
       })
       .catch(() => {});
 
     const subscription = listen<TrayMenuState>("tray://state", (ev) => {
-      if (ev.payload) setState(ev.payload);
+      if (alive && ev.payload) setState(ev.payload);
     });
 
     return () => {
+      alive = false;
       window.removeEventListener("contextmenu", preventContext);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", onBlur);

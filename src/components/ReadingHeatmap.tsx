@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { memo, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { fmtTr, formatTime } from "../lib/format";
@@ -32,7 +32,7 @@ function formatDateWithWeekday(isoDate: string, tr: (s: string) => string): stri
   return `${isoDate} (${wk})`;
 }
 
-export function ReadingHeatmap({
+export const ReadingHeatmap = memo(function ReadingHeatmap({
   stats,
   dayFrom,
   dayTo,
@@ -217,4 +217,4 @@ export function ReadingHeatmap({
         )}
     </div>
   );
-}
+});

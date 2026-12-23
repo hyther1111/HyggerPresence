@@ -2050,6 +2050,7 @@ input[type="checkbox"]:checked::after {
   overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
+  contain: layout style;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
@@ -5743,6 +5744,7 @@ body.tray-popup-mode #root {
   padding: 6px 9px;
   border-radius: 8px;
   border: 1px solid var(--border);
+  contain: layout style;
   background: var(--surface2);
   color: var(--text);
   cursor: pointer;
@@ -6010,6 +6012,7 @@ body.tray-popup-mode #root {
   gap: 7px;
   padding: 2px 0;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
+  contain: layout style;
 }
 
 .th-log-row:last-child {
@@ -6065,6 +6068,7 @@ body.tray-popup-mode #root {
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface2);
+  contain: layout style;
 }
 
 .th-history-row[data-latest="true"] {
@@ -6390,6 +6394,99 @@ body.tray-popup-mode #root {
   padding: 4px 10px !important;
   min-height: 26px !important;
   font-size: 8.2pt !important;
+}
+
+/* Phase 2: Bounded dialogue jump-to-latest pill, Finished suppression hint, and visual session merge */
+.th-jump-latest-wrap {
+  position: sticky;
+  bottom: 4px;
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 2px;
+  pointer-events: none;
+}
+
+.th-jump-latest-btn {
+  pointer-events: auto;
+  font-size: 8.2pt !important;
+  padding: 4px 12px !important;
+  min-height: 0 !important;
+  background: var(--accent) !important;
+  color: var(--on-accent) !important;
+  border-color: transparent !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.detection-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.detection-suppressed-hint {
+  font-size: 8pt;
+  color: var(--subtext);
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 8px;
+  line-height: 1.3;
+}
+
+.settings-inline-number {
+  gap: 8px;
+  margin-top: 4px;
+  align-items: center;
+}
+
+.settings-inline-number[data-disabled="true"] {
+  opacity: 0.58;
+}
+
+.metric-with-sub {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.metric-sub {
+  font-size: 8.8pt;
+  font-weight: 500;
+  color: inherit;
+  opacity: 0.72;
+  white-space: nowrap;
+}
+
+.session-length-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.session-merge-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 7.4pt;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.sessions-count-summary {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

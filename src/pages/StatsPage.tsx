@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { usePlayback } from "../lib/playback";
 import { invoke } from "@tauri-apps/api/core";
 import { ColorPickerDialog, MessageDialog, type MessageDialogState } from "../components/Dialogs";
@@ -64,7 +64,7 @@ function DateField({
   );
 }
 
-export function BarChart({ data, pattern }: { data: Dashboard; pattern?: string }) {
+export const BarChart = memo(function BarChart({ data, pattern }: { data: Dashboard; pattern?: string }) {
   const { tr } = useI18n();
   const [hover, setHover] = useState<{ i: number; x: number; y: number } | null>(null);
   const { bars, palette } = data;
@@ -125,7 +125,7 @@ export function BarChart({ data, pattern }: { data: Dashboard; pattern?: string 
       )}
     </div>
   );
-}
+});
 
 type Props = {
   active: boolean;
@@ -141,6 +141,10 @@ type Props = {
 export function StatsPage({ active, config, games, palette, statsRevision, currentTitle, currentId, saveUi, refreshLibrary }: Props) {
   const { tr } = useI18n();
   const ui = config.ui || {};
+  const mergeEnabled = Boolean(config.merge_sessions_enabled);
+  const mergeGapMinutes = mergeEnabled
+    ? Math.max(1, Math.min(60, Math.round(Number(config.merge_sessions_gap_minutes) || 3)))
+    : 0;
   const key = String(ui.stats_range || "30d");
   const mode = String(ui.chart_color_mode || "fixed");
   const custom = (ui.game_colors || {}) as Record<string, string>;
@@ -222,12 +226,12 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
 
   useEffect(() => {
     if (!active) return;
-    const cacheKey = [dayFrom, dayTo, revision, statsRevision].join("/");
+    const cacheKey = [dayFrom, dayTo, revision, statsRevision, mergeGapMinutes].join("/");
     if (cache.current === cacheKey) return;
     let valid = true;
     void Promise.all([
       invoke<string | null>("stats_first_day_cmd"),
-      readStats({ dayFrom, dayTo }),
+      readStats({ dayFrom, dayTo }, mergeGapMinutes || undefined),
     ]).then(([firstDay, result]) => {
       if (!valid) return;
       cache.current = cacheKey;
@@ -236,7 +240,7 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
       setError("");
     }).catch(e => { if (valid) setError(String(e)); });
     return () => { valid = false; };
-  }, [active, statsRevision, revision, dayFrom, dayTo]);
+  }, [active, statsRevision, revision, dayFrom, dayTo, mergeGapMinutes]);
 
   useEffect(() => {
     if (!active) return;
@@ -306,16 +310,25 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
       setError(String(e));
     }
   };
-  const askDelete = (game: GameStat | null, ids?: number[]) => {
+  const askDelete = (game: GameStat | null, ids?: number[], mergedRowCount?: number) => {
     const title = game?.title || "",
       vndbId = game?.vndb_id || "";
+    const isMergedDelete = Boolean(
+      ids && mergedRowCount != null && mergedRowCount > 0 && ids.length > mergedRowCount,
+    );
     setMsg({
       title: tr(ids ? "Delete sessions" : "Delete range"),
       kind: "confirm",
       danger: true,
       confirmLabel: tr("Delete"),
       message: ids
-        ? fmtTr(tr("Delete %d session(s)? This cannot be undone."), ids.length)
+        ? isMergedDelete
+          ? fmtTr(
+              tr("Delete %d merged session(s) (%d raw database records)? This cannot be undone."),
+              mergedRowCount!,
+              ids.length,
+            )
+          : fmtTr(tr("Delete %d session(s)? This cannot be undone."), ids.length)
         : fmtTr(
             tr("Delete every session of %s between %s and %s?"),
             game ? "“" + title + "”" : tr("every visual novel"),
@@ -413,9 +426,16 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
         {["TIME READ", "VISUAL NOVELS", "SESSIONS"].map((s, i) => (
           <div className={"kpi" + i} key={s}>
             <div className="caps">{tr(s)}</div>
-            <div className="metric">
-              {[formatTime(data.seconds), data.rows.length, data.sessions][i]}
-            </div>
+            {i === 2 && mergeEnabled && data.mergedSessions != null ? (
+              <div className="metric metric-with-sub">
+                <span>{data.mergedSessions}</span>
+                <span className="metric-sub">{fmtTr(tr("%d raw"), data.sessions)}</span>
+              </div>
+            ) : (
+              <div className="metric">
+                {[formatTime(data.seconds), data.rows.length, data.sessions][i]}
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -538,7 +558,7 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
           busy={busy}
           config={config}
           saveUi={saveUi}
-          onDelete={(ids) => askDelete(sessions, ids)}
+          onDelete={(ids, mergedRowCount) => askDelete(sessions, ids, mergedRowCount)}
           onPick={pick}
           onClose={() => setSessions(undefined)}
         />

@@ -1305,5 +1305,17 @@
   "Estimated speed (full script ÷ playtime)": "Estimated speed (full script ÷ playtime)",
   "Show the game file in Explorer": "Show the game file in Explorer",
   "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?": "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?",
-  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?"
+  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?",
+  "Jump to latest": "Jump to latest",
+  "Jump to latest (%d new)": "Jump to latest (%d new)",
+  "Finished — time not recorded": "Finished — time not recorded",
+  "Stop counting time for Finished games": "Stop counting time for Finished games",
+  "Games marked Finished will not record playtime or sessions. Discord Rich Presence still follows the Detection Presence toggle.": "Games marked Finished will not record playtime or sessions. Discord Rich Presence still follows the Detection Presence toggle.",
+  "Merge adjacent sessions visually": "Merge adjacent sessions visually",
+  "Max gap (minutes)": "Max gap (minutes)",
+  "Visually combines back-to-back sessions of the same game separated by less than the gap (AFK gaps are never added). Actual database records and raw playtime are never modified.": "Visually combines back-to-back sessions of the same game separated by less than the gap (AFK gaps are never added). Actual database records and raw playtime are never modified.",
+  "%d raw": "%d raw",
+  "%d sessions (%d raw)": "%d sessions (%d raw)",
+  "Merged from %d raw sessions:": "Merged from %d raw sessions:",
+  "Delete %d merged session(s) (%d raw database records)? This cannot be undone.": "Delete %d merged session(s) (%d raw database records)? This cannot be undone."
 }

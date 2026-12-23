@@ -172,6 +172,7 @@ export interface EngineStateSnapshot {
   total_seconds: number;
   presence_enabled: boolean;
   record_time: boolean;
+  time_suppressed_finished?: boolean;
   idle_seconds: number;
   pinned_exe: string | null;
   last_error: string;
@@ -466,6 +467,9 @@ export interface AppConfig {
   startup_exe?: string;
   idle_seconds?: number;
   record_time?: boolean;
+  stop_counting_finished_games?: boolean;
+  merge_sessions_enabled?: boolean;
+  merge_sessions_gap_minutes?: number;
   templates?: Record<string, TemplateConfig>;
   presence?: PresenceConfig;
   launchers?: LauncherEntry[];

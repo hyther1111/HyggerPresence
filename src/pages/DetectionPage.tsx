@@ -417,7 +417,7 @@ export function DetectionPage({
 
             {preview && (
               <>
-                <div>
+                <div className="detection-status-row">
                   <span
                     className="chip-label"
                     style={{
@@ -427,6 +427,11 @@ export function DetectionPage({
                   >
                     {status ? tr(status) : "\u2014"}
                   </span>
+                  {engineState?.time_suppressed_finished && (
+                    <span className="detection-suppressed-hint">
+                      {tr("Finished — time not recorded")}
+                    </span>
+                  )}
                 </div>
                 <div className="sub">
                   {fmtTr(tr("Total read  %s"), formatTime(liveTotal))}

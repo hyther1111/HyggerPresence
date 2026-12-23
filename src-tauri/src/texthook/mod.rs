@@ -66,8 +66,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const RECENT_TAIL_CACHE_CAP: usize = 20;
+const MAX_TRACKED_THREADS: usize = 256;
 const ANALYTICS_DB_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
-const ANALYTICS_UI_EMIT_INTERVAL: Duration = Duration::from_secs(1);
+const ANALYTICS_UI_EMIT_INTERVAL: Duration = Duration::from_secs(3);
+const UNSELECTED_THREAD_UI_THROTTLE: Duration = Duration::from_millis(500);
 
 /// Cancellable generation gate for `inject_delay_ms` during auto-attach.
 /// Invalidated immediately if the game exits, PID changes, or the user detaches manually.
@@ -327,6 +329,7 @@ struct InnerState {
     last_reading_tick: Option<Instant>,
     last_db_flush: Instant,
     last_ui_analytics_emit: Instant,
+    last_unselected_ui_emit: Instant,
     last_burst_logged_ms: u64,
     log_buffer: HookLogBuffer,
     last_error: String,
@@ -375,6 +378,7 @@ impl InnerState {
             last_reading_tick: None,
             last_db_flush: now,
             last_ui_analytics_emit: now,
+            last_unselected_ui_emit: now,
             last_burst_logged_ms: 0,
             log_buffer: HookLogBuffer::default(),
             last_error: String::new(),
@@ -436,6 +440,21 @@ impl InnerState {
     ) -> bool {
         if self.threads.contains_key(&key) {
             return false;
+        }
+        // Keep tracked threads strictly bounded over 8+ hour sessions (never evict selected threads).
+        if self.thread_order.len() >= MAX_TRACKED_THREADS {
+            if let Some(pos) = self
+                .thread_order
+                .iter()
+                .position(|k| !self.selected_threads.contains(k))
+            {
+                let evicted = self.thread_order.remove(pos);
+                self.threads.remove(&evicted);
+                self.deselected_by_user.remove(&evicted);
+                if self.last_output_thread == Some(evicted) {
+                    self.last_output_thread = None;
+                }
+            }
         }
         let handle = self.next_thread_handle;
         self.next_thread_handle = self.next_thread_handle.saturating_add(1);
@@ -1819,6 +1838,7 @@ impl TextHookService {
             st.last_reading_tick = None;
             st.last_db_flush = Instant::now();
             st.last_ui_analytics_emit = Instant::now();
+            st.last_unselected_ui_emit = Instant::now();
             st.last_burst_logged_ms = 0;
             st.last_error.clear();
             st.error_code.clear();
@@ -2255,7 +2275,12 @@ impl TextHookService {
                             info.last_text = preview_text;
                             info.raw_preview = preview_raw.into();
                             info.line_count += 1;
-                            state_dirty = true;
+                            if now_inst.saturating_duration_since(st.last_unselected_ui_emit)
+                                >= UNSELECTED_THREAD_UI_THROTTLE
+                            {
+                                st.last_unselected_ui_emit = now_inst;
+                                state_dirty = true;
+                            }
                         }
                         continue;
                     }
@@ -2739,7 +2764,8 @@ impl TextHookService {
         target: Option<(u32, String, String, String, String, GameHookProfile)>,
     ) {
         if !self.enabled() { return; }
-        let (status, record, idle, rollback) = (snapshot.status.clone(), snapshot.record_time,
+        let effective_record = snapshot.record_time && !snapshot.time_suppressed_finished;
+        let (status, record, idle, rollback) = (snapshot.status.clone(), effective_record,
             snapshot.idle_seconds, snapshot.idle_rollback_seconds);
         let svc = self.clone();
         let Some(session) = self.session() else { return };

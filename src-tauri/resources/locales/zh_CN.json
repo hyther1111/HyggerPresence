@@ -1305,5 +1305,17 @@
   "Estimated speed (full script ÷ playtime)": "预估阅读速度（全文字数 ÷ 游玩时间）",
   "Show the game file in Explorer": "在文件资源管理器中显示游戏文件",
   "This game is linked to a folder only.\n\nOpen Game Details to choose a game file (.exe, .lnk, .bat)?": "此游戏仅关联了文件夹。\n\n要打开游戏详情选择游戏文件（.exe、.lnk、.bat）吗？",
-  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "尚未关联游戏文件。\n\n要打开编辑器选择文件（.exe、.lnk、.bat）吗？"
+  "No game file linked.\n\nOpen the editor to choose one (.exe, .lnk, .bat)?": "尚未关联游戏文件。\n\n要打开编辑器选择文件（.exe、.lnk、.bat）吗？",
+  "Jump to latest": "跳至最新",
+  "Jump to latest (%d new)": "跳至最新（%d 条新内容）",
+  "Finished — time not recorded": "已完成 — 不记录时间",
+  "Stop counting time for Finished games": "已完成的游戏停止计算游玩时间",
+  "Games marked Finished will not record playtime or sessions. Discord Rich Presence still follows the Detection Presence toggle.": "标记为「已完成」的游戏将不会记录游玩时间或阅读记录。Discord 动态状态仍按检测页面的状态开关控制。",
+  "Merge adjacent sessions visually": "视觉合并相邻阅读记录",
+  "Max gap (minutes)": "最大间隔（分钟）",
+  "Visually combines back-to-back sessions of the same game separated by less than the gap (AFK gaps are never added). Actual database records and raw playtime are never modified.": "将同一作品间隔小于设定值的连续阅读记录在界面上合并显示（不会计入挂机间隔）。实际数据库记录与原始游玩时间绝不会被修改。",
+  "%d raw": "原始 %d 条",
+  "%d sessions (%d raw)": "%d 次阅读（原始 %d 条）",
+  "Merged from %d raw sessions:": "合并自 %d 条原始记录：",
+  "Delete %d merged session(s) (%d raw database records)? This cannot be undone.": "确定要删除 %d 条合并记录（共 %d 条原始数据库记录）吗？此操作无法撤销。"
 }

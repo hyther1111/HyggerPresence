@@ -37,10 +37,19 @@ import type {
 const Sidebar = memo(SidebarView);
 const TitleBar = memo(TitleBarView);
 const StatusBar = memo(StatusBarView);
-const StatsPage = memo(StatsView);
-const ScreenshotsPage = memo(ScreenshotsView);
+const keepInactive = <P extends { active: boolean }>(prev: P, next: P) => {
+  if (!prev.active && !next.active) return true;
+  const keys = Object.keys(next) as (keyof P)[];
+  if (keys.length !== Object.keys(prev).length) return false;
+  for (const k of keys) {
+    if (!Object.is(prev[k], next[k])) return false;
+  }
+  return true;
+};
+const StatsPage = memo(StatsView, keepInactive);
+const ScreenshotsPage = memo(ScreenshotsView, keepInactive);
 const TextHookPage = memo(TextHookView);
-const DetectionPage = memo(DetectionView);
+const DetectionPage = memo(DetectionView, keepInactive);
 const LibraryPage = memo(LibraryView);
 const SettingsPage = memo(SettingsView);
 
@@ -105,6 +114,9 @@ export default function App() {
   const [flashMessage, setFlashMessage] = useState<string | null>(null);
 
   const flashTimerRef = useRef<number | null>(null);
+  const trRef = useRef(tr);
+  trRef.current = tr;
+  const lastTextHookSettingsJsonRef = useRef<string>("");
   const configRef = useRef<AppConfig>(config);
   configRef.current = config;
   const libraryRef = useRef<LibraryPageHandle | null>(null);
@@ -166,7 +178,13 @@ export default function App() {
   const updateHint = readyHint || (pendingUpdate ? tr("Restart to install the update") : "");
 
   const syncTextHookSettings = useCallback((settings: NonNullable<AppConfig["texthook"]>) => {
-    if (JSON.stringify(configRef.current.texthook) === JSON.stringify(settings)) return;
+    const serialized = JSON.stringify(settings);
+    if (serialized === lastTextHookSettingsJsonRef.current) return;
+    if (JSON.stringify(configRef.current.texthook) === serialized) {
+      lastTextHookSettingsJsonRef.current = serialized;
+      return;
+    }
+    lastTextHookSettingsJsonRef.current = serialized;
     configRef.current = { ...configRef.current, texthook: settings };
     setConfig(prev => ({ ...prev, texthook: settings }));
   }, []);
@@ -277,7 +295,7 @@ export default function App() {
       listen("updater://restarting", () => {
         if (alive) {
           setPendingUpdate(true);
-          setFlashMessage(tr("Restarting to finish the update\u2026"));
+          setFlashMessage(trRef.current("Restarting to finish the update\u2026"));
         }
       }),
     ];
@@ -288,7 +306,7 @@ export default function App() {
         void p.then((unlisten) => unlisten()).catch(() => {});
       }
     };
-  }, [tr]);
+  }, [setEngineState]);
 
   useEffect(() => {
     const vndbTimer = window.setTimeout(() => {
@@ -301,7 +319,7 @@ export default function App() {
     return () => {
       window.clearTimeout(vndbTimer);
     };
-  }, [tr]);
+  }, []);
 
   const handleSelectTab = useCallback((index: NavIndex) => setActiveTab(index), []);
 
@@ -489,6 +507,26 @@ export default function App() {
 
   const game = engineState?.game;
   const activeKey = gameIdentityKey(game);
+  const textHookGame = useMemo<GameEntry | null>(
+    () =>
+      game
+        ? {
+            title: game.title,
+            original: game.original,
+            exe: game.exe,
+            vndb_id: game.vndb_id,
+            texthook: game.texthook?.codepage ? { codepage: game.texthook.codepage } : undefined,
+          }
+        : null,
+    [
+      activeKey,
+      game?.title,
+      game?.original,
+      game?.exe,
+      game?.vndb_id,
+      game?.texthook?.codepage,
+    ],
+  );
   const runningKey = useMemo(() => {
     if (!game) return "";
     const match = games.find((entry) => game.exe && entry.exe === game.exe &&
@@ -534,6 +572,7 @@ export default function App() {
           <section className="page-panel" data-active={activeTab === 0 ? "true" : "false"}>
             <LibraryPage
               ref={libraryRef}
+              active={refreshTab === 0}
               games={games}
               config={config}
               runningKey={runningKey}
@@ -592,7 +631,7 @@ export default function App() {
               configuredEnabled={!!config.texthook?.enabled}
               onSettings={syncTextHookSettings}
               active={refreshTab === 4}
-              engineState={engineState}
+              activeGame={textHookGame}
               flash={flashStatus}
             />
           </section>

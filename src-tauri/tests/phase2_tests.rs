@@ -1675,3 +1675,141 @@ fn checkpoints_reopen_exactly_and_keep_the_afk_tail_reversible() {
     drop(stats);
     durable(190.5, 4);
 }
+
+#[test]
+fn test_engine_stop_counting_finished_games_default_suppression_presence_and_mid_session_toggles() {
+    use hygger_presence_lib::texthook::config::TextHookSettings;
+    use hygger_presence_lib::texthook::TextHookService;
+
+    let dir = test_tempdir();
+    let database = dir.path().join("stats.db");
+    let stats = Arc::new(StatsStore::open(&database));
+    let env = MockEnv::new();
+    let rpc_log = Arc::new(Mutex::new(MockRpcLog {
+        updates: vec![],
+        clears: 0,
+        fail_on_image: None,
+        always_error: None,
+    }));
+    let mut eng = Engine::with_backends(
+        "test-client".to_string(),
+        default_engine_templates(),
+        json!({}),
+        json!({}),
+        Some(stats.clone()),
+        Some(300.0),
+        true,
+        env.clone(),
+        Arc::new(MockRpcConnector { log: rpc_log.clone() }),
+    );
+
+    let exe = r"C:\Fixture\finished_vn.exe";
+    eng.games.push(json!({
+        "title": "Finished VN",
+        "original": "Finished VN",
+        "exe": exe,
+        "vndb_id": "v9001",
+        "vndb_labels": ["Finished"],
+        "total_seconds": 3600.0
+    }));
+    env.set_proc(42, 1, "finished_vn.exe", Some(exe));
+    env.state.lock().unwrap().fg_pid = Some(42);
+
+    // 1. Default OFF: Finished game counts time normally and pushes Discord Presence.
+    assert!(!eng.stop_counting_finished_games);
+    eng.tick_at(1000.0);
+    assert!(eng.state_snapshot().clock_running);
+    assert!(!eng.state_snapshot().time_suppressed_finished);
+    eng.tick_at(1030.0);
+    assert!((eng.session_seconds - 30.0).abs() < 1e-6);
+    assert!((eng.total_seconds - 3630.0).abs() < 1e-6);
+    // Flush via switch to Paused so DB records the 30s baseline.
+    env.state.lock().unwrap().fg_pid = Some(9999);
+    eng.tick_at(1030.0);
+    assert_eq!(stats.total("1970-01-01", "2099-12-31"), (30.0, 1));
+    assert!(eng.presence_enabled);
+
+    // 2. Enable "Stop counting time for Finished games":
+    //    - Records 0 playtime, 0 60s checkpoints, 0 DB ticks/writes.
+    //    - Preserves total >= session invariant.
+    //    - Leaves Discord Presence eligibility 100% controlled by presence_enabled!
+    eng.set_stop_counting_finished_games_at(true, 1040.0);
+    let reader = rusqlite::Connection::open(&database).unwrap();
+    let db_ver = || {
+        reader
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let ver_before = db_ver();
+
+    env.state.lock().unwrap().fg_pid = Some(42);
+    for t in [1050.0, 1110.0, 1170.0, 1230.0, 1300.0] {
+        eng.tick_at(t);
+        let snap = eng.state_snapshot();
+        assert!(!snap.clock_running);
+        assert!(snap.time_suppressed_finished);
+        assert!(snap.record_time); // Global Record Time toggle stays untouched!
+        assert!(snap.presence_enabled); // Presence toggle stays untouched!
+        assert!(snap.total_seconds >= snap.session_seconds);
+        assert!((snap.total_seconds - 3630.0).abs() < 1e-6);
+        assert_eq!(snap.pending_seconds, 0.0);
+    }
+    assert_eq!(db_ver(), ver_before, "0 DB writes while Finished game is suppressed");
+    assert_eq!(stats.total("1970-01-01", "2099-12-31"), (30.0, 1));
+    // Verify Discord Presence still received active push while suppressed when presence_enabled == true!
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(
+        !rpc_log.lock().unwrap().updates.is_empty(),
+        "Discord Presence must stay active when Presence is ON even if Finished time is suppressed"
+    );
+
+    // Verify TextHookService does NOT accumulate hook_reading_seconds when suppressed.
+    let hook = TextHookService::with_dirs(
+        dir.path().join("hook"),
+        dir.path().to_path_buf(),
+        TextHookSettings { enabled: true, ..Default::default() },
+    );
+    let snap_suppressed = eng.state_snapshot();
+    hook.on_engine_status_change(
+        snap_suppressed.status.as_deref(),
+        snap_suppressed.record_time && !snap_suppressed.time_suppressed_finished,
+        snap_suppressed.idle_seconds,
+        0.0,
+    );
+    assert_eq!(hook.snapshot().analytics.hook_reading_seconds, 0.0);
+
+    // 3. Unmark Finished mid-session -> resumes counting cleanly!
+    let mut unmarked = eng.games.clone();
+    unmarked[0]["vndb_labels"] = json!(["Playing"]);
+    eng.update_games_at(unmarked, 1310.0);
+    assert!(!eng.state_snapshot().time_suppressed_finished);
+    assert!(eng.state_snapshot().clock_running);
+    eng.tick_at(1355.0); // +45s active reading!
+    assert!((eng.total_seconds - 3675.0).abs() < 1e-6);
+
+    // 4. Mark Finished mid-session while actively reading -> flushes accrued +45s cleanly & stops!
+    let mut marked_again = eng.games.clone();
+    marked_again[0]["vndb_labels"] = json!(["Finished"]);
+    eng.update_games_at(marked_again, 1355.0);
+    assert!(eng.state_snapshot().time_suppressed_finished);
+    assert!(!eng.state_snapshot().clock_running);
+    assert_eq!(stats.total("1970-01-01", "2099-12-31"), (75.0, 2)); // 30s + 45s cleanly banked!
+    let ver_after_mark = db_ver();
+    eng.tick_at(1500.0); // +145s later: still 0 additional time & 0 DB writes!
+    assert!((eng.total_seconds - 3675.0).abs() < 1e-6);
+    assert_eq!(db_ver(), ver_after_mark);
+
+    // 5. Turn setting OFF mid-session -> resumes counting cleanly!
+    eng.set_stop_counting_finished_games_at(false, 1510.0);
+    assert!(!eng.state_snapshot().time_suppressed_finished);
+    assert!(eng.state_snapshot().clock_running);
+    eng.tick_at(1530.0); // +20s!
+    assert!((eng.total_seconds - 3695.0).abs() < 1e-6);
+
+    // 6. Turn setting ON mid-session -> flushes the +20s cleanly & pauses again!
+    eng.set_stop_counting_finished_games_at(true, 1530.0);
+    assert!(eng.state_snapshot().time_suppressed_finished);
+    assert!(!eng.state_snapshot().clock_running);
+    assert_eq!(stats.total("1970-01-01", "2099-12-31"), (95.0, 3)); // 30 + 45 + 20 = 95s!
+    eng.close();
+}

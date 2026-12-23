@@ -18,6 +18,9 @@ pub const TIMEFORMAT: &str = SMART_TIME_FORMAT;
 pub const COVER_WIDTH_DEFAULT: i64 = 168;
 pub const COVER_WIDTH_MIN: i64 = 110;
 pub const COVER_WIDTH_MAX: i64 = 300;
+pub const MERGE_SESSIONS_GAP_DEFAULT: i64 = 3;
+pub const MERGE_SESSIONS_GAP_MIN: i64 = 1;
+pub const MERGE_SESSIONS_GAP_MAX: i64 = 60;
 pub const SORT_BY_DEFAULT: &str = "default";
 pub const SORT_DIR_DEFAULT: &str = "asc";
 pub const VALID_SORT_BY: &[&str] = &[
@@ -48,6 +51,25 @@ pub fn clamp_cover_width(val: Option<&Value>) -> i64 {
     parsed
         .unwrap_or(COVER_WIDTH_DEFAULT)
         .clamp(COVER_WIDTH_MIN, COVER_WIDTH_MAX)
+}
+
+/// Parse and clamp `config.merge_sessions_gap_minutes` into `1..=60` (default `3`).
+pub fn clamp_merge_sessions_gap(val: Option<&Value>) -> i64 {
+    let parsed = match val {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64)),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i64),
+        _ => None,
+    };
+    parsed
+        .unwrap_or(MERGE_SESSIONS_GAP_DEFAULT)
+        .clamp(MERGE_SESSIONS_GAP_MIN, MERGE_SESSIONS_GAP_MAX)
 }
 
 fn normalize_sort_by(val: Option<&Value>) -> &'static str {
@@ -170,6 +192,9 @@ pub fn default_config() -> Value {
         "close_to_tray": true,
         "idle_seconds": 300,
         "record_time": true,
+        "stop_counting_finished_games": false,
+        "merge_sessions_enabled": false,
+        "merge_sessions_gap_minutes": MERGE_SESSIONS_GAP_DEFAULT,
         "window": {},
         "ui": {
             "font_family": "",
@@ -508,6 +533,26 @@ fn load_config_base(path: &Path) -> Value {
             }
             shot.remove("screen_hotkey");
         }
+
+        // Normalize Phase 2 tracking & visual session-merge preferences safely.
+        let stop_finished = merged_map
+            .get("stop_counting_finished_games")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        merged_map.insert(
+            "stop_counting_finished_games".to_string(),
+            Value::Bool(stop_finished),
+        );
+        let merge_enabled = merged_map
+            .get("merge_sessions_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        merged_map.insert(
+            "merge_sessions_enabled".to_string(),
+            Value::Bool(merge_enabled),
+        );
+        let merge_gap = clamp_merge_sessions_gap(merged_map.get("merge_sessions_gap_minutes"));
+        merged_map.insert("merge_sessions_gap_minutes".to_string(), json!(merge_gap));
     }
 
     merged
@@ -565,6 +610,26 @@ fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     };
     if let Some(ui_map) = out.get_mut("ui").and_then(Value::as_object_mut) {
         sanitize_ui_fields_if_present(ui_map);
+    }
+    if let Some(out_map) = out.as_object_mut() {
+        if out_map.contains_key("stop_counting_finished_games") {
+            let v = out_map
+                .get("stop_counting_finished_games")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            out_map.insert("stop_counting_finished_games".to_string(), Value::Bool(v));
+        }
+        if out_map.contains_key("merge_sessions_enabled") {
+            let v = out_map
+                .get("merge_sessions_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            out_map.insert("merge_sessions_enabled".to_string(), Value::Bool(v));
+        }
+        if out_map.contains_key("merge_sessions_gap_minutes") {
+            let g = clamp_merge_sessions_gap(out_map.get("merge_sessions_gap_minutes"));
+            out_map.insert("merge_sessions_gap_minutes".to_string(), json!(g));
+        }
     }
     if out.is_object() {
         out = drop_defaults(&out, &default_config());

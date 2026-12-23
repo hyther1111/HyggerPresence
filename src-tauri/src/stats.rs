@@ -53,6 +53,123 @@ pub struct SessionRow {
 pub struct TotalStat {
     pub seconds: f64,
     pub sessions: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_sessions: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConstituentSession {
+    pub id: i64,
+    pub day: String,
+    pub start_ts: i64,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VisualSessionRow {
+    pub id: i64,
+    pub day: String,
+    pub title: String,
+    pub seconds: f64,
+    pub start_ts: i64,
+    pub raw_ids: Vec<i64>,
+    pub parts: Vec<ConstituentSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MergedSessionsPage {
+    pub rows: Vec<VisualSessionRow>,
+    pub merged_count: usize,
+    pub raw_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawSessionForMerge {
+    pub id: i64,
+    pub game_key: String,
+    pub day: String,
+    pub title: String,
+    pub start_ts: i64,
+    pub seconds: f64,
+}
+
+/// Pure visual-only session merging (NEVER mutates SQLite rows or raw time).
+///
+/// Groups sessions by `game_key`, sorts chronologically by `(start_ts, id)`, and chains adjacent
+/// same-game sessions whenever `max(0.0, next.start_ts - block_end) < gap_minutes * 60.0`.
+/// Merged length equals the sum of actual reading seconds ONLY (never includes AFK gaps).
+/// Results are sorted descending matching the sessions table (`day DESC, start_ts DESC, id DESC`).
+pub fn merge_visual_sessions(
+    raw: Vec<RawSessionForMerge>,
+    gap_minutes: i64,
+) -> Vec<VisualSessionRow> {
+    let threshold_secs = (gap_minutes.clamp(1, 60) as f64) * 60.0;
+    let mut by_game: HashMap<String, Vec<RawSessionForMerge>> = HashMap::new();
+    for item in raw {
+        by_game.entry(item.game_key.clone()).or_default().push(item);
+    }
+
+    let mut merged: Vec<VisualSessionRow> = Vec::new();
+    for mut group in by_game.into_values() {
+        group.sort_by(|a, b| a.start_ts.cmp(&b.start_ts).then_with(|| a.id.cmp(&b.id)));
+        let mut current: Option<(VisualSessionRow, f64)> = None;
+
+        for s in group {
+            let secs = if s.seconds.is_finite() {
+                s.seconds.max(0.0)
+            } else {
+                0.0
+            };
+            let s_start = s.start_ts as f64;
+            let s_end = s_start + secs;
+            let part = ConstituentSession {
+                id: s.id,
+                day: s.day.clone(),
+                start_ts: s.start_ts,
+                seconds: secs,
+            };
+
+            if let Some((ref mut block, ref mut block_end)) = current {
+                let gap = (s_start - *block_end).max(0.0);
+                if gap < threshold_secs {
+                    block.seconds += secs;
+                    if s_end > *block_end {
+                        *block_end = s_end;
+                    }
+                    block.raw_ids.push(s.id);
+                    block.parts.push(part);
+                    continue;
+                }
+            }
+
+            if let Some((done, _)) = current.take() {
+                merged.push(done);
+            }
+            current = Some((
+                VisualSessionRow {
+                    id: s.id,
+                    day: s.day,
+                    title: s.title,
+                    seconds: secs,
+                    start_ts: s.start_ts,
+                    raw_ids: vec![s.id],
+                    parts: vec![part],
+                },
+                s_end,
+            ));
+        }
+        if let Some((done, _)) = current {
+            merged.push(done);
+        }
+    }
+
+    merged.sort_by(|a, b| {
+        b.day
+            .cmp(&a.day)
+            .then_with(|| b.start_ts.cmp(&a.start_ts))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    merged
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -717,6 +834,110 @@ impl StatsStore {
             row.get::<_, i64>(0)
         })
         .unwrap_or(0)
+    }
+
+    fn raw_sessions_for_merge(
+        &self,
+        day_from: &str,
+        day_to: &str,
+        title: Option<&str>,
+        vndb_id: Option<&str>,
+        query: Option<&str>,
+    ) -> Vec<RawSessionForMerge> {
+        let guard = self.checkout();
+        let Some(ref conn) = *guard else {
+            return Vec::new();
+        };
+        let mut sql = String::from(
+            "SELECT id, COALESCE(NULLIF(vndb_id,''), COALESCE(NULLIF(title,''), exe_name, '?')), \
+             day, COALESCE(NULLIF(title,''), exe_name, vndb_id, '?'), seconds, start_ts \
+             FROM sessions WHERE day BETWEEN ? AND ?",
+        );
+        let mut values: Vec<SqlValue> = vec![
+            SqlValue::Text(day_from.to_string()),
+            SqlValue::Text(day_to.to_string()),
+        ];
+        let (where_sql, extra) = Self::session_filter(title, vndb_id);
+        sql.push_str(&where_sql);
+        values.extend(extra.into_iter().map(SqlValue::Text));
+
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(values), |row| {
+            Ok(RawSessionForMerge {
+                id: row.get(0)?,
+                game_key: row.get::<_, Option<String>>(1)?.unwrap_or_else(|| "?".into()),
+                day: row.get(2)?,
+                title: row.get::<_, Option<String>>(3)?.unwrap_or_else(|| "?".into()),
+                seconds: row.get(4)?,
+                start_ts: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            })
+        }) else {
+            return Vec::new();
+        };
+
+        let needle = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            if let Some(ref q) = needle {
+                let hay = format!("{} {}", item.title, item.day).to_lowercase();
+                if !hay.contains(q.as_str()) {
+                    continue;
+                }
+            }
+            out.push(item);
+        }
+        out
+    }
+
+    /// Visually merge adjacent same-game sessions across the full filtered range + optional search,
+    /// then paginate post-merge so no merged block is ever split across page boundaries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merged_sessions(
+        &self,
+        day_from: &str,
+        day_to: &str,
+        title: Option<&str>,
+        vndb_id: Option<&str>,
+        query: Option<&str>,
+        gap_minutes: i64,
+        limit: Option<i64>,
+        offset: i64,
+    ) -> MergedSessionsPage {
+        let raw = self.raw_sessions_for_merge(day_from, day_to, title, vndb_id, query);
+        let raw_count = raw.len();
+        let all_merged = merge_visual_sessions(raw, gap_minutes);
+        let merged_count = all_merged.len();
+        let start = (offset.max(0) as usize).min(merged_count);
+        let rows = match limit.filter(|&l| l > 0) {
+            Some(lim) => {
+                let end = start.saturating_add(lim as usize).min(merged_count);
+                all_merged[start..end].to_vec()
+            }
+            None => all_merged[start..].to_vec(),
+        };
+        MergedSessionsPage {
+            rows,
+            merged_count,
+            raw_count,
+        }
+    }
+
+    /// Count visually merged sessions in `[day_from, day_to]` without mutating the database.
+    pub fn count_merged_sessions(
+        &self,
+        day_from: &str,
+        day_to: &str,
+        title: Option<&str>,
+        vndb_id: Option<&str>,
+        gap_minutes: i64,
+    ) -> usize {
+        let raw = self.raw_sessions_for_merge(day_from, day_to, title, vndb_id, None);
+        merge_visual_sessions(raw, gap_minutes).len()
     }
 
     pub fn first_day(&self) -> Option<String> {

@@ -68,6 +68,9 @@ export function StatusBar({ engine, flashMessage, maximized }: StatusBarProps) {
           <strong>:</strong> {preview.title || ""}{" "}
           &nbsp;&bull;&nbsp; {tr("Session")} {sessionStr} &nbsp;&bull;&nbsp;{" "}
           {tr("Total")} {totalStr}
+          {engine?.time_suppressed_finished && (
+            <> &nbsp;&bull;&nbsp; {tr("Finished — time not recorded")}</>
+          )}
         </span>
       </>
     );
