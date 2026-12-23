@@ -630,7 +630,23 @@ async function run() {
             if (cmd === "texthook_logs_cmd") return [];
             if (cmd === "texthook_analytics_cmd") return structuredClone(analytics);
             if (cmd === "texthook_history_page_cmd") {
-              return { game_key: "v1", entries: [], file_size_bytes: 0, total_lines: 0, total_lines_exact: true, has_more: false, next_before_offset: 0 };
+              const gkey = args.gameKey || hook.target_game_key || "v1";
+              const stored = (window.__hookHistoryStore && window.__hookHistoryStore[gkey]) || [];
+              const before = args.beforeByteOffset;
+              const filtered = before != null ? stored.filter((e) => e.id < before) : stored;
+              const lim = args.limit || 150;
+              const slice = filtered.slice(-lim);
+              const hasMore = filtered.length > slice.length;
+              const fileSize = stored.length ? stored[stored.length - 1].id + 140 : 0;
+              return {
+                game_key: gkey,
+                entries: slice,
+                file_size_bytes: fileSize,
+                total_lines: stored.length,
+                total_lines_exact: true,
+                has_more: hasMore,
+                next_before_offset: slice[0]?.id ?? 0,
+              };
             }
             if (cmd === "stats_total_cmd") {
               const rawSecs = history.reduce((a, b) => a + b.seconds, 0);
@@ -851,6 +867,143 @@ async function run() {
       assert.ok(bench.avgPaintMs < 80, "tab switch avg paint must stay fast after 5000 lines: " + bench.avgPaintMs);
       assert.ok((await el(".th-right-tab").first().innerText()).includes("5,000"), "total count reflects full 5,000 lines");
       assert.equal(await el(".th-load-older-btn").count(), 1, "older lines remain accessible via Load older lines");
+      // Verify the live 5,000-line burst stayed pinned to the tail all the way to line 5000 (never froze at line 250!)
+      await el(".th-history-row").filter({ hasText: "第5000行の台詞テスト" }).waitFor();
+      assert.equal(await el(".th-jump-latest-btn").count(), 0, "live 5000-line stream must not falsely detach tail");
+
+      // 1b. Scroll-up live lines -> manual scroll down -> Jump to latest continuity (never drops intermediate lines!)
+      await nav(4);
+      await el(".th-history-list").waitFor();
+      await p.evaluate(() => {
+        const list = document.querySelector(".th-history-list");
+        // Scroll up to mid-list (above >24px top edge so Load older doesn't fire yet, detachedTail still false)
+        list.scrollTop = 100;
+        list.dispatchEvent(new Event("scroll"));
+      });
+      await p.evaluate(() => {
+        const baseMs = 1700090000000;
+        let offset = 900000;
+        const batch = [];
+        for (let i = 1; i <= 3; i++) {
+          offset += 140;
+          batch.push({
+            replaces_tail: false,
+            game_key: "v1",
+            file_size_bytes: offset,
+            entry: { id: offset - 140, ts: baseMs + i * 1000, session: "s-1", text: `Scrolled-up line #${i}` },
+          });
+        }
+        window.__hookHistoryStore = {
+          v1: Array.from({ length: 4 }, (_, i) => ({
+            id: 900000 + i * 140,
+            ts: baseMs + (i + 1) * 1000,
+            session: "s-1",
+            text: `Scrolled-up line #${i + 1}`,
+          })),
+        };
+        window.emit("texthook://history-append", batch);
+      });
+      await el(".th-jump-latest-btn").filter({ hasText: "Jump to latest (3 new)" }).waitFor();
+      // Manually scrolling back to bottom and receiving another line MUST NOT drop the 3 unread lines!
+      await p.evaluate(() => {
+        const list = document.querySelector(".th-history-list");
+        list.scrollTop = list.scrollHeight;
+        list.dispatchEvent(new Event("scroll"));
+        window.emit("texthook://history-append", [{
+          replaces_tail: false,
+          game_key: "v1",
+          file_size_bytes: 900000 + 4 * 140,
+          entry: { id: 900000 + 3 * 140, ts: 1700090004000, session: "s-1", text: "Scrolled-up line #4" },
+        }]);
+      });
+      await el(".th-jump-latest-btn").filter({ hasText: "Jump to latest (4 new)" }).waitFor();
+      await el(".th-jump-latest-btn").click();
+      await el(".th-history-row").filter({ hasText: "Scrolled-up line #1" }).waitFor();
+      await el(".th-history-row").filter({ hasText: "Scrolled-up line #4" }).waitFor();
+      assert.equal(await el(".th-jump-latest-btn").count(), 0);
+
+      // 1c. Hidden-tab 250+ line + replaces_tail buffering AND hidden-tab game switch
+      await nav(0); // Hide TextHookPage
+      await p.evaluate(() => {
+        const baseMs = 1700100000000;
+        let offset = 1000000;
+        const batch = [];
+        for (let i = 1; i <= 230; i++) {
+          const lineId = offset;
+          offset += 140;
+          batch.push({
+            replaces_tail: false,
+            game_key: "v1",
+            file_size_bytes: offset,
+            entry: { id: lineId, ts: baseMs + i * 1000, session: "s-2", text: `Hidden line ${i} prefix` },
+          });
+          if (i % 25 === 0) {
+            offset += 20;
+            batch.push({
+              replaces_tail: true,
+              game_key: "v1",
+              file_size_bytes: offset,
+              entry: { id: lineId, ts: baseMs + i * 1000, session: "s-2", text: `Hidden line ${i} prefix -> extended!` },
+            });
+          }
+        }
+        window.emit("texthook://history-append", batch);
+      });
+      await nav(4); // Return to TextHookPage
+      await el(".th-history-row").filter({ hasText: "Hidden line 225 prefix -> extended!" }).waitFor();
+      assert.equal(await el(".th-history-row").count(), 200, "hidden-tab flush stays capped at 200 rows");
+      assert.equal(
+        await el(".th-history-row").filter({ hasText: /^Hidden line 225 prefix$/ }).count(),
+        0,
+        "replaces_tail cleanly replaced prefix without duplicate",
+      );
+      // Hidden-tab lifecycle game switch (v1 -> v2) must immediately track v2 lines!
+      await nav(0);
+      await p.evaluate(() => {
+        window.__hookHistoryStore = { ...window.__hookHistoryStore, v2: [] };
+        window.emit("texthook://state", {
+          install_status: { status: "installed", version: "1", installed_at: "", hook_dir: "" },
+          installing: false,
+          settings: { enabled: true, auto_attach: true, auto_copy: false, auto_copy_lines: 1, copy_paused: false, pause_hotkey: "Ctrl+Shift+P", flush_delay_ms: 200, dedup_repeated_chars: true, merge_line_breaks: false, remove_spaces: false, drop_consecutive_duplicates: true, codepage: 932, count_skipped_in_progress: false, max_buffer_size: 3000, max_cache_len: 1000, max_output_len: 1000, inject_delay_ms: 0, win32_generic_hooks: false, auto_select_matching_contexts: false, text_filters: [] },
+          state: "attached",
+          attached_pid: 5555,
+          target_arch: "x64",
+          target_arch_label: "64-bit",
+          target_game_title: "Beta",
+          target_game_key: "v2",
+          target_exe_lower: "c:\\fixture\\beta.exe",
+          target_vndb_id: "v2",
+          threads: [],
+          selected_thread_id: null,
+          selected_thread_ids: [],
+          selected_handles: [],
+          selected_thread_sig: null,
+          saved_selected_threads: [],
+          saved_hook_codes: [],
+          active_codepage: 932,
+          has_codepage_override: false,
+          use_custom_hook_settings: false,
+          effective_host_settings: { codepage: 932, flush_delay_ms: 200, max_buffer_size: 3000, max_cache_len: 1000, max_output_len: 1000, inject_delay_ms: 0, win32_generic_hooks: false },
+          effective_text_filters: [],
+          current_session_id: "s-v2",
+          burst_throttled: false,
+          history_file_size_bytes: 0,
+          history_count: 0,
+          analytics: { game_key: "v2", session_total_chars: 12, session_unique_chars: 12, session_skipped_lines: 0, session_reading_seconds: 10, session_speed_cph: null, session_speed_with_punct_cph: null, total_chars_read: 12, unique_chars_read: 12, skipped_lines: 0, hook_reading_seconds: 10, overall_speed_cph: null, overall_speed_with_punct_cph: null, skip_active: false, progress_mode: "japanese_jiten", progress_mode_explicit: false, progress_language: "jp", cn_ratio: 0.5, custom_target_chars: 0, jiten_chars: 0, jiten_url: "", jiten_title: "", jiten_fetched_at: 0, target_chars: null, progress_percent: null, remaining_chars: null, estimated_remaining_seconds: null, is_estimated: false },
+          log_count: 0,
+          last_error: "",
+          error_code: "",
+        });
+        window.emit("texthook://history-append", [{
+          replaces_tail: false,
+          game_key: "v2",
+          file_size_bytes: 140,
+          entry: { id: 0, ts: 1700200000000, session: "s-v2", text: "Game B live line captured while hidden!" },
+        }]);
+      });
+      await nav(4);
+      await el(".th-history-row").filter({ hasText: "Game B live line captured while hidden!" }).waitFor();
+      assert.match(await el(".texthook-subbar").innerText(), /Beta/);
 
       // 2. Settings toggles for Finished-game suppression & Visual session merge (defaults OFF)
       await nav(5);

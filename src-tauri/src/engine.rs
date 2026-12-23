@@ -323,6 +323,22 @@ pub struct EngineStateSnapshot {
     pub card_shown: bool,
     #[serde(skip)]
     pub preview_revision: u64,
+    #[serde(skip)]
+    pub tracked_pids_sig: u64,
+}
+
+fn pids_signature(pids: &HashSet<u32>) -> u64 {
+    if pids.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<u32> = pids.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for pid in sorted {
+        h ^= pid as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Compact diff key so we only emit Tauri frontend events when visible UI state changed.
@@ -331,6 +347,7 @@ pub struct StateDiffKey {
     pub clock_running: bool,
     pub stats_revision: u64,
     pub preview_revision: u64,
+    pub tracked_pids_sig: u64,
     pub game_key: Option<GameKey>,
     pub status: Option<String>,
     pub preview_title: String,
@@ -355,6 +372,7 @@ impl StateDiffKey {
         self.clock_running == other.clock_running
             && self.stats_revision == other.stats_revision
             && self.preview_revision == other.preview_revision
+            && self.tracked_pids_sig == other.tracked_pids_sig
             && self.game_key == other.game_key
             && self.status == other.status
             && self.preview_title == other.preview_title
@@ -383,6 +401,7 @@ impl EngineStateSnapshot {
             clock_running: self.clock_running,
             stats_revision: self.stats_revision,
             preview_revision: self.preview_revision,
+            tracked_pids_sig: self.tracked_pids_sig,
             game_key: self.game.as_ref().map(game_key),
             status: self.status.clone(),
             preview_title: self
@@ -982,6 +1001,7 @@ impl Engine {
             rpc_connected: rpc_st.connected,
             card_shown: rpc_st.card_shown,
             preview_revision: self.preview_revision,
+            tracked_pids_sig: pids_signature(&self.tracked_pids),
         }
     }
 
@@ -3280,6 +3300,7 @@ impl EngineService {
                             || old.clock_running != key.clock_running
                             || old.stats_revision != key.stats_revision
                             || old.time_suppressed_finished != key.time_suppressed_finished
+                            || old.tracked_pids_sig != key.tracked_pids_sig
                     });
                     if (structural_changed
                         && (transition || last_emit.elapsed() >= min_gap || !woke_early))

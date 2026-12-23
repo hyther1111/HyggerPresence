@@ -3167,7 +3167,7 @@ mod tests {
             for (_, line) in cases {
                 assert_eq!(clean_text_line(line, &settings.pipeline_config()), line);
             }
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
             let svc = TextHookService::with_dirs(dir.path().join("hook"), dir.path().into(), settings);
             let key = ThreadKey { pid: 1, addr: 0x54e73, ctx: 0, ctx2: 0 };
             {

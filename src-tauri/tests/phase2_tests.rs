@@ -1811,5 +1811,39 @@ fn test_engine_stop_counting_finished_games_default_suppression_presence_and_mid
     assert!(eng.state_snapshot().time_suppressed_finished);
     assert!(!eng.state_snapshot().clock_running);
     assert_eq!(stats.total("1970-01-01", "2099-12-31"), (95.0, 3)); // 30 + 45 + 20 = 95s!
+
+    // 7. Toggling global record_time OFF -> ON while Finished-suppressed must keep effective_record_time == false
+    //    (covers Tray Menu toggle_record_time & manual texthook_attach_active_cmd paths).
+    eng.set_record_time(false);
+    eng.set_record_time(true);
+    let snap_after_toggle = eng.state_snapshot();
+    assert!(snap_after_toggle.record_time);
+    assert!(snap_after_toggle.time_suppressed_finished);
+    assert!(!eng.effective_record_time());
+    assert!(!(snap_after_toggle.record_time && !snap_after_toggle.time_suppressed_finished));
+
+    // 8. Same-game launcher -> child PID handover changes tracked_pids_sig & breaks structural_eq
+    //    so lib.rs last_hook_dispatch re-dispatches Text Hook to the new child PID immediately.
+    eng.set_stop_counting_finished_games_at(false, 1540.0);
+    eng.tick_at(1541.0);
+    let diff_pid1 = eng.state_snapshot().diff_key();
+    eng.tick_at(1542.0);
+    let diff_same_pid = eng.state_snapshot().diff_key();
+    assert!(
+        diff_pid1.structural_eq(&diff_same_pid),
+        "steady-state same-PID reading ticks must remain structurally equal"
+    );
+
+    env.clear_procs();
+    env.set_proc(43, 1, "finished_vn.exe", Some(exe));
+    env.state.lock().unwrap().fg_pid = Some(43);
+    eng.invalidate_scan_cache();
+    eng.tick_at(1543.0);
+    let diff_pid2 = eng.state_snapshot().diff_key();
+    assert_ne!(diff_pid1.tracked_pids_sig, diff_pid2.tracked_pids_sig);
+    assert!(
+        !diff_pid1.structural_eq(&diff_pid2),
+        "PID handover under the same GameKey must trigger structural diff & hook re-dispatch"
+    );
     eng.close();
 }

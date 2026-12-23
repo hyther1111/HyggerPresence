@@ -606,7 +606,7 @@ pub fn execute_tray_action(app: &AppHandle, action: &str) {
             });
             st.texthook.on_engine_status_change(
                 snap.status.as_deref(),
-                snap.record_time,
+                snap.record_time && !snap.time_suppressed_finished,
                 snap.idle_seconds,
                 snap.idle_rollback_seconds,
             );

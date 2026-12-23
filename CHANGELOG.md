@@ -9,9 +9,9 @@
 - **Live preview and history** keep new dialogue when an earlier page load or tab refresh finishes late.
 - **Text Hook** keeps the window and tray responsive during bursts from engines such as BGI/Ethornell. Preview and history updates arrive in batches, and the burst limiter no longer discards selected dialogue.
 - **Playtime** saves confirmed reading time every 60 seconds while recording. Your session timer and Discord start time continue uninterrupted. Time since the last input stays pending so idle time can still be rolled back.
-- **Hang diagnostics** now work with debug logging off. If the window or tracking loop stops responding for 15 seconds, Hygger Presence records a short entry in `crash.log`, at most once per minute.
+- **Hang diagnostics** now work with debug logging off. If the window or tracking loop stops responding for 15 seconds, Hygger Presence records a short entry in `crash.log`, at most once per minute, while cleanly ignoring Windows Sleep/Hibernate resume jumps.
 
-Windows x64 `HyggerPresence.exe` SHA-256 is `37539AF999E1B63C6313A55746F0332709F75DF46D2B23A9C7CC7692525B80AA`.
+Windows x64 `HyggerPresence.exe` SHA-256 is `D1AA36F53DF136C90771519F0E1B4C0D6D06373962A9732146CEF5E823294F10`.
 
 ## 2.4.11 - 2026-12-20
 

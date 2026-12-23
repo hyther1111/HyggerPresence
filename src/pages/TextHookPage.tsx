@@ -232,30 +232,30 @@ function appendHistoryBounded(
   entries: TextHookHistoryEntry[],
   batch: TextHookHistoryAppendEvent[],
 ): { entries: TextHookHistoryEntry[]; trimmed: boolean; nextBeforeOffset: number } {
-  const startIdx =
-    batch.length > MAX_LIVE_HISTORY_ENTRIES ? batch.length - MAX_LIVE_HISTORY_ENTRIES : 0;
-  const next = startIdx > 0 ? [] : entries.slice();
-  for (let i = startIdx; i < batch.length; i++) {
+  const next = entries.slice();
+  for (let i = 0; i < batch.length; i++) {
     const { entry } = batch[i];
     if (next.length && next[next.length - 1].id === entry.id) next.pop();
     next.push(entry);
   }
   if (next.length > MAX_LIVE_HISTORY_ENTRIES) {
     const sliced = next.slice(next.length - MAX_LIVE_HISTORY_ENTRIES);
+    const nextOffset = sliced[0]?.id ?? 0;
     return {
       entries: sliced,
-      trimmed: true,
-      nextBeforeOffset: sliced[0]?.id ?? 0,
+      trimmed: nextOffset > 0,
+      nextBeforeOffset: nextOffset,
     };
   }
   return {
     entries: next,
-    trimmed: startIdx > 0,
+    trimmed: false,
     nextBeforeOffset: next[0]?.id ?? 0,
   };
 }
 
 interface HistoryBufferState {
+  gameKey: string;
   entries: TextHookHistoryEntry[];
   hasMore: boolean;
   nextBeforeOffset: number;
@@ -267,6 +267,7 @@ interface HistoryBufferState {
 }
 
 const EMPTY_HISTORY_BUFFER: HistoryBufferState = {
+  gameKey: "",
   entries: [],
   hasMore: false,
   nextBeforeOffset: 0,
@@ -443,6 +444,8 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const logStickToBottomRef = useRef<boolean>(true);
+  const lastHistoryScrollTopRef = useRef<number>(0);
+  const lastHistoryScrollHeightRef = useRef<number>(0);
   const effectiveGameKeyRef = useRef<string>("");
   const activeRef = useRef<boolean>(active);
   activeRef.current = active;
@@ -460,30 +463,38 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
   const historyScrollRafRef = useRef<number>(0);
   const logScrollRafRef = useRef<number>(0);
   const stateRevision = useRef(0);
+  const historyGenRef = useRef(0);
   const historyRead = useRef<{
     gameKey: string;
     pending: TextHookHistoryAppendEvent[] | null;
     loadedBytes: number;
   } | null>(null);
 
+  const snapHistoryToBottom = useCallback(() => {
+    const el = historyListRef.current;
+    if (!el || !activeRef.current || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+    lastHistoryScrollTopRef.current = el.scrollTop;
+    lastHistoryScrollHeightRef.current = el.scrollHeight;
+  }, []);
+
   const scheduleHistoryScrollToBottom = useCallback(() => {
     if (!activeRef.current) return;
     if (historyScrollRafRef.current) cancelAnimationFrame(historyScrollRafRef.current);
     historyScrollRafRef.current = requestAnimationFrame(() => {
       historyScrollRafRef.current = 0;
-      if (activeRef.current && stickToBottomRef.current) {
-        historyEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-      }
+      snapHistoryToBottom();
     });
-  }, []);
+  }, [snapHistoryToBottom]);
 
   const scheduleLogScrollToBottom = useCallback(() => {
     if (!activeRef.current || rightTabRef.current !== "log") return;
     if (logScrollRafRef.current) cancelAnimationFrame(logScrollRafRef.current);
     logScrollRafRef.current = requestAnimationFrame(() => {
       logScrollRafRef.current = 0;
-      if (activeRef.current && rightTabRef.current === "log" && logStickToBottomRef.current) {
-        logEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      const el = logListRef.current;
+      if (el && activeRef.current && rightTabRef.current === "log" && logStickToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
       }
     });
   }, []);
@@ -541,11 +552,10 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
   const revision = useWordcountRevision(enabled);
   const requestId = useRef(0);
 
-  useEffect(() => {
-    effectiveGameKeyRef.current = effectiveGameKey;
-  }, [effectiveGameKey]);
+  effectiveGameKeyRef.current = effectiveGameKey;
 
   const loadHistoryTail = useCallback(async (gameKey: string) => {
+    const gen = ++historyGenRef.current;
     const pending: TextHookHistoryAppendEvent[] = [];
     const read = { gameKey, pending, loadedBytes: 0 };
     historyRead.current = gameKey ? read : null;
@@ -553,29 +563,56 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
       commitHistoryBuffer({ ...EMPTY_HISTORY_BUFFER });
       return;
     }
+    const prevBuf = historyBufferRef.current;
+    const preReadEntries =
+      prevBuf.gameKey === gameKey && !prevBuf.detachedTail ? prevBuf.entries.slice() : [];
+    const preReadFileBytes =
+      prevBuf.gameKey === gameKey && !prevBuf.detachedTail ? prevBuf.fileBytes : 0;
     try {
       const page = await invoke<TextHookHistoryPage>("texthook_history_page_cmd", {
         gameKey,
         beforeByteOffset: null,
         limit: INITIAL_PAGE_LIMIT,
       });
-      if (historyRead.current !== read || effectiveGameKeyRef.current !== gameKey) return;
+      if (
+        historyGenRef.current !== gen ||
+        historyRead.current !== read ||
+        effectiveGameKeyRef.current !== gameKey
+      ) {
+        return;
+      }
       // Appends and strict prefix extensions both grow the JSONL file. The
       // page may already include some or all of the events received mid-read.
       read.loadedBytes = page.file_size_bytes || 0;
-      const newer = pending.filter(item => item.file_size_bytes > read.loadedBytes);
+      const preNewer: TextHookHistoryAppendEvent[] = preReadEntries
+        .filter((entry) => entry.id >= read.loadedBytes)
+        .map((entry) => ({
+          replaces_tail: false,
+          game_key: gameKey,
+          entry,
+          file_size_bytes: preReadFileBytes,
+        }));
+      const newer = [
+        ...preNewer,
+        ...pending.filter((item) => item.file_size_bytes > read.loadedBytes),
+      ];
       const merged = appendHistoryBounded(page.entries || [], newer);
       const hasMore = Boolean(page.has_more) || merged.trimmed;
       const nextOffset = merged.trimmed
         ? merged.nextBeforeOffset
         : page.next_before_offset || 0;
       const nextBuf: HistoryBufferState = {
+        gameKey,
         entries: merged.entries,
         hasMore,
         nextBeforeOffset: nextOffset,
-        totalLines: (page.total_lines || 0) + newer.filter(item => !item.replaces_tail).length,
+        totalLines: (page.total_lines || 0) + newer.filter((item) => !item.replaces_tail).length,
         totalExact: Boolean(page.total_lines_exact),
-        fileBytes: newer[newer.length - 1]?.file_size_bytes ?? read.loadedBytes,
+        fileBytes: Math.max(
+          read.loadedBytes,
+          preReadFileBytes,
+          newer[newer.length - 1]?.file_size_bytes ?? 0,
+        ),
         detachedTail: false,
         unreadBelow: 0,
       };
@@ -607,8 +644,20 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         codepageHint: codepageHint ?? null,
       });
       if (id === requestId.current && effectiveGameKeyRef.current === gameKey && a?.game_key === gameKey) {
-        pendingAnalyticsRef.current = a;
-        setAnalyticsOverride(a);
+        const cur = pendingAnalyticsRef.current;
+        const staleLiveChars =
+          cur &&
+          cur.game_key === a.game_key &&
+          cur.total_chars_read > a.total_chars_read &&
+          cur.target_chars === a.target_chars &&
+          cur.progress_mode === a.progress_mode &&
+          cur.progress_language === a.progress_language &&
+          cur.jiten_fetched_at === a.jiten_fetched_at &&
+          cur.cn_ratio === a.cn_ratio;
+        if (!staleLiveChars) {
+          pendingAnalyticsRef.current = a;
+          setAnalyticsOverride(a);
+        }
       }
     } catch {
       // Non-Tauri preview fallback
@@ -704,6 +753,17 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         stateRevision.current++;
         onSettings(payload.settings);
         publishReading(payload.settings.enabled ? payload.analytics : null);
+        const prev = pendingSnapRef.current;
+        const lifecycleChanged =
+          !hasHydratedSnapRef.current ||
+          !prev ||
+          prev.target_game_key !== payload.target_game_key ||
+          prev.attached_pid !== payload.attached_pid ||
+          prev.settings.enabled !== payload.settings.enabled ||
+          prev.active_codepage !== payload.active_codepage;
+        if (payload.attached_pid && payload.target_game_key) {
+          effectiveGameKeyRef.current = payload.target_game_key;
+        }
         pendingSnapRef.current = payload;
         if (
           payload.analytics &&
@@ -712,7 +772,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         ) {
           pendingAnalyticsRef.current = payload.analytics;
         }
-        if (activeRef.current || !hasHydratedSnapRef.current) {
+        if (activeRef.current || lifecycleChanged) {
           commitSnap(payload);
         } else {
           snapDirtyRef.current = true;
@@ -720,15 +780,22 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
       }),
       listen<TextHookHistoryAppendEvent[]>("texthook://history-append", (event) => {
         if (!alive || !event.payload) return;
+        const activeKey = effectiveGameKeyRef.current;
         const read = historyRead.current;
-        const loaded = read?.gameKey === effectiveGameKeyRef.current ? read.loadedBytes : 0;
+        const loaded = read?.gameKey === activeKey ? read.loadedBytes : 0;
         const batch = (Array.isArray(event.payload) ? event.payload : [event.payload])
-          .filter(item => item.game_key === effectiveGameKeyRef.current && item.file_size_bytes > loaded);
+          .filter(item => item.game_key === activeKey && item.file_size_bytes > loaded);
         if (!batch.length) return;
-        if (read?.gameKey === effectiveGameKeyRef.current && read.pending) {
+        if (read?.gameKey === activeKey && read.pending) {
           for (const item of batch) read.pending.push(item);
         }
-        const cur = historyBufferRef.current;
+        const cur =
+          historyBufferRef.current.gameKey === activeKey
+            ? historyBufferRef.current
+            : { ...EMPTY_HISTORY_BUFFER, gameKey: activeKey };
+        if (historyBufferRef.current.gameKey !== activeKey) {
+          stickToBottomRef.current = true;
+        }
         const addedLines = batch.filter((item) => !item.replaces_tail).length;
         const latestBytes = batch[batch.length - 1].file_size_bytes || cur.fileBytes;
         let nextBuf: HistoryBufferState;
@@ -762,6 +829,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
             entries: nextEntries,
             totalLines: cur.totalLines + addedLines,
             fileBytes: latestBytes,
+            detachedTail: cur.detachedTail || addedLines > 0,
             unreadBelow: cur.unreadBelow + addedLines,
           };
         }
@@ -826,20 +894,24 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
     return () => { ++requestId.current; };
   }, [enabled, effectiveGameKey, loadAnalyticsForGame, snap?.active_codepage, revision, attached]);
 
-  // Keep the latest dialogue line / log entry visible when switching back to the Text Hook tab.
-  useEffect(() => {
+  // Keep the latest dialogue line / log entry pinned synchronously after DOM commit so rapid
+  // bursts or top-trim layout shifts never trigger a false "user scrolled up" detach.
+  useLayoutEffect(() => {
     if (!active) return;
     if (rightTab === "history" && history.length > 0 && stickToBottomRef.current && !detachedTail) {
-      scheduleHistoryScrollToBottom();
+      snapHistoryToBottom();
     } else if (rightTab === "log" && logs.length > 0 && logStickToBottomRef.current) {
-      scheduleLogScrollToBottom();
+      const el = logListRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
     }
-  }, [active, rightTab, history.length, logs.length, detachedTail, scheduleHistoryScrollToBottom, scheduleLogScrollToBottom]);
+  }, [active, rightTab, history, logs.length, detachedTail, snapHistoryToBottom]);
 
   const handleLoadOlder = useCallback(async () => {
     if (loadingOlder || !historyHasMore || !effectiveGameKey || nextBeforeOffset <= 0) {
       return;
     }
+    const targetKey = effectiveGameKey;
+    const gen = historyGenRef.current;
     const listEl = historyListRef.current;
     const prevScrollHeight = listEl?.scrollHeight ?? 0;
     const prevScrollTop = listEl?.scrollTop ?? 0;
@@ -847,10 +919,13 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
     setLoadingOlder(true);
     try {
       const page = await invoke<TextHookHistoryPage>("texthook_history_page_cmd", {
-        gameKey: effectiveGameKey,
+        gameKey: targetKey,
         beforeByteOffset: nextBeforeOffset,
         limit: OLDER_PAGE_LIMIT,
       });
+      if (historyGenRef.current !== gen || effectiveGameKeyRef.current !== targetKey) {
+        return;
+      }
       const cur = historyBufferRef.current;
       const existingIds = new Set(cur.entries.map((e) => e.id));
       const older = (page.entries || []).filter((e) => !existingIds.has(e.id));
@@ -874,6 +949,8 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         if (listEl) {
           const delta = listEl.scrollHeight - prevScrollHeight;
           listEl.scrollTop = Math.max(0, prevScrollTop + delta);
+          lastHistoryScrollTopRef.current = listEl.scrollTop;
+          lastHistoryScrollHeightRef.current = listEl.scrollHeight;
         }
       });
     } catch (err) {
@@ -891,9 +968,27 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
   const handleHistoryScroll = useCallback(() => {
     const el = historyListRef.current;
     if (!el) return;
+    const prevTop = lastHistoryScrollTopRef.current;
+    const prevHeight = lastHistoryScrollHeightRef.current;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distFromBottom < 48;
-    if (el.scrollTop <= 24 && historyHasMore && !loadingOlder) {
+    if (distFromBottom < 48) {
+      stickToBottomRef.current = true;
+      lastHistoryScrollTopRef.current = el.scrollTop;
+      lastHistoryScrollHeightRef.current = el.scrollHeight;
+      return;
+    }
+    // If content height changed while pinned to bottom (rapid live append or top-trim),
+    // re-snap instead of falsely detaching the live feed.
+    if (stickToBottomRef.current && prevHeight !== el.scrollHeight) {
+      el.scrollTop = el.scrollHeight;
+      lastHistoryScrollTopRef.current = el.scrollTop;
+      lastHistoryScrollHeightRef.current = el.scrollHeight;
+      return;
+    }
+    stickToBottomRef.current = false;
+    lastHistoryScrollTopRef.current = el.scrollTop;
+    lastHistoryScrollHeightRef.current = el.scrollHeight;
+    if (el.scrollTop <= 24 && el.scrollTop < prevTop && historyHasMore && !loadingOlder) {
       void handleLoadOlder();
     }
   }, [historyHasMore, loadingOlder, handleLoadOlder]);
@@ -1045,12 +1140,12 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         const updated = await invoke<TextHookSnapshot>("texthook_update_settings_cmd", {
           settings: next,
         });
-        setSnap(updated);
+        commitSnap(updated);
       } catch (err) {
         flash(tr("Could not save Text Hook settings."), 3.0);
       }
     },
-    [settings, flash, tr],
+    [settings, flash, tr, commitSnap],
   );
 
   const handleChangeCodepage = useCallback(
@@ -1059,13 +1154,13 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         const updated = await invoke<TextHookSnapshot>("texthook_set_codepage_cmd", {
           codepage,
         });
-        setSnap(updated);
+        commitSnap(updated);
         flash(tr("Encoding updated — advance dialogue to refresh"), 2.2);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [flash, tr],
+    [flash, tr, commitSnap],
   );
 
   const handleInstallRuntime = useCallback(
@@ -1081,14 +1176,14 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
       });
       try {
         const installed = await invoke<TextHookSnapshot>("texthook_install_runtime_cmd");
-        setSnap(installed);
+        commitSnap(installed);
         clear("lunahook");
         setProgress(null);
         if (enableAfter && installed.install_status.status === "installed") {
           const enabledSnap = await invoke<TextHookSnapshot>("texthook_update_settings_cmd", {
             settings: { ...installed.settings, enabled: true },
           });
-          setSnap(enabledSnap);
+          commitSnap(enabledSnap);
         }
         flash(tr("LunaHook runtime installed"), 2.5);
       } catch (err) {
@@ -1098,7 +1193,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         setBusy(false);
       }
     },
-    [flash, tr, clear],
+    [flash, tr, clear, commitSnap],
   );
 
   const handleUninstallRuntime = useCallback(async () => {
@@ -1106,7 +1201,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
     setConfirmUninstall(false);
     try {
       const updated = await invoke<TextHookSnapshot>("texthook_uninstall_runtime_cmd");
-      setSnap(updated);
+      commitSnap(updated);
       clear("lunahook");
       flash(tr("LunaHook runtime uninstalled"), 2.5);
     } catch {
@@ -1114,28 +1209,28 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
     } finally {
       setBusy(false);
     }
-  }, [flash, tr, clear]);
+  }, [flash, tr, clear, commitSnap]);
 
   const handleAttachActive = useCallback(async () => {
     setBusy(true);
     try {
       const updated = await invoke<TextHookSnapshot>("texthook_attach_active_cmd");
-      setSnap(updated);
+      commitSnap(updated);
     } catch (err) {
       flash(String(err), 3.5);
     } finally {
       setBusy(false);
     }
-  }, [flash]);
+  }, [flash, commitSnap]);
 
   const handleDetach = useCallback(async () => {
     try {
       const updated = await invoke<TextHookSnapshot>("texthook_detach_cmd");
-      setSnap(updated);
+      commitSnap(updated);
     } catch (err) {
       flash(String(err), 3.0);
     }
-  }, [flash]);
+  }, [flash, commitSnap]);
 
   const handleToggleThread = useCallback(
     async (threadId: string, selected?: boolean) => {
@@ -1145,12 +1240,12 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
           selected: selected ?? null,
           remember: rememberCode,
         });
-        setSnap(updated);
+        commitSnap(updated);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [rememberCode, flash],
+    [rememberCode, flash, commitSnap],
   );
 
   const handleSelectAllHookCode = useCallback(
@@ -1161,13 +1256,13 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
           hookName: hookName || null,
           remember: rememberCode,
         });
-        setSnap(updated);
+        commitSnap(updated);
         flash(tr("Selected all threads with matching hookcode"), 2.0);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [rememberCode, flash, tr],
+    [rememberCode, flash, tr, commitSnap],
   );
 
   const handleToggleCustomGameSettings = useCallback(
@@ -1179,24 +1274,24 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
           hostSettings: null,
           textFilters: null,
         });
-        setSnap(updated);
+        commitSnap(updated);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [flash],
+    [flash, commitSnap],
   );
 
   const handleResetGameHookSettings = useCallback(async () => {
     try {
       const updated = await invoke<TextHookSnapshot>("texthook_reset_game_hook_settings_cmd");
-      setSnap(updated);
+      commitSnap(updated);
       setRegexErrors({});
       flash(tr("Reset per-game HOOK settings to global defaults"), 2.2);
     } catch (err) {
       flash(String(err), 3.0);
     }
-  }, [flash, tr]);
+  }, [flash, tr, commitSnap]);
 
   const applyHostSettingPatch = useCallback(
     async (patch: Partial<HookHostSettings>) => {
@@ -1208,7 +1303,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
             hostSettings: nextHost,
             textFilters: null,
           });
-          setSnap(updated);
+          commitSnap(updated);
           if (patch.codepage !== undefined && patch.codepage !== effectiveHost.codepage) {
             flash(tr("Encoding updated — advance dialogue to refresh"), 2.2);
           }
@@ -1222,7 +1317,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         flash(tr("Encoding updated — advance dialogue to refresh"), 2.2);
       }
     },
-    [effectiveHost, effectiveFilters, useCustomGameSettings, snap?.target_game_key, saveSettings, flash, tr],
+    [effectiveHost, effectiveFilters, useCustomGameSettings, snap?.target_game_key, saveSettings, flash, tr, commitSnap],
   );
 
   const applyFilterChainUpdate = useCallback(
@@ -1239,7 +1334,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
             hostSettings: null,
             textFilters: normalized,
           });
-          setSnap(updated);
+          commitSnap(updated);
         } catch (err) {
           flash(String(err), 3.0);
         }
@@ -1264,6 +1359,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
       effectiveHost,
       saveSettings,
       flash,
+      commitSnap,
     ],
   );
 
@@ -1364,13 +1460,13 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         hookCode: code,
         remember: rememberCode,
       });
-      setSnap(updated);
+      commitSnap(updated);
       setHookCodeInput("");
       flash(tr("Hook code inserted"), 2.0);
     } catch (err) {
       flash(String(err), 3.5);
     }
-  }, [hookCodeInput, rememberCode, flash, tr]);
+  }, [hookCodeInput, rememberCode, flash, tr, commitSnap]);
 
   const handleRemoveHookCode = useCallback(
     async (code: string) => {
@@ -1378,12 +1474,12 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         const updated = await invoke<TextHookSnapshot>("texthook_remove_hook_code_cmd", {
           hookCode: code,
         });
-        setSnap(updated);
+        commitSnap(updated);
       } catch (err) {
         flash(String(err), 3.0);
       }
     },
-    [flash],
+    [flash, commitSnap],
   );
 
   const handleTogglePause = useCallback(async () => {
@@ -1428,9 +1524,10 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
       await invoke("texthook_clear_history_cmd", {
         gameKey: effectiveGameKey || null,
       });
+      historyGenRef.current++;
       historyRead.current = null;
       stickToBottomRef.current = true;
-      commitHistoryBuffer({ ...EMPTY_HISTORY_BUFFER });
+      commitHistoryBuffer({ ...EMPTY_HISTORY_BUFFER, gameKey: effectiveGameKey });
       flash(tr("Dialogue history cleared"), 2.0);
     } catch (err) {
       flash(String(err), 2.5);
@@ -1485,6 +1582,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
           cnRatio: cnRatio ?? null,
           customTargetChars: customTargetChars ?? null,
         });
+        pendingAnalyticsRef.current = updated;
         setAnalyticsOverride(updated);
       } catch (err) {
         flash(tr(String(err)), 3.0);
@@ -1512,6 +1610,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
           codepageHint: activeCodepage,
           forceRefresh,
         });
+        pendingAnalyticsRef.current = updated;
         setAnalyticsOverride(updated);
         flash(
           fmtTr(
@@ -1590,6 +1689,7 @@ export function TextHookPage({ openUpdates, active, activeGame, flash, autoFont,
         gameKey: effectiveGameKey,
         codepageHint: activeCodepage,
       });
+      pendingAnalyticsRef.current = reset;
       setAnalyticsOverride(reset);
       flash(tr("Reading stats reset for this game"), 2.2);
     } catch (err) {

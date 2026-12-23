@@ -2224,7 +2224,10 @@ async fn texthook_attach_active_cmd(
     let svc = state.texthook.clone();
     blocking(move || {
         let (target, status_sync) = owner.call(|eng| {
-            (active_game_hook_target(eng), (eng.status.clone(), eng.record_time, eng.idle_seconds))
+            (
+                active_game_hook_target(eng),
+                (eng.status.clone(), eng.effective_record_time(), eng.idle_seconds),
+            )
         });
         let Some((pid, key, title, exe_lower, vndb_id, profile)) = target else {
             return Err("No active tracked Visual Novel is currently running.".to_string());
@@ -2953,7 +2956,7 @@ pub fn run() {
             let engine_for_texthook = Arc::clone(&engine_service_setup.engine);
             let last_tray_key: Arc<Mutex<(String, String, bool, bool)>> =
                 Arc::new(Mutex::new((String::new(), String::new(), true, true)));
-            let last_hook_dispatch: Arc<Mutex<Option<(Option<engine::GameKey>, Option<String>, bool, u64, u64)>>> =
+            let last_hook_dispatch: Arc<Mutex<Option<(Option<engine::GameKey>, u64, Option<String>, bool, u64, u64)>>> =
                 Arc::new(Mutex::new(None));
             let wordcount_launch = wordcount::LaunchObserver::default();
             watchdog::start(app.handle().clone());
@@ -2965,6 +2968,7 @@ pub fn run() {
                         snapshot.record_time && !snapshot.time_suppressed_finished;
                     let hook_key = (
                         snapshot.game.as_ref().map(engine::game_key),
+                        snapshot.tracked_pids_sig,
                         snapshot.status.clone(),
                         effective_record,
                         snapshot.idle_seconds,

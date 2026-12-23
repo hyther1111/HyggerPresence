@@ -3,7 +3,9 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+const WAKE_JUMP_MS: u64 = 10_000;
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static ENGINE: AtomicU64 = AtomicU64::new(0);
@@ -72,17 +74,39 @@ fn check(path: &Path, time: u64, ui: u64, engine: u64, last: &mut Option<u64>) {
     }
 }
 
+fn advance_resume_floor(
+    before_mono: u64,
+    after_mono: u64,
+    wall_step_ms: u64,
+    resume_floor: &mut u64,
+) {
+    if after_mono.saturating_sub(before_mono) >= WAKE_JUMP_MS || wall_step_ms >= WAKE_JUMP_MS {
+        *resume_floor = (*resume_floor).max(after_mono);
+    }
+}
+
 pub fn start(app: tauri::AppHandle) {
     UI.store(now(), Relaxed);
     beat("startup");
     let _ = std::thread::Builder::new().name("hp-watchdog".into()).spawn(move || {
         let _ = WATCHER.set(std::thread::current());
         let mut last = None;
+        let mut resume_floor = 0u64;
         let path = crate::core::crash_log_file();
         loop {
+            let before_mono = now();
+            let before_wall = SystemTime::now();
             std::thread::park_timeout(Duration::from_secs(5));
             if STOP.load(Relaxed) { break; }
-            check(&path, now(), UI.load(Relaxed), ENGINE.load(Relaxed), &mut last);
+            let after_mono = now();
+            let wall_step_ms = SystemTime::now()
+                .duration_since(before_wall)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            advance_resume_floor(before_mono, after_mono, wall_step_ms, &mut resume_floor);
+            let ui = UI.load(Relaxed).max(resume_floor);
+            let engine = ENGINE.load(Relaxed).max(resume_floor);
+            check(&path, after_mono, ui, engine, &mut last);
             // One outstanding post at most. Never wait on a main-thread reply.
             if !PROBE.swap(true, Relaxed) && app.run_on_main_thread(|| {
                 UI.store(now(), Relaxed);
@@ -114,4 +138,33 @@ fn stalled_heartbeat_logs_only_on_threshold_and_once_per_minute() {
     assert!(log.contains("stalled=UI ui_ms=15000") && log.contains("stalled=Engine"));
     assert!(log.contains("hook_stage=") && log.contains("attached=") && log.contains("game="));
     assert_eq!(safe_title("C:/private/game"), "[redacted]");
+}
+
+#[test]
+fn sleep_resume_rebaselines_without_false_hang_but_detects_post_wake_stall() {
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+    let path = dir.path().join("crash.log");
+    let mut last = None;
+    let mut resume_floor = 0u64;
+
+    // 2-hour Windows Modern Standby / Sleep jump while UI & Engine last beat at t=4s.
+    let (ui, engine) = (4_000u64, 4_000u64);
+    advance_resume_floor(5_000, 7_205_000, 7_200_000, &mut resume_floor);
+    check(&path, 7_205_000, ui.max(resume_floor), engine.max(resume_floor), &mut last);
+    assert!(!path.exists(), "must not log false hang immediately on OS wake");
+
+    // S3 wall-clock jump where monotonic clock barely moved.
+    advance_resume_floor(7_205_000, 7_210_000, 3_600_000, &mut resume_floor);
+    check(&path, 7_210_000, ui.max(resume_floor), engine.max(resume_floor), &mut last);
+    assert!(!path.exists(), "must not log false hang on wall-clock suspend resume");
+
+    // Genuine stall persisting 15s AFTER wake IS still caught cleanly.
+    advance_resume_floor(7_210_000, 7_215_000, 5_000, &mut resume_floor);
+    check(&path, 7_215_000, ui.max(resume_floor), engine.max(resume_floor), &mut last);
+    assert!(!path.exists());
+    advance_resume_floor(7_220_000, 7_225_000, 5_000, &mut resume_floor);
+    check(&path, 7_225_000, ui.max(resume_floor), engine.max(resume_floor), &mut last);
+    let log = std::fs::read_to_string(path).unwrap();
+    assert_eq!(log.matches("[HANG DETECTED]").count(), 1);
+    assert!(log.contains("stalled=UI+Engine ui_ms=15000 engine_ms=15000"));
 }
