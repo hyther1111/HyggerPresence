@@ -71,6 +71,12 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tauri::async_runtime::spawn_blocking(work).await.map_err(|err| err.to_string())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BgmReconcileEntry {
+    pub cleared_from: Option<String>,
+    pub checked_authed: Option<bool>,
+}
+
 pub struct AppState {
     quitting: AtomicBool,
     exit_ready: AtomicBool,
@@ -86,6 +92,7 @@ pub struct AppState {
     pub bulk_ratings_cancel: Arc<AtomicBool>,
     pub user_list_cancel: Arc<AtomicBool>,
     pub folder_import_cancel: Arc<AtomicBool>,
+    pub bgm_reconcile: Arc<Mutex<HashMap<engine::GameKey, BgmReconcileEntry>>>,
     pub _instance_guard: Option<InstanceGuard>,
 }
 
@@ -188,6 +195,7 @@ async fn save_config_cmd(
             if let Some(dbg) = config.get("debug_log").and_then(Value::as_bool) {
                 core::set_debug_enabled(dbg);
             }
+            ratings::set_runtime_bangumi_token(&store::extract_bangumi_token(&config));
             eng.config = config.clone();
             eng.refresh_active_preview();
             eng.wake_for_new_settings();
@@ -232,6 +240,7 @@ async fn update_config_section_cmd(section: String, values: Value, app: AppHandl
             if let (Some(dest), Some(patch)) = (current.as_object_mut(), values.as_object()) {
                 dest.extend(patch.clone());
             }
+            ratings::set_runtime_bangumi_token(&store::extract_bangumi_token(&eng.config));
             Ok(())
         })
     }).await?
@@ -294,6 +303,116 @@ fn stale_library_save_preserves_switched_game_and_manual_edit() {
     assert_eq!(incoming[2]["total_seconds"], 3);
 }
 
+fn record_bgm_reconcile_entries(
+    map: &mut HashMap<engine::GameKey, BgmReconcileEntry>,
+    game: &Value,
+    info: &Value,
+) {
+    let bgm_cleared = info
+        .get("bangumi_cleared")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let checked_authed = info.get("bangumi_checked_authed").and_then(Value::as_bool);
+    let fresh_id = ratings::parse_bangumi_id(
+        info.get("bangumi_id").and_then(Value::as_str).unwrap_or(""),
+    );
+    let key = engine::game_key(game);
+    if bgm_cleared {
+        let cleared_from = info
+            .get("bangumi_cleared_from")
+            .and_then(Value::as_str)
+            .map(ratings::parse_bangumi_id)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let gbid = ratings::parse_bangumi_id(
+                    game.get("bangumi_id").and_then(Value::as_str).unwrap_or(""),
+                );
+                (!gbid.is_empty()).then_some(gbid)
+            });
+        map.insert(
+            key,
+            BgmReconcileEntry {
+                cleared_from,
+                checked_authed,
+            },
+        );
+    } else if !fresh_id.is_empty() || checked_authed.is_some() {
+        let entry = map.entry(key).or_default();
+        if !fresh_id.is_empty() {
+            entry.cleared_from = None;
+        }
+        if checked_authed.is_some() {
+            entry.checked_authed = checked_authed;
+        }
+    }
+}
+
+fn reconcile_bangumi_on_save(
+    current: &[Value],
+    incoming: &mut [Value],
+    reconcile: &mut HashMap<engine::GameKey, BgmReconcileEntry>,
+) {
+    let mut originals = HashMap::with_capacity(current.len());
+    for game in current {
+        originals
+            .entry(engine::game_key(game))
+            .and_modify(|v| *v = None)
+            .or_insert(Some(game));
+    }
+    for game in incoming.iter_mut() {
+        let key = engine::game_key(game);
+        let incoming_bid = ratings::parse_bangumi_id(
+            game.get("bangumi_id").and_then(Value::as_str).unwrap_or(""),
+        );
+        let mut clear_stale_reconcile = false;
+        if let Some(entry) = reconcile.get(&key) {
+            if let Some(ref bad_id) = entry.cleared_from {
+                if !bad_id.is_empty() && incoming_bid == *bad_id {
+                    if let Some(obj) = game.as_object_mut() {
+                        obj.insert("bangumi_id".to_string(), json!(""));
+                        obj.insert("bangumi_url".to_string(), json!(""));
+                        obj.insert("bangumi_checked_id".to_string(), json!(""));
+                        obj.insert("bangumi_rating".to_string(), json!("N/A"));
+                        obj.insert("bangumi_rank".to_string(), json!("N/A"));
+                        obj.insert("bangumi_votes".to_string(), json!("N/A"));
+                    }
+                } else if !incoming_bid.is_empty() && incoming_bid != *bad_id {
+                    // User explicitly entered a different Bangumi ID; stop overriding.
+                    clear_stale_reconcile = true;
+                }
+            }
+            if !clear_stale_reconcile {
+                if let Some(authed) = entry.checked_authed {
+                    if let Some(obj) = game.as_object_mut() {
+                        obj.insert("bangumi_checked_authed".to_string(), json!(authed));
+                    }
+                }
+            }
+        } else if let Some(&Some(original)) = originals.get(&key) {
+            if game.get("bangumi_checked_authed").is_none() {
+                let orig_bid = ratings::parse_bangumi_id(
+                    original
+                        .get("bangumi_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
+                if incoming_bid == orig_bid {
+                    if let Some(orig_authed) =
+                        original.get("bangumi_checked_authed").and_then(Value::as_bool)
+                    {
+                        if let Some(obj) = game.as_object_mut() {
+                            obj.insert("bangumi_checked_authed".to_string(), json!(orig_authed));
+                        }
+                    }
+                }
+            }
+        }
+        if clear_stale_reconcile {
+            reconcile.remove(&key);
+        }
+    }
+}
+
 #[tauri::command]
 async fn save_games_cmd(
     mut games: Vec<Value>,
@@ -302,10 +421,15 @@ async fn save_games_cmd(
 ) -> Result<Vec<(usize, f64)>, String> {
     blocking(move || {
         let state = app.state::<AppState>();
+        let reconcile_arc = Arc::clone(&state.bgm_reconcile);
         let (corrections, th_sync) = state.engine_service.engine.call(move |eng| {
             let now = engine::unix_now();
             let was_effective = eng.flush_before_games_update(&games, now);
             let corrections = preserve_banked_totals(&eng.games, &mut games, edited_total_index);
+            {
+                let mut rec = reconcile_arc.lock().unwrap_or_else(|e| e.into_inner());
+                reconcile_bangumi_on_save(&eng.games, &mut games, &mut rec);
+            }
             store::save_games(&games)?;
             eng.games = games;
             eng.sync_session_bounds();
@@ -456,6 +580,7 @@ fn reload_state_from_disk(
         if let Some(dbg) = fresh_cfg.get("debug_log").and_then(Value::as_bool) {
             core::set_debug_enabled(dbg);
         }
+        ratings::set_runtime_bangumi_token(&store::extract_bangumi_token(&fresh_cfg));
         let now = engine::unix_now();
         let was_effective = eng.flush_before_games_update(&fresh_games, now);
         eng.config = fresh_cfg.clone();
@@ -470,6 +595,7 @@ fn reload_state_from_disk(
         (fresh_cfg, fresh_games, summary, eng.state_snapshot())
     });
 
+    state.bgm_reconcile.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let spec = fresh_cfg
         .get("screenshot")
         .and_then(|s| s.get("hotkey"))
@@ -1446,6 +1572,13 @@ async fn vndb_verify_token_cmd(token: String, use_cache: Option<bool>) -> Result
 }
 
 #[tauri::command]
+async fn bangumi_verify_token_cmd(token: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || ratings::verify_bangumi_token(&token, 10))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn vndb_fetch_ulist_labels_cmd(
     user_id: String,
     token: String,
@@ -1552,18 +1685,29 @@ async fn vndb_mark_playing_cmd(vndb_id: String, token: String) -> Result<bool, S
 async fn ratings_fetch_all_cmd(
     game: Value,
     token: Option<String>,
+    bangumi_token: Option<String>,
     site: Option<String>,
     fetch_vndb_rank: Option<bool>,
     fetch_bangumi_flag: Option<bool>,
     fetch_egs_flag: Option<bool>,
     skip_egs_if_blocked: Option<bool>,
     force_refresh: Option<bool>,
+    app: AppHandle,
 ) -> Result<Value, String> {
     let site_filter = ratings::RatingSiteFilter::from_opt(site.as_deref());
     tauri::async_runtime::spawn_blocking(move || {
-        ratings::fetch_all_ratings_for_site(
+        let state = app.state::<AppState>();
+        let bgm_tok = match bangumi_token {
+            Some(explicit) => explicit.trim().to_string(),
+            None => state
+                .engine_service
+                .engine
+                .call(|eng| store::extract_bangumi_token(&eng.config)),
+        };
+        let info = ratings::fetch_all_ratings_for_site_with_bgm(
             &game,
             token.as_deref().unwrap_or(""),
+            &bgm_tok,
             site_filter,
             fetch_vndb_rank.unwrap_or(true),
             fetch_bangumi_flag.unwrap_or(true),
@@ -1572,7 +1716,32 @@ async fn ratings_fetch_all_cmd(
             force_refresh.unwrap_or(false),
             None,
             None,
-        )
+        );
+        {
+            let mut rec = state.bgm_reconcile.lock().unwrap_or_else(|e| e.into_inner());
+            record_bgm_reconcile_entries(&mut rec, &game, &info);
+        }
+        if info
+            .get("bangumi_cleared")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let target_key = engine::game_key(&game);
+            let info_clone = info.clone();
+            let _ = state.engine_service.engine.call(move |eng| {
+                let mut changed = false;
+                for g in &mut eng.games {
+                    if engine::game_key(g) == target_key && ratings::merge_vndb(g, &info_clone) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = store::save_games(&eng.games);
+                    eng.refresh_active_preview();
+                }
+            });
+        }
+        info
     })
     .await
     .map_err(|e| e.to_string())
@@ -1583,6 +1752,7 @@ async fn ratings_fetch_all_cmd(
 async fn ratings_fetch_bulk_cmd(
     games: Vec<Value>,
     token: Option<String>,
+    bangumi_token: Option<String>,
     site: Option<String>,
     fetch_vndb_rank: Option<bool>,
     fetch_bangumi_flag: Option<bool>,
@@ -1596,15 +1766,24 @@ async fn ratings_fetch_bulk_cmd(
     cancel.store(false, Ordering::SeqCst);
     let site_filter = ratings::RatingSiteFilter::from_opt(site.as_deref());
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let bgm_tok = match bangumi_token {
+            Some(explicit) => explicit.trim().to_string(),
+            None => state
+                .engine_service
+                .engine
+                .call(|eng| store::extract_bangumi_token(&eng.config)),
+        };
         let progress = |done: usize, total: usize| {
             let _ = app.emit(
                 "ratings://bulk-progress",
                 json!({ "done": done, "total": total }),
             );
         };
-        ratings::fetch_bulk_ratings_for_site(
+        let res = ratings::fetch_bulk_ratings_for_site_with_bgm(
             &games,
             token.as_deref().unwrap_or(""),
+            &bgm_tok,
             site_filter,
             fetch_vndb_rank.unwrap_or(true),
             fetch_bangumi_flag.unwrap_or(true),
@@ -1613,7 +1792,42 @@ async fn ratings_fetch_bulk_cmd(
             Some(&cancel),
             Some(&progress),
             max_workers.unwrap_or(6),
-        )
+        );
+        let mut heal_updates: Vec<(engine::GameKey, Value)> = Vec::new();
+        {
+            let mut rec = state.bgm_reconcile.lock().unwrap_or_else(|e| e.into_inner());
+            for item in &res.results {
+                if let Some(g) = games.get(item.index) {
+                    record_bgm_reconcile_entries(&mut rec, g, &item.info);
+                    if item
+                        .info
+                        .get("bangumi_cleared")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || item.info.get("bangumi_checked_authed").is_some()
+                    {
+                        heal_updates.push((engine::game_key(g), item.info.clone()));
+                    }
+                }
+            }
+        }
+        if !heal_updates.is_empty() {
+            let _ = state.engine_service.engine.call(move |eng| {
+                let mut changed = false;
+                for (key, info) in heal_updates {
+                    for g in &mut eng.games {
+                        if engine::game_key(g) == key && ratings::merge_vndb(g, &info) {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let _ = store::save_games(&eng.games);
+                    eng.refresh_active_preview();
+                }
+            });
+        }
+        res
     })
     .await
     .map_err(|e| e.to_string())
@@ -2605,6 +2819,7 @@ pub fn run() {
             core::set_debug_enabled(dbg);
         }
     }
+    ratings::set_runtime_bangumi_token(&store::extract_bangumi_token(&cfg));
     core::debug_log("startup: config loaded, checking startup entry");
     if std::env::var_os("HYGGER_DATA_DIR").is_none() && store::ensure_startup_entry(&mut cfg) {
         let _ = store::save_config(&cfg);
@@ -2720,6 +2935,7 @@ pub fn run() {
         bulk_ratings_cancel: Arc::new(AtomicBool::new(false)),
         user_list_cancel: Arc::new(AtomicBool::new(false)),
         folder_import_cancel: Arc::new(AtomicBool::new(false)),
+        bgm_reconcile: Arc::new(Mutex::new(HashMap::new())),
         _instance_guard: instance_guard,
     };
 
@@ -3117,6 +3333,7 @@ pub fn run() {
             upload_custom_cover_cmd,
             upload_custom_cover_bytes_cmd,
             vndb_verify_token_cmd,
+            bangumi_verify_token_cmd,
             vndb_fetch_ulist_labels_cmd,
             vndb_fetch_user_list_cmd,
             vndb_cancel_user_list_cmd,

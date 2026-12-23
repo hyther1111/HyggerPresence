@@ -142,6 +142,7 @@ pub struct EgsBatchItem {
     pub titles: Vec<String>,
     pub release_date: String,
     pub egs_id: String,
+    pub has_r18_release: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,8 +222,13 @@ fn format_scraped_value(p: &ScrapedPayload) -> Value {
     format_scraped_fields(p.matched, &p.egs_id, &p.median, &p.average, &p.count)
 }
 
+/// Expose the shared ErogameScape JS helper block for Rust/Node parity tests.
+pub fn egs_shared_js_helpers() -> &'static str {
+    EGS_SHARED_JS_HELPERS
+}
+
 /// Shared JS helpers for Cloudflare challenge detection, title normalization, Dice bigram
-/// candidate matching, and `#median` / `#average` / `#count` extraction.
+/// candidate matching, edition/R18 penalties, and `#median` / `#average` / `#count` extraction.
 const EGS_SHARED_JS_HELPERS: &str = r#"
   function isCloudflareChallenge(html) {
     if (typeof html !== 'string' || !html) return false;
@@ -254,6 +260,27 @@ const EGS_SHARED_JS_HELPERS: &str = r#"
       .replace(/Ⅳ/g, 'IV').replace(/Ⅴ/g, 'V').replace(/Ⅵ/g, 'VI')
       .replace(/Ⅶ/g, 'VII').replace(/Ⅷ/g, 'VIII').replace(/Ⅸ/g, 'IX')
       .replace(/Ⅹ/g, 'X');
+  }
+
+  function stripEditionSuffix(str) {
+    return String(str || '')
+      .replace(/\s+[^ ]*?(スペシャルプライス版|体験版|ダウンロード版|パッケージ版|限定版|通常版|廉価版|復刻版|初回.*?版|描き下ろし|DVDPG.*|DVD.*?版|Windows版|リニューアル|完全版|リメイク版).*$/g, '')
+      .replace(/\s+(Memorial Edition|WORLD'S END COMPLETE)$/i, '')
+      .trim();
+  }
+
+  function normalizeEgsQuery(raw) {
+    return toHalfWidth(raw)
+      .replace(/^(.*?～)(.*)(～[^～]*)$/, (_, p1, p2, p3) => p1.replace(/～/g, ' ') + p2 + p3.replace(/～/g, ' '))
+      .replace(/\(.*?\)/g, ' ')
+      .replace(/（.*?）/g, ' ')
+      .replace(/＜.+?＞/g, ' ')
+      .replace(/<.+?>/g, ' ')
+      .replace(/[-－―～〜━\[\]『』「」~'…！？!？。♥❤☆/♡★‥○,，、【】◆●∽＋‼＿◯※♠×▼％#∞’&:：＇"＊*＆`_¨◇♪･@＠─|+．・]/g, ' ')
+      .replace(/°C/g, '℃')
+      .replace(/ x /gi, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
   }
 
   function splitTitleAndSubtitle(raw) {
@@ -337,6 +364,50 @@ const EGS_SHARED_JS_HELPERS: &str = r#"
     return score;
   }
 
+  function egsAppendPenalty(candName, targetNames) {
+    const TERMS = [
+      'アペンドディスク',
+      'アペンド',
+      '追加ディスク',
+      '体験版',
+      'デモ版',
+      '特典ディスク',
+      'サウンドトラック',
+      'ファンブック',
+    ];
+    const candLow = toHalfWidth(candName).toLowerCase();
+    const targetLows = (targetNames || []).map((t) => toHalfWidth(t).toLowerCase());
+    for (const term of TERMS) {
+      if (candLow.includes(term) && !targetLows.some((t) => t.includes(term))) {
+        return -55;
+      }
+    }
+    return 0;
+  }
+
+  function egsNonR18Penalty(candName, targetNames, hasR18Release) {
+    if (hasR18Release === false) return 0;
+    const CJK_TAGS = ['(非18禁)', '非18禁', '全年齢', 'コンシューマ', 'steam版'];
+    const candLow = toHalfWidth(candName).toLowerCase();
+    const targetLows = (targetNames || []).map((t) => toHalfWidth(t).toLowerCase());
+    for (const tag of CJK_TAGS) {
+      if (candLow.includes(tag) && !targetLows.some((t) => t.includes(tag))) {
+        return -35;
+      }
+    }
+    const consoleRe = /(?:^|[^a-z0-9])(ps4|ps3|ps2|vita|switch)(?=$|[^a-z0-9])/gi;
+    let m;
+    while ((m = consoleRe.exec(candLow)) !== null) {
+      const tag = m[1].toLowerCase();
+      const targetHas = targetLows.some((t) => {
+        const re = new RegExp('(?:^|[^a-z0-9])' + tag + '(?=$|[^a-z0-9])', 'i');
+        return re.test(t);
+      });
+      if (!targetHas) return -35;
+    }
+    return 0;
+  }
+
   function parseEgsNumber(str) {
     const m = String(str || '').replace(/,/g, '').trim().match(/(\d+(?:\.\d+)?)/);
     return m ? m[1] : null;
@@ -378,14 +449,18 @@ const EGS_SHARED_JS_HELPERS: &str = r#"
     }).filter(Boolean);
   }
 
-  function pickBestCandidate(items, rawTargets, releaseDate) {
+  function pickBestCandidate(items, rawTargets, releaseDate, hasR18Release = true) {
     if (!Array.isArray(items) || !items.length) return null;
-    const targetNames = [...(rawTargets || [])].filter((s) => typeof s === 'string' && s.trim().length >= 2);
+    const targetNames = [...(rawTargets || [])]
+      .map((s) => (typeof s === 'string' ? s.trim() : ''))
+      .filter((s) => s.length >= 2);
     for (const t of [...targetNames]) {
+      const stripped = stripEditionSuffix(t);
+      if (stripped.length >= 2 && !targetNames.includes(stripped)) targetNames.push(stripped);
       const main = splitTitleAndSubtitle(t)[0];
-      if (main && !targetNames.includes(main)) targetNames.push(main);
+      if (main && main.length >= 2 && !targetNames.includes(main)) targetNames.push(main);
     }
-    const scored = items.map((item) => {
+    const preliminary = items.map((item) => {
       let bestSim = 0;
       for (const target of targetNames) {
         const sim = diceSimilarity(target, item.name);
@@ -394,18 +469,29 @@ const EGS_SHARED_JS_HELPERS: &str = r#"
       const dScore = releaseDate && item.releaseDate
         ? dateMatchScore(item.releaseDate, releaseDate)
         : 0;
-      let total = bestSim * 100;
-      if (dScore === 3) total += 45;
-      else if (dScore === 2) total += 25;
-      else if (dScore === 1) total += 8;
-      else if (dScore === -1) total -= 18;
-      const votes = Number(item.count) || 0;
-      if (votes > 0) total += Math.min(5, Math.log10(votes + 1));
-      return { item, bestSim, dScore, total };
+      const appendPen = egsAppendPenalty(item.name, targetNames);
+      const nonR18Pen = egsNonR18Penalty(item.name, targetNames, hasR18Release);
+      return { item, bestSim, dScore, appendPen, nonR18Pen };
+    });
+    const hasCleanR18Peer = hasR18Release !== false && preliminary.some(
+      (c) => c.appendPen === 0 && c.nonR18Pen === 0 && c.bestSim >= 0.72
+    );
+    const scored = preliminary.map((c) => {
+      let total = c.bestSim * 100;
+      const suppressPosDate = c.nonR18Pen < 0 && hasCleanR18Peer;
+      if (c.dScore === 3 && !suppressPosDate) total += 45;
+      else if (c.dScore === 2 && !suppressPosDate) total += 25;
+      else if (c.dScore === 1 && !suppressPosDate) total += 8;
+      else if (c.dScore === -1) total -= 18;
+      total += c.appendPen + c.nonR18Pen;
+      const votes = Number(c.item.count) || 0;
+      if (votes > 0) total += Math.min(8, Math.log10(votes + 1) * 2.5);
+      return { item: c.item, bestSim: c.bestSim, dScore: c.dScore, appendPen: c.appendPen, total };
     });
     scored.sort((a, b) => b.total - a.total);
     const top = scored[0];
     if (!top) return null;
+    if (top.appendPen < 0) return null;
     if (top.dScore === 3 && (top.bestSim >= 0.15 || items.length <= 5)) return top.item;
     if (top.dScore === 2 && top.bestSim >= 0.35) return top.item;
     if (top.bestSim >= 0.45) return top.item;
@@ -421,11 +507,22 @@ pub fn build_egs_scraper_script(
     queries: &[String],
     explicit_egs_id: &str,
 ) -> String {
+    build_egs_scraper_script_with_r18(target_names, release_date, queries, explicit_egs_id, true)
+}
+
+pub fn build_egs_scraper_script_with_r18(
+    target_names: &[String],
+    release_date: &str,
+    queries: &[String],
+    explicit_egs_id: &str,
+    has_r18_release: bool,
+) -> String {
     let cfg_json = json!({
         "targetNames": target_names,
         "releaseDate": release_date,
         "queries": queries,
         "explicitEgsId": explicit_egs_id,
+        "hasR18Release": has_r18_release,
         "baseSearch": EGS_BASE_SEARCH,
         "readyMarker": READY_TITLE_MARKER,
         "cfMarker": CF_CHALLENGE_MARKER,
@@ -480,7 +577,7 @@ pub fn build_egs_scraper_script(
         return;
       }}
 
-      let matched = pickBestCandidate(parseSearchItems(document, CFG.baseSearch), CFG.targetNames, CFG.releaseDate);
+      let matched = pickBestCandidate(parseSearchItems(document, CFG.baseSearch), CFG.targetNames, CFG.releaseDate, CFG.hasR18Release);
       const queries = Array.isArray(CFG.queries) ? CFG.queries : [];
       for (let i = 1; !matched && i < Math.min(queries.length, 3); i++) {{
         const q = String(queries[i] || '').trim();
@@ -491,7 +588,7 @@ pub fn build_egs_scraper_script(
         const html = await resp.text();
         if (isCloudflareChallenge(html) || isEgsServerErrorPage(html, html)) continue;
         const doc = new DOMParser().parseFromString(html, 'text/html');
-        matched = pickBestCandidate(parseSearchItems(doc, CFG.baseSearch), CFG.targetNames, CFG.releaseDate);
+        matched = pickBestCandidate(parseSearchItems(doc, CFG.baseSearch), CFG.targetNames, CFG.releaseDate, CFG.hasR18Release);
       }}
 
       if (!matched) {{
@@ -578,6 +675,7 @@ pub struct EgsJsTask {
     pub release_date: String,
     pub queries: Vec<String>,
     pub explicit_egs_id: String,
+    pub has_r18_release: bool,
 }
 
 /// Build the reusable single-session batch scraper JavaScript injected into ONE hidden WebView2.
@@ -595,6 +693,7 @@ pub fn build_egs_batch_scraper_script(tasks: &[EgsJsTask], delay_ms: u64) -> Str
                 "releaseDate": t.release_date,
                 "queries": t.queries,
                 "explicitEgsId": t.explicit_egs_id,
+                "hasR18Release": t.has_r18_release,
             })
         })
         .collect();
@@ -676,7 +775,7 @@ pub fn build_egs_batch_scraper_script(tasks: &[EgsJsTask], delay_ms: u64) -> Str
       let matched = null;
       let startIdx = 0;
       if (useInitialDoc && queries.length > 0 && String(queries[0] || '').trim() === CFG.initialQuery) {{
-        matched = pickBestCandidate(parseSearchItems(document, CFG.baseSearch), task.targetNames, task.releaseDate);
+        matched = pickBestCandidate(parseSearchItems(document, CFG.baseSearch), task.targetNames, task.releaseDate, task.hasR18Release);
         startIdx = 1;
       }}
       for (let i = startIdx; !matched && i < Math.min(queries.length, 3); i++) {{
@@ -690,7 +789,7 @@ pub fn build_egs_batch_scraper_script(tasks: &[EgsJsTask], delay_ms: u64) -> Str
         }}
         if (!resp.ok || !html || isEgsServerErrorPage(html, html)) continue;
         const doc = new DOMParser().parseFromString(html, 'text/html');
-        matched = pickBestCandidate(parseSearchItems(doc, CFG.baseSearch), task.targetNames, task.releaseDate);
+        matched = pickBestCandidate(parseSearchItems(doc, CFG.baseSearch), task.targetNames, task.releaseDate, task.hasR18Release);
       }}
 
       if (!matched) {{
@@ -818,6 +917,17 @@ pub fn fetch_via_webview_with_opts(
     skip_if_blocked: bool,
     force_refresh: bool,
 ) -> Option<Value> {
+    fetch_via_webview_with_r18(titles, release_date, egs_id, true, skip_if_blocked, force_refresh)
+}
+
+pub fn fetch_via_webview_with_r18(
+    titles: &[String],
+    release_date: &str,
+    egs_id: &str,
+    has_r18_release: bool,
+    skip_if_blocked: bool,
+    force_refresh: bool,
+) -> Option<Value> {
     let app = APP_HANDLE.get()?.clone();
     let eid = parse_egs_id(egs_id);
     let queries = build_egs_queries(titles);
@@ -854,7 +964,8 @@ pub fn fetch_via_webview_with_opts(
         return Some(empty_egs_value());
     };
 
-    let init_js = build_egs_scraper_script(titles, release_date, &queries, &eid);
+    let init_js =
+        build_egs_scraper_script_with_r18(titles, release_date, &queries, &eid, has_r18_release);
     let seq = WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed);
     let label = format!("egs_scraper_{seq}");
 
@@ -1080,6 +1191,7 @@ pub fn fetch_batch_via_webview(
                 release_date: item.release_date.clone(),
                 queries,
                 explicit_egs_id: eid,
+                has_r18_release: item.has_r18_release,
             },
         });
     }

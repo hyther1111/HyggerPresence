@@ -4,21 +4,24 @@
 //! from `hp2/ui.py`.
 
 use crate::core::APP_DIR;
-use crate::egs_webview::{fetch_batch_via_webview, fetch_via_webview_with_opts, EgsBatchItem};
+use crate::egs_webview::{fetch_batch_via_webview, fetch_via_webview_with_r18, EgsBatchItem};
 use crate::vndb::{
-    fetch_vndb, fetch_vndb_batch_cancellable, fetch_vndb_ranks_cancellable, parse_vndb_id,
-    send_with_backoff, shared_http_client,
+    fetch_complete_release_enrichment, fetch_complete_release_enrichment_batch, fetch_vndb,
+    fetch_vndb_batch_cancellable, fetch_vndb_ranks_cancellable, parse_vndb_id, send_with_backoff,
+    shared_http_client, VnReleaseEnrichment,
 };
 use crate::winapi::monotonic_secs;
 use regex::Regex;
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, USER_AGENT as HDR_USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT as HDR_USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
@@ -37,9 +40,28 @@ pub const EGS_UA: &str =
 pub const EGS_COOLDOWN: f64 = 120.0;
 pub const EGS_MATCHED_CACHE_DAYS: u64 = 21;
 pub const EGS_UNMATCHED_CACHE_DAYS: u64 = 3;
+pub const EGS_MATCHER_VERSION: u32 = 2;
 
 static EGS_BLOCKED_UNTIL: Mutex<f64> = Mutex::new(0.0);
 static EGS_CACHE_LOCK: Mutex<()> = Mutex::new(());
+static RUNTIME_BANGUMI_TOKEN: LazyLock<RwLock<String>> =
+    LazyLock::new(|| RwLock::new(String::new()));
+
+/// Update the in-memory runtime Bangumi token (called on startup and config save; never logged).
+pub fn set_runtime_bangumi_token(token: &str) {
+    let clean = token.trim().to_string();
+    *RUNTIME_BANGUMI_TOKEN
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = clean;
+}
+
+/// Read the current in-memory runtime Bangumi token (empty if unconfigured).
+pub fn runtime_bangumi_token() -> String {
+    RUNTIME_BANGUMI_TOKEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 static EGS_EDITION_JP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -90,7 +112,32 @@ static BGM_HTML_VOTES_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?si)property=["']v:votes["'][^>]*>\s*([0-9,]+)\s*<"#).unwrap()
 });
 static BGM_HTML_RANK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?si)Bangumi[^<]{0,40}Ranked[^#]{0,40}#(\d+)"#).unwrap()
+    Regex::new(r#"(?si)Bangumi\s+Game\s+Ranked[^#]{0,40}#(\d+)"#).unwrap()
+});
+static BGM_HTML_NON_GAME_RANK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?si)Bangumi\s+(?:Music|Anime|Book|Real)\s+Ranked"#).unwrap()
+});
+static BGM_HTML_NON_GAME_NAV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?si)(?:href=["']/(?:music|anime|book|real)["'][^>]*class=["'][^"']*focus|class=["'][^"']*focus[^"']*["'][^>]*href=["']/(?:music|anime|book|real)["']|chl_(?:music|anime|book|real)[^"']*focus|focus[^"']*chl_(?:music|anime|book|real))"#)
+        .unwrap()
+});
+static BGM_HTML_H1_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?si)<h1[^>]*class=["'][^"']*nameSingle[^"']*["'][^>]*>(.*?)</h1>"#).unwrap()
+});
+static BGM_HTML_TITLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?si)<title[^>]*>(.*?)</title>"#).unwrap());
+static BGM_SEARCH_PUNCT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[－―～〜━\[\]『』「」~'…！？!？。♥❤☆♡★‥○,，、【】◆×▼’&＇"＊*?:：♪・．]"#)
+        .unwrap()
+});
+static BGM_TRAILING_DASH_SUB_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s+-[^-]+-$").unwrap());
+static ASCII_CONSOLE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z0-9])(ps4|ps3|ps2|vita|switch)(?:$|[^a-z0-9])").unwrap()
+});
+static BGM_ASCII_MEDIA_PENALTY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z0-9])(ost|soundtrack|vocal\s*co?llection|drama\s*cd|original\s+sound|append|trial|demo)(?:$|[^a-z0-9])")
+        .unwrap()
 });
 static EGS_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:game\.php\?)?game=(\d+)").unwrap());
@@ -234,9 +281,152 @@ pub fn fmt_bgm_subject(subject: &Value) -> Value {
     })
 }
 
+/// Strict Bangumi subject type guard: only `type == 4` (Games) is ever accepted.
+pub fn is_bgm_game_subject(subject: &Value) -> bool {
+    subject.get("type").and_then(Value::as_i64) == Some(4)
+}
+
+/// Build HTTP headers for Bangumi API requests, attaching `Authorization: Bearer <token>`
+/// when a non-empty token is provided (never logs the token).
+pub fn build_bangumi_headers(json_body: bool, bangumi_token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(HDR_USER_AGENT, HeaderValue::from_static(BANGUMI_UA));
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    if json_body {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    let clean = bangumi_token.trim();
+    if !clean.is_empty() {
+        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {clean}")) {
+            headers.insert(AUTHORIZATION, val);
+        }
+    }
+    headers
+}
+
+/// Verify a Bangumi Personal Access Token via `GET https://api.bgm.tv/v0/me`.
+/// Never logs or echoes the token in responses or error messages.
+pub fn verify_bangumi_token(token: &str, timeout_secs: u64) -> Value {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return json!({
+            "ok": false,
+            "username": "",
+            "nickname": "",
+            "error": "Token is empty."
+        });
+    }
+    if HeaderValue::from_str(&format!("Bearer {clean}")).is_err() {
+        return json!({
+            "ok": false,
+            "username": "",
+            "nickname": "",
+            "error": "Invalid Bangumi access token format."
+        });
+    }
+    let client = crate::vndb::build_client(timeout_secs);
+    let resp = match client
+        .get(format!("{BANGUMI_API}/me"))
+        .headers(build_bangumi_headers(false, clean))
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "username": "",
+                "nickname": "",
+                "error": format!("Network error: {}", e.without_url())
+            });
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 401 {
+        return json!({
+            "ok": false,
+            "username": "",
+            "nickname": "",
+            "error": "Invalid or expired Bangumi access token (401)."
+        });
+    }
+    if status == 403 {
+        return json!({
+            "ok": false,
+            "username": "",
+            "nickname": "",
+            "error": "Bangumi access token lacks required permission (403)."
+        });
+    }
+    if !resp.status().is_success() {
+        return json!({
+            "ok": false,
+            "username": "",
+            "nickname": "",
+            "error": format!("Bangumi API returned HTTP {status}.")
+        });
+    }
+    let data = match resp.json::<Value>() {
+        Ok(d) => d,
+        Err(_) => {
+            return json!({
+                "ok": false,
+                "username": "",
+                "nickname": "",
+                "error": "Unexpected response from Bangumi API."
+            });
+        }
+    };
+    let username = data
+        .get("username")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or_else(|| data.get("id").and_then(Value::as_i64).map(|n| n.to_string()))
+        .unwrap_or_default();
+    let nickname = data
+        .get("nickname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| username.clone());
+    json!({
+        "ok": true,
+        "username": username,
+        "nickname": nickname,
+        "error": ""
+    })
+}
+
 /// Parse live score, rank, and vote count from `https://bgm.tv/subject/{id}` HTML.
-/// Returns `None` if the page is a login wall / error page without rating markup.
+/// Rejects login walls, error pages, non-game pages (Music/Book/Anime/Real), and audio/CD titles.
 pub fn parse_bangumi_subject_html(html: &str, subject_id: &str) -> Option<Value> {
+    parse_bangumi_subject_html_for_targets(html, subject_id, &[])
+}
+
+pub fn parse_bangumi_subject_html_for_targets(
+    html: &str,
+    subject_id: &str,
+    target_titles: &[String],
+) -> Option<Value> {
+    if BGM_HTML_NON_GAME_RANK_RE.is_match(html) || BGM_HTML_NON_GAME_NAV_RE.is_match(html) {
+        return None;
+    }
+    let page_title = BGM_HTML_H1_RE
+        .captures(html)
+        .or_else(|| BGM_HTML_TITLE_RE.captures(html))
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            let dec = html_escape::decode_html_entities(m.as_str());
+            TAG_RE.replace_all(&dec, " ").trim().to_string()
+        })
+        .unwrap_or_default();
+    if !page_title.is_empty() && bgm_append_or_ost_penalty(&[page_title.as_str()], target_titles) < 0.0
+    {
+        return None;
+    }
+
     let score = BGM_HTML_AVG_RE
         .captures(html)
         .and_then(|c| c.get(1))
@@ -389,6 +579,7 @@ pub fn bgm_search_queries(titles: &[String]) -> Vec<String> {
     queries
 }
 
+#[cfg(test)]
 fn bgm_split_queries(titles: &[String]) -> (Vec<String>, Vec<String>) {
     let mut raw = Vec::new();
     for t in titles {
@@ -409,23 +600,299 @@ fn bgm_split_queries(titles: &[String]) -> (Vec<String>, Vec<String>) {
     (raw, fallbacks)
 }
 
-fn bgm_headers(json_body: bool) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(HDR_USER_AGENT, HeaderValue::from_static(BANGUMI_UA));
-    if json_body {
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    }
-    headers
-}
-
 fn bgm_web_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(HDR_USER_AGENT, HeaderValue::from_static(BANGUMI_WEB_UA));
     headers
 }
 
+/// Normalize a title into a Bangumi search keyword (`vndb-external-scores.user.js` parity).
+pub fn normalize_bgm_search_query(raw: &str) -> String {
+    let mut q = to_half_width(raw);
+    if let (Some(first), Some(last)) = (q.find('～'), q.rfind('～')) {
+        if first != last {
+            let p1 = q[..first + '～'.len_utf8()].replace('～', " ");
+            let p2 = &q[first + '～'.len_utf8()..last];
+            let p3 = q[last..].replace('～', " ");
+            q = format!("{p1}{p2}{p3}");
+        }
+    }
+    q = q.replace(['＝', '='], " ");
+    q = EGS_PAREN_ASCII_RE.replace_all(&q, " ").into_owned();
+    q = EGS_PAREN_FULL_RE.replace_all(&q, " ").into_owned();
+    q = EGS_ANGLE_FULL_RE.replace_all(&q, " ").into_owned();
+    q = EGS_ANGLE_ASCII_RE.replace_all(&q, " ").into_owned();
+    q = BGM_SEARCH_PUNCT_RE.replace_all(&q, " ").into_owned();
+    q = q.replace("...", " ");
+    if let Some(idx) = q.find("～っ") {
+        q.truncate(idx);
+    }
+    q = BGM_TRAILING_DASH_SUB_RE.replace(&q, "").into_owned();
+    q = EGS_WS_RE.replace_all(&q, " ").into_owned();
+    let trimmed = q.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return raw.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Strong penalty (`-55.0`) on append/trial/OST/soundtrack/vocal-collection/drama-CD/fanbook
+/// Bangumi candidates when none of the target VN titles contain that term.
+pub fn bgm_append_or_ost_penalty(cand_names: &[&str], target_names: &[String]) -> f64 {
+    const CJK_TERMS: &[&str] = &[
+        "アペンドディスク",
+        "アペンド",
+        "追加ディスク",
+        "体験版",
+        "デモ版",
+        "特典ディスク",
+        "サウンドトラック",
+        "ファンブック",
+        "ボーカルコレクション",
+        "キャラクターソング",
+        "キャラソン",
+        "ドラマcd",
+        "テーマソング",
+        "マキシシングル",
+        "主題歌",
+    ];
+    let target_lows: Vec<String> = target_names
+        .iter()
+        .map(|t| to_half_width(t).to_lowercase())
+        .collect();
+    for raw_cand in cand_names {
+        let cand = to_half_width(raw_cand).to_lowercase();
+        if cand.is_empty() {
+            continue;
+        }
+        for &term in CJK_TERMS {
+            if cand.contains(term) && !target_lows.iter().any(|t| t.contains(term)) {
+                return -55.0;
+            }
+        }
+        for caps in BGM_ASCII_MEDIA_PENALTY_RE.captures_iter(&cand) {
+            if let Some(m) = caps.get(1) {
+                let tok = m.as_str().to_lowercase();
+                if !target_lows.iter().any(|t| t.contains(&tok)) {
+                    return -55.0;
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn build_bgm_queries_and_targets(
+    titles: &[String],
+    release_aliases: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut full_targets = Vec::new();
+    let mut add_full = |raw: &str| {
+        let clean = raw.trim();
+        if clean.chars().count() >= 2 && !full_targets.iter().any(|s: &String| s == clean) {
+            full_targets.push(clean.to_string());
+        }
+    };
+    if let Some(first) = titles.first() {
+        add_full(first);
+        let stripped = strip_edition_suffix(first);
+        add_full(&stripped);
+    }
+    for alias in release_aliases {
+        add_full(alias);
+    }
+    for t in titles.iter().skip(1) {
+        add_full(t);
+        let stripped = strip_edition_suffix(t);
+        add_full(&stripped);
+    }
+
+    let mut split_targets = Vec::new();
+    let mut add_split = |raw: &str| {
+        let clean = raw.trim();
+        if clean.chars().count() >= 2
+            && !full_targets.iter().any(|s| s == clean)
+            && !split_targets.iter().any(|s: &String| s == clean)
+        {
+            split_targets.push(clean.to_string());
+        }
+    };
+    for t in &full_targets {
+        if let Some(main) = split_title_and_subtitle(t).first() {
+            add_split(main);
+        }
+        if let Some(first) = BGM_TRIM_SPLIT_RE.split(t).next() {
+            add_split(first);
+        }
+    }
+
+    // Deduplicated normalized queries: [native_title, split_main_title, release_aliases, en_title]
+    let mut queries = Vec::new();
+    let mut add_query = |raw: &str| {
+        let norm = normalize_bgm_search_query(raw);
+        if norm.chars().count() >= 2 && !queries.contains(&norm) {
+            queries.push(norm);
+        }
+    };
+    if let Some(native) = titles.first() {
+        add_query(native);
+    }
+    if let Some(split_main) = split_targets.first() {
+        add_query(split_main);
+    }
+    for alias in release_aliases {
+        add_query(alias);
+    }
+    for t in titles.iter().skip(1) {
+        add_query(t);
+    }
+    queries.truncate(4);
+    (queries, full_targets, split_targets)
+}
+
+fn item_bgm_raw_names(item: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    for key in ["name", "name_cn"] {
+        if let Some(s) = item.get(key).and_then(Value::as_str).map(str::trim) {
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Score a Bangumi candidate with strict `type == 4` guard, Dice bigram similarity,
+/// release-date matching (`+45` YMD / `+25` YM / `+8` Y / `-18` mismatch), vote tiebreaker
+/// (`+min(5.0, log10(votes + 1))`), and `-55` append/trial/OST/drama-CD penalty.
+/// Returns `None` if `subject.type != 4`.
+pub fn score_bgm_candidate_dice(
+    item: &Value,
+    full_targets: &[String],
+    split_targets: &[String],
+    preferred_release_date: &str,
+    vn_release_date: &str,
+) -> Option<(f64, f64, i32, f64)> {
+    if !is_bgm_game_subject(item) {
+        return None;
+    }
+    let cand_names = item_bgm_raw_names(item);
+    if cand_names.is_empty() {
+        return None;
+    }
+
+    let mut best_full_sim = 0.0_f64;
+    for target in full_targets {
+        for cand in &cand_names {
+            let sim = dice_similarity(target, cand);
+            if sim > best_full_sim {
+                best_full_sim = sim;
+            }
+        }
+    }
+    let mut best_split_sim = 0.0_f64;
+    for target in split_targets {
+        for cand in &cand_names {
+            let sim = dice_similarity(target, cand);
+            if sim > best_split_sim {
+                best_split_sim = sim;
+            }
+        }
+    }
+    let effective_sim = best_full_sim.max(best_split_sim * 0.85);
+
+    let item_date = item_bgm_date(item);
+    let primary_date = if !preferred_release_date.trim().is_empty() {
+        preferred_release_date.trim()
+    } else {
+        vn_release_date.trim()
+    };
+    let d_score = if !primary_date.is_empty() && !item_date.is_empty() {
+        date_match_score(item_date, primary_date)
+    } else {
+        0
+    };
+    let mut date_bonus = match d_score {
+        3 => 45.0,
+        2 => 25.0,
+        1 => 8.0,
+        -1 => -18.0,
+        _ => 0.0,
+    };
+    // Secondary check against VN-level release date only softens a mismatch without ever
+    // tying with the preferred complete PC/R18 release date.
+    if d_score == -1
+        && !preferred_release_date.trim().is_empty()
+        && !vn_release_date.trim().is_empty()
+        && !item_date.is_empty()
+        && date_match_score(item_date, vn_release_date) >= 2
+    {
+        date_bonus = 0.0;
+    }
+
+    let votes = item
+        .get("rating")
+        .and_then(|r| r.get("total"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let vote_bonus = if votes > 0.0 {
+        (votes + 1.0).log10().min(5.0)
+    } else {
+        0.0
+    };
+    let penalty = bgm_append_or_ost_penalty(&cand_names, full_targets);
+    let total = effective_sim * 100.0 + date_bonus + vote_bonus + penalty;
+    Some((total, effective_sim, d_score, penalty))
+}
+
+fn bgm_candidate_passes_threshold(effective_sim: f64, d_score: i32, penalty: f64) -> bool {
+    if penalty < 0.0 {
+        return false;
+    }
+    if d_score == 3 && effective_sim >= 0.45 {
+        return true;
+    }
+    if d_score == 2 && effective_sim >= 0.55 {
+        return true;
+    }
+    effective_sim >= 0.60
+}
+
+/// Pick the best Bangumi `type == 4` game candidate from `items`, enforcing strict non-game
+/// rejection, OST/append penalties, and minimum similarity thresholds.
+pub fn pick_best_bgm_candidate<'a>(
+    items: &'a [Value],
+    full_targets: &[String],
+    split_targets: &[String],
+    preferred_release_date: &str,
+    vn_release_date: &str,
+) -> Option<(&'a Value, f64, f64, i32)> {
+    let mut best: Option<(&Value, f64, f64, i32, f64)> = None;
+    for item in items {
+        let Some((total, eff_sim, d_score, penalty)) = score_bgm_candidate_dice(
+            item,
+            full_targets,
+            split_targets,
+            preferred_release_date,
+            vn_release_date,
+        ) else {
+            continue;
+        };
+        if best.is_none_or(|(_, prev_total, _, _, _)| total > prev_total) {
+            best = Some((item, total, eff_sim, d_score, penalty));
+        }
+    }
+    let (item, total, eff_sim, d_score, penalty) = best?;
+    if bgm_candidate_passes_threshold(eff_sim, d_score, penalty) {
+        Some((item, total, eff_sim, d_score))
+    } else {
+        None
+    }
+}
+
 fn fetch_bangumi_subject_html(
     bid: &str,
+    target_titles: &[String],
     timeout_secs: u64,
     client: &Client,
     cancel: Option<&AtomicBool>,
@@ -449,26 +916,34 @@ fn fetch_bangumi_subject_html(
         return None;
     }
     let html = resp.text().ok()?;
-    parse_bangumi_subject_html(&html, bid)
+    parse_bangumi_subject_html_for_targets(&html, bid, target_titles)
 }
 
-/// Fetch live subject stats from `GET /v0/subjects/{id}`, falling back to parsing
-/// the live `https://bgm.tv/subject/{id}` HTML when the API is unavailable or incomplete.
+enum StoredBgmFetch {
+    Game(Value, Option<Value>),
+    RejectedNonGame,
+    Unavailable,
+}
+
+/// Fetch live subject stats from `GET /v0/subjects/{id}` (with optional Bearer token).
+/// Hard-rejects any subject where `type != 4` (never falling back to HTML on non-games).
 fn fetch_bangumi_subject_live(
     bid: &str,
+    bangumi_token: &str,
+    target_titles: &[String],
     timeout_secs: u64,
     client: &Client,
     cancel: Option<&AtomicBool>,
-) -> Option<(Value, Option<Value>)> {
+) -> StoredBgmFetch {
     if bid.is_empty() {
-        return None;
+        return StoredBgmFetch::Unavailable;
     }
     let subj_url = format!("{BANGUMI_API}/subjects/{bid}");
     if let Ok(resp) = send_with_backoff(
         || {
             client
                 .get(&subj_url)
-                .headers(bgm_headers(false))
+                .headers(build_bangumi_headers(false, bangumi_token))
                 .timeout(Duration::from_secs(timeout_secs))
         },
         2,
@@ -476,27 +951,48 @@ fn fetch_bangumi_subject_live(
     ) {
         if resp.status().is_success() {
             if let Ok(data) = resp.json::<Value>() {
+                if !is_bgm_game_subject(&data) {
+                    return StoredBgmFetch::RejectedNonGame;
+                }
                 let mut formatted = fmt_bgm_subject(&data);
-                // If API returned a score but is missing votes/rank, check live HTML to fill fresher stats
-                let missing_votes = formatted.get("bangumi_votes").and_then(Value::as_str) == Some("N/A");
+                let missing_votes =
+                    formatted.get("bangumi_votes").and_then(Value::as_str) == Some("N/A");
                 if missing_votes {
-                    if let Some(html_stats) = fetch_bangumi_subject_html(bid, timeout_secs, client, cancel) {
+                    if let Some(html_stats) =
+                        fetch_bangumi_subject_html(bid, target_titles, timeout_secs, client, cancel)
+                    {
                         formatted = html_stats;
                     }
                 }
-                return Some((formatted, Some(data)));
+                return StoredBgmFetch::Game(formatted, Some(data));
             }
+        } else if resp.status().as_u16() == 404 {
+            // 404 typically means NSFW hidden without token or deleted subject.
+            return StoredBgmFetch::Unavailable;
         }
     }
 
-    // Fallback to live subject HTML when /v0/subjects/{id} fails (non-200 / error)
-    fetch_bangumi_subject_html(bid, timeout_secs, client, cancel).map(|v| (v, None))
+    // Fallback to live subject HTML only on transport/5xx error (still rejects non-game pages).
+    match fetch_bangumi_subject_html(bid, target_titles, timeout_secs, client, cancel) {
+        Some(v) => StoredBgmFetch::Game(v, None),
+        None => StoredBgmFetch::Unavailable,
+    }
 }
 
 fn bgm_needs_search(subject: &Value, titles: &[String], short: &[String], year: &str) -> bool {
+    if subject.get("type").is_some() && !is_bgm_game_subject(subject) {
+        return true;
+    }
+    let raw_names = item_bgm_raw_names(subject);
+    if bgm_append_or_ost_penalty(&raw_names, titles) < 0.0 {
+        return true;
+    }
     let names = item_bgm_names(subject);
     if titles.iter().any(|t| names.contains(&norm_title(t))) {
-        return false;
+        let date_mismatch = parse_four_digit_year(year)
+            .zip(parse_four_digit_year(item_bgm_date(subject)))
+            .is_some_and(|(a, b)| a != b);
+        return date_mismatch && titles.len() > 1;
     }
     // A cached base game is suspect even when the release date is unavailable.
     names.is_empty()
@@ -506,8 +1002,73 @@ fn bgm_needs_search(subject: &Value, titles: &[String], short: &[String], year: 
             .is_some_and(|(a, b)| (a - b).abs() >= 2)
 }
 
+fn bgm_subject_is_hard_mismatch(subject: &Value, full_targets: &[String]) -> bool {
+    if !is_bgm_game_subject(subject) {
+        return true;
+    }
+    if full_targets.is_empty() {
+        return false;
+    }
+    let raw_names = item_bgm_raw_names(subject);
+    if raw_names.is_empty() || bgm_append_or_ost_penalty(&raw_names, full_targets) < 0.0 {
+        return true;
+    }
+    let mut best_sim = 0.0_f64;
+    for target in full_targets {
+        for cand in &raw_names {
+            best_sim = best_sim.max(dice_similarity(target, cand));
+        }
+    }
+    best_sim < 0.50
+}
+
+fn v0_bgm_search(
+    query: &str,
+    bangumi_token: &str,
+    timeout_secs: u64,
+    client: &Client,
+    cancel: Option<&AtomicBool>,
+) -> Vec<Value> {
+    let search_url = format!("{BANGUMI_API}/search/subjects?limit=10");
+    // Omitting `filter.nsfw` allows BOTH SFW and R18/NSFW results when authenticated with Bearer token,
+    // while strictly restricting results to games (`type: [4]`).
+    let payload = json!({
+        "keyword": query,
+        "filter": { "type": [4] },
+    });
+    let Ok(resp) = send_with_backoff(
+        || {
+            client
+                .post(&search_url)
+                .headers(build_bangumi_headers(true, bangumi_token))
+                .json(&payload)
+                .timeout(Duration::from_secs(timeout_secs))
+        },
+        2,
+        cancel,
+    ) else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(data) = resp.json::<Value>() else {
+        return Vec::new();
+    };
+    data.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| is_bgm_game_subject(item))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn legacy_bgm_search(
     query: &str,
+    bangumi_token: &str,
     timeout_secs: u64,
     client: &Client,
     cancel: Option<&AtomicBool>,
@@ -518,7 +1079,7 @@ fn legacy_bgm_search(
         || {
             client
                 .get(&url)
-                .headers(bgm_headers(false))
+                .headers(build_bangumi_headers(false, bangumi_token))
                 .timeout(Duration::from_secs(timeout_secs))
         },
         2,
@@ -532,104 +1093,241 @@ fn legacy_bgm_search(
     resp.json::<Value>()
         .ok()
         .and_then(|v| v.get("list").and_then(Value::as_array).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter(|item| is_bgm_game_subject(item))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn search_best_bgm_candidate(
-    raw_titles: &[String],
-    fallback_queries: &[String],
-    year: &str,
-    stored_id: &str,
+/// Query ONLY `POST https://api.bgm.tv/v0/search/subjects` with `filter: { "type": [4] }`
+/// and strict Dice/date/OST scoring (useful for both authed v0 search and unauthed tests).
+pub fn search_bgm_v0_only(
+    titles: &[String],
+    release_aliases: &[String],
+    preferred_release_date: &str,
+    vn_release_date: &str,
+    bangumi_token: &str,
     timeout_secs: u64,
-    http: &Client,
+    client: Option<&Client>,
     cancel: Option<&AtomicBool>,
-) -> Option<(Value, i64)> {
-    // Keep the native base title within the search budget even with multiple aliases.
-    let queries: Vec<_> = raw_titles.iter().take(1)
-        .chain(fallback_queries.iter().take(1))
-        .chain(raw_titles.iter().skip(1))
-        .chain(fallback_queries.iter().skip(1))
-        .collect();
+) -> Option<Value> {
+    let http = client.unwrap_or_else(|| shared_http_client());
+    let (queries, full_targets, split_targets) =
+        build_bgm_queries_and_targets(titles, release_aliases);
     if queries.is_empty() {
         return None;
     }
-
-    let mut best_item: Option<Value> = None;
-    let mut best_score: i64 = -1;
-    let mut stored_item = None;
-
-    // Legacy search includes NSFW subjects (eroge) that /v0/search/subjects hides when unauthenticated.
-    for &query in queries.iter().take(3) {
+    let mut pool: Vec<Value> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for query in queries.iter().take(3) {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return None;
         }
-        for item in legacy_bgm_search(query, timeout_secs, http, cancel) {
-            if !stored_id.is_empty() && item_id_str(&item) == stored_id {
-                stored_item = Some(item.clone());
-            }
-            let s = score_bgm_candidate_split(&item, raw_titles, fallback_queries, year);
-            if s > best_score {
-                best_score = s;
-                best_item = Some(item);
+        for item in v0_bgm_search(query, bangumi_token, timeout_secs, http, cancel) {
+            let id = item_id_str(&item);
+            if !id.is_empty() && seen_ids.insert(id) {
+                pool.push(item);
             }
         }
-        if best_score >= 100 {
-            break;
+        if let Some((best, total, _, d_score)) = pick_best_bgm_candidate(
+            &pool,
+            &full_targets,
+            &split_targets,
+            preferred_release_date,
+            vn_release_date,
+        ) {
+            if total >= 130.0 || (d_score == 3 && total >= 110.0) {
+                return Some(best.clone());
+            }
+        }
+    }
+    pick_best_bgm_candidate(
+        &pool,
+        &full_targets,
+        &split_targets,
+        preferred_release_date,
+        vn_release_date,
+    )
+    .map(|(item, _, _, _)| item.clone())
+}
+
+fn search_best_bgm_candidate_v2(
+    queries: &[String],
+    full_targets: &[String],
+    split_targets: &[String],
+    preferred_release_date: &str,
+    vn_release_date: &str,
+    stored_id: &str,
+    stored_invalid: bool,
+    bangumi_token: &str,
+    timeout_secs: u64,
+    http: &Client,
+    cancel: Option<&AtomicBool>,
+) -> Option<(Value, f64, f64, i32)> {
+    if queries.is_empty() {
+        return None;
+    }
+    let authed = !bangumi_token.trim().is_empty();
+    let mut pool: Vec<Value> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut stored_item: Option<Value> = None;
+
+    fn ingest_items(
+        pool: &mut Vec<Value>,
+        seen_ids: &mut std::collections::HashSet<String>,
+        stored_item: &mut Option<Value>,
+        stored_id: &str,
+        stored_invalid: bool,
+        items: Vec<Value>,
+    ) {
+        for item in items {
+            if !is_bgm_game_subject(&item) {
+                continue;
+            }
+            let id = item_id_str(&item);
+            if id.is_empty() {
+                continue;
+            }
+            if !stored_invalid && !stored_id.is_empty() && id == stored_id {
+                *stored_item = Some(item.clone());
+            }
+            if seen_ids.insert(id) {
+                pool.push(item);
+            }
         }
     }
 
-    if best_item.is_none() || best_score < 50 {
-        let search_url = format!("{BANGUMI_API}/search/subjects?limit=8");
-        for &query in queries.iter().take(2) {
+    if authed {
+        // Authenticated: official v0 search returns BOTH SFW and R18/NSFW games directly!
+        for query in queries.iter().take(3) {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 return None;
             }
-            let payload = json!({
-                "keyword": query,
-                "filter": {"type": [4]},
-            });
-            let Ok(resp) = send_with_backoff(
-                || {
-                    http.post(&search_url)
-                        .headers(bgm_headers(true))
-                        .json(&payload)
-                        .timeout(Duration::from_secs(timeout_secs))
-                },
-                2,
-                cancel,
-            ) else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(data) = resp.json::<Value>() else {
-                continue;
-            };
-            if let Some(items) = data.get("data").and_then(Value::as_array) {
-                for item in items {
-                    let s = score_bgm_candidate_split(item, raw_titles, fallback_queries, year);
-                    if s > best_score {
-                        best_score = s;
-                        best_item = Some(item.clone());
-                    }
+            ingest_items(
+                &mut pool,
+                &mut seen_ids,
+                &mut stored_item,
+                stored_id,
+                stored_invalid,
+                v0_bgm_search(query, bangumi_token, timeout_secs, http, cancel),
+            );
+            if let Some((_, total, _, d_score)) = pick_best_bgm_candidate(
+                &pool,
+                full_targets,
+                split_targets,
+                preferred_release_date,
+                vn_release_date,
+            ) {
+                if total >= 135.0 || (d_score == 3 && total >= 115.0) {
+                    break;
                 }
             }
-            if best_score >= 100 {
-                break;
+        }
+        // Fallback to legacy search only if v0 did not yield a strong match.
+        let best_so_far = pick_best_bgm_candidate(
+            &pool,
+            full_targets,
+            split_targets,
+            preferred_release_date,
+            vn_release_date,
+        )
+        .map(|(_, t, _, _)| t)
+        .unwrap_or(0.0);
+        if best_so_far < 110.0 {
+            for query in queries.iter().take(2) {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return None;
+                }
+                ingest_items(
+                    &mut pool,
+                    &mut seen_ids,
+                    &mut stored_item,
+                    stored_id,
+                    stored_invalid,
+                    legacy_bgm_search(query, bangumi_token, timeout_secs, http, cancel),
+                );
+            }
+        }
+    } else {
+        // Unauthenticated: try v0 first, then legacy fallback (both strictly enforcing type == 4).
+        for query in queries.iter().take(2) {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return None;
+            }
+            ingest_items(
+                &mut pool,
+                &mut seen_ids,
+                &mut stored_item,
+                stored_id,
+                stored_invalid,
+                v0_bgm_search(query, "", timeout_secs, http, cancel),
+            );
+        }
+        let best_v0 = pick_best_bgm_candidate(
+            &pool,
+            full_targets,
+            split_targets,
+            preferred_release_date,
+            vn_release_date,
+        )
+        .map(|(_, t, _, _)| t)
+        .unwrap_or(0.0);
+        if best_v0 < 120.0 {
+            for query in queries.iter().take(3) {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return None;
+                }
+                ingest_items(
+                    &mut pool,
+                    &mut seen_ids,
+                    &mut stored_item,
+                    stored_id,
+                    stored_invalid,
+                    legacy_bgm_search(query, "", timeout_secs, http, cancel),
+                );
+                if let Some((_, total, _, d_score)) = pick_best_bgm_candidate(
+                    &pool,
+                    full_targets,
+                    split_targets,
+                    preferred_release_date,
+                    vn_release_date,
+                ) {
+                    if total >= 135.0 || (d_score == 3 && total >= 115.0) {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    // Some subjects are only visible through legacy search. Keep the explicit
-    // ID as a fallback, but only after comparing all candidates for a full match.
-    if best_score < 100 {
-        if let Some(item) = stored_item {
-            let score = score_bgm_candidate_split(&item, raw_titles, fallback_queries, year);
-            return Some((item, score));
+    if let Some((best, total, eff_sim, d_score)) = pick_best_bgm_candidate(
+        &pool,
+        full_targets,
+        split_targets,
+        preferred_release_date,
+        vn_release_date,
+    ) {
+        return Some((best.clone(), total, eff_sim, d_score));
+    }
+
+    // Only keep the previously stored ID from legacy results if it is a valid `type == 4` game
+    // and passes our non-mismatch guard.
+    if let Some(item) = stored_item {
+        if let Some((total, eff_sim, d_score, penalty)) = score_bgm_candidate_dice(
+            &item,
+            full_targets,
+            split_targets,
+            preferred_release_date,
+            vn_release_date,
+        ) {
+            if bgm_candidate_passes_threshold(eff_sim, d_score, penalty) {
+                return Some((item, total, eff_sim, d_score));
+            }
         }
     }
-    best_item.map(|item| (item, best_score))
+    None
 }
 
 fn item_id_str(item: &Value) -> String {
@@ -638,6 +1336,35 @@ fn item_id_str(item: &Value) -> String {
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
     }
+}
+
+fn empty_bgm(authed: bool) -> Value {
+    json!({
+        "bangumi_rating": "N/A",
+        "bangumi_rank": "N/A",
+        "bangumi_votes": "N/A",
+        "bangumi_checked_authed": authed,
+    })
+}
+
+fn cleared_bgm(stale_id: &str, authed: bool) -> Value {
+    json!({
+        "bangumi_id": "",
+        "bangumi_url": "",
+        "bangumi_checked_id": "",
+        "bangumi_checked_authed": authed,
+        "bangumi_rating": "N/A",
+        "bangumi_rank": "N/A",
+        "bangumi_votes": "N/A",
+        "bangumi_cleared": true,
+        "bangumi_cleared_from": stale_id,
+    })
+}
+
+fn checked_bgm(mut stats: Value, authed: bool) -> Value {
+    stats["bangumi_checked_id"] = stats["bangumi_id"].clone();
+    stats["bangumi_checked_authed"] = json!(authed);
+    stats
 }
 
 /// Fetch Bangumi score, rank, and vote count for a visual novel.
@@ -659,57 +1386,153 @@ pub fn fetch_bangumi_cancellable(
     client: Option<&Client>,
     cancel: Option<&AtomicBool>,
 ) -> Value {
-    let empty = json!({
-        "bangumi_rating": "N/A",
-        "bangumi_rank": "N/A",
-        "bangumi_votes": "N/A",
-    });
-    let http = client.unwrap_or_else(|| shared_http_client());
-    let bid = parse_bangumi_id(bangumi_id);
-    let (raw_titles, fallback_queries) = bgm_split_queries(titles);
-    let live = |id: &str| fetch_bangumi_subject_live(id, timeout_secs, http, cancel);
-    let cached = if bid.is_empty() { None } else { live(&bid) };
-    if let Some((stats, raw)) = &cached {
-        if raw_titles.is_empty() || raw.as_ref().is_some_and(|subject| {
-            !bgm_needs_search(subject, &raw_titles, &fallback_queries, year)
-        }) {
-            return checked_bgm(stats.clone());
-        }
-    }
-
-    // HTML has no reliable subject identity. Compare candidates before accepting
-    // its stats or falling back to a legacy search row with the old ID.
-    let best = search_best_bgm_candidate(
-        &raw_titles, &fallback_queries, year, &bid, timeout_secs, http, cancel,
-    );
-    if let Some((item, score)) = best {
-        let id = item_id_str(&item);
-        if id == bid && !bid.is_empty() {
-            let stats = cached.map(|(stats, _)| stats).unwrap_or_else(|| fmt_bgm_subject(&item));
-            return if bgm_needs_search(&item, &raw_titles, &fallback_queries, year) {
-                stats
-            } else {
-                checked_bgm(stats)
-            };
-        }
-        let correct_year = parse_four_digit_year(year)
-            .zip(parse_four_digit_year(item_bgm_date(&item)))
-            .is_none_or(|(a, b)| a == b);
-        // Replacing a stored ID requires an exact full title and compatible date.
-        // Partial matches can score at most 50 + 25 + 20.
-        let replace = if bid.is_empty() { score >= 20 } else { score >= 100 && correct_year };
-        if !id.is_empty() && replace {
-            let stats = live(&id).map(|(stats, _)| stats).unwrap_or_else(|| fmt_bgm_subject(&item));
-            return checked_bgm(stats);
-        }
-    }
-    // Do not mark a suspect ID verified on network failure. Keep it retryable.
-    cached.map(|(stats, _)| stats).unwrap_or(empty)
+    fetch_bangumi_with_context(
+        titles,
+        &[],
+        year,
+        year,
+        bangumi_id,
+        "",
+        timeout_secs,
+        client,
+        cancel,
+    )
 }
 
-fn checked_bgm(mut stats: Value) -> Value {
-    stats["bangumi_checked_id"] = stats["bangumi_id"].clone();
-    stats
+/// Full release-aware & token-aware Bangumi fetch with strict `type == 4` guard and self-healing.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_bangumi_with_context(
+    titles: &[String],
+    release_aliases: &[String],
+    preferred_release_date: &str,
+    vn_release_date: &str,
+    bangumi_id: &str,
+    bangumi_token: &str,
+    timeout_secs: u64,
+    client: Option<&Client>,
+    cancel: Option<&AtomicBool>,
+) -> Value {
+    let authed = !bangumi_token.trim().is_empty();
+    let http = client.unwrap_or_else(|| shared_http_client());
+    let bid = parse_bangumi_id(bangumi_id);
+    let (queries, full_targets, split_targets) =
+        build_bgm_queries_and_targets(titles, release_aliases);
+    let primary_date = if !preferred_release_date.trim().is_empty() {
+        preferred_release_date.trim()
+    } else {
+        vn_release_date.trim()
+    };
+
+    let mut stored_stats: Option<Value> = None;
+    let mut stored_raw: Option<Value> = None;
+    let mut stored_invalid = false;
+
+    if !bid.is_empty() {
+        match fetch_bangumi_subject_live(
+            &bid,
+            bangumi_token,
+            &full_targets,
+            timeout_secs,
+            http,
+            cancel,
+        ) {
+            StoredBgmFetch::Game(stats, raw) => {
+                let verified = full_targets.is_empty()
+                    || raw.as_ref().is_some_and(|subject| {
+                        !bgm_needs_search(subject, &full_targets, &split_targets, primary_date)
+                            && !bgm_subject_is_hard_mismatch(subject, &full_targets)
+                    });
+                if verified {
+                    return checked_bgm(stats, authed);
+                }
+                if raw
+                    .as_ref()
+                    .is_some_and(|s| bgm_subject_is_hard_mismatch(s, &full_targets))
+                {
+                    stored_invalid = true;
+                }
+                stored_stats = Some(stats);
+                stored_raw = raw;
+            }
+            StoredBgmFetch::RejectedNonGame => {
+                // Hard-rejected (e.g., music CD `type == 3`): discard stale ID and re-search.
+                stored_invalid = true;
+            }
+            StoredBgmFetch::Unavailable => {}
+        }
+    }
+
+    let best = search_best_bgm_candidate_v2(
+        &queries,
+        &full_targets,
+        &split_targets,
+        preferred_release_date,
+        vn_release_date,
+        &bid,
+        stored_invalid,
+        bangumi_token,
+        timeout_secs,
+        http,
+        cancel,
+    );
+
+    if let Some((item, best_total, _, _)) = best {
+        let id = item_id_str(&item);
+        if id == bid && !bid.is_empty() && !stored_invalid {
+            let stats = stored_stats.unwrap_or_else(|| fmt_bgm_subject(&item));
+            return if bgm_needs_search(&item, &full_targets, &split_targets, primary_date) {
+                let mut s = stats;
+                s["bangumi_checked_authed"] = json!(authed);
+                s
+            } else {
+                checked_bgm(stats, authed)
+            };
+        }
+        let stored_total = stored_raw
+            .as_ref()
+            .and_then(|s| {
+                score_bgm_candidate_dice(
+                    s,
+                    &full_targets,
+                    &split_targets,
+                    preferred_release_date,
+                    vn_release_date,
+                )
+            })
+            .map(|(t, _, _, _)| t)
+            .unwrap_or(-1.0);
+        let replace = bid.is_empty() || stored_invalid || best_total > stored_total + 5.0;
+        if !id.is_empty() && replace {
+            let live_stats = match fetch_bangumi_subject_live(
+                &id,
+                bangumi_token,
+                &full_targets,
+                timeout_secs,
+                http,
+                cancel,
+            ) {
+                StoredBgmFetch::Game(stats, _) => stats,
+                StoredBgmFetch::RejectedNonGame => {
+                    return if !bid.is_empty() && stored_invalid {
+                        cleared_bgm(&bid, authed)
+                    } else {
+                        empty_bgm(authed)
+                    };
+                }
+                StoredBgmFetch::Unavailable => fmt_bgm_subject(&item),
+            };
+            return checked_bgm(live_stats, authed);
+        }
+    }
+
+    if !bid.is_empty() && stored_invalid {
+        return cleared_bgm(&bid, authed);
+    }
+    if let Some(mut stats) = stored_stats {
+        stats["bangumi_checked_authed"] = json!(authed);
+        return stats;
+    }
+    empty_bgm(authed)
 }
 
 #[test]
@@ -1157,12 +1980,85 @@ pub fn parse_egs_detail_html(html: &str) -> EgsDetailStats {
     }
 }
 
+/// Append / Trial / Bonus penalty (`-55.0`) on ErogameScape candidates whenever the
+/// target VN title itself does not contain those terms.
+pub fn egs_append_penalty(cand_name: &str, target_names: &[String]) -> f64 {
+    const TERMS: &[&str] = &[
+        "アペンドディスク",
+        "アペンド",
+        "追加ディスク",
+        "体験版",
+        "デモ版",
+        "特典ディスク",
+        "サウンドトラック",
+        "ファンブック",
+    ];
+    let cand_low = to_half_width(cand_name).to_lowercase();
+    let target_lows: Vec<String> = target_names
+        .iter()
+        .map(|t| to_half_width(t).to_lowercase())
+        .collect();
+    for &term in TERMS {
+        if cand_low.contains(term) && !target_lows.iter().any(|t| t.contains(term)) {
+            return -55.0;
+        }
+    }
+    0.0
+}
+
+/// Non-R18 / Console-Port penalty (`-35.0`) on ErogameScape candidates unless the target VN
+/// is confirmed strictly all-ages (`has_r18_release == false`) or explicitly includes that tag.
+pub fn egs_non_r18_penalty(
+    cand_name: &str,
+    target_names: &[String],
+    has_r18_release: bool,
+) -> f64 {
+    if !has_r18_release {
+        return 0.0;
+    }
+    const CJK_TAGS: &[&str] = &["(非18禁)", "非18禁", "全年齢", "コンシューマ", "steam版"];
+    let cand_low = to_half_width(cand_name).to_lowercase();
+    let target_lows: Vec<String> = target_names
+        .iter()
+        .map(|t| to_half_width(t).to_lowercase())
+        .collect();
+    for &tag in CJK_TAGS {
+        if cand_low.contains(tag) && !target_lows.iter().any(|t| t.contains(tag)) {
+            return -35.0;
+        }
+    }
+    for caps in ASCII_CONSOLE_TAG_RE.captures_iter(&cand_low) {
+        if let Some(m) = caps.get(1) {
+            let tag = m.as_str().to_lowercase();
+            let target_has_tag = target_lows.iter().any(|t| {
+                ASCII_CONSOLE_TAG_RE
+                    .captures_iter(t)
+                    .any(|tc| tc.get(1).is_some_and(|tm| tm.as_str().eq_ignore_ascii_case(&tag)))
+            });
+            if !target_has_tag {
+                return -35.0;
+            }
+        }
+    }
+    0.0
+}
+
 /// Rank `kensaku.php` candidates using Dice bigram similarity + release date bonus
-/// (`YYYY-MM-DD` +45, `YYYY-MM` +25, `YYYY` +8, mismatch -18).
+/// (`YYYY-MM-DD` +45, `YYYY-MM` +25, `YYYY` +8, mismatch -18), append/trial penalty (`-55`),
+/// non-R18/console-port penalty (`-35`), and vote confidence tiebreaker (`+min(8.0, log10(v+1)*2.5)`).
 pub fn pick_best_egs_candidate<'a>(
     items: &'a [EgsCandidate],
     target_names: &[String],
     release_date: &str,
+) -> Option<&'a EgsCandidate> {
+    pick_best_egs_candidate_with_r18(items, target_names, release_date, true)
+}
+
+pub fn pick_best_egs_candidate_with_r18<'a>(
+    items: &'a [EgsCandidate],
+    target_names: &[String],
+    release_date: &str,
+    has_r18_release: bool,
 ) -> Option<&'a EgsCandidate> {
     if items.is_empty() {
         return None;
@@ -1173,14 +2069,18 @@ pub fn pick_best_egs_candidate<'a>(
         .filter(|s| s.chars().count() >= 2)
         .collect();
     for t in target_names {
+        let stripped = strip_edition_suffix(t);
+        if stripped.chars().count() >= 2 && !expanded_targets.contains(&stripped) {
+            expanded_targets.push(stripped.clone());
+        }
         if let Some(main) = split_title_and_subtitle(t).first() {
-            if !expanded_targets.contains(main) {
+            if main.chars().count() >= 2 && !expanded_targets.contains(main) {
                 expanded_targets.push(main.clone());
             }
         }
     }
 
-    let mut best: Option<(&EgsCandidate, f64, i32, f64)> = None;
+    let mut preliminary: Vec<(&EgsCandidate, f64, i32, f64, f64)> = Vec::with_capacity(items.len());
     for item in items {
         let mut best_sim = 0.0_f64;
         for target in &expanded_targets {
@@ -1194,24 +2094,43 @@ pub fn pick_best_egs_candidate<'a>(
         } else {
             0
         };
+        let append_pen = egs_append_penalty(&item.name, &expanded_targets);
+        let non_r18_pen = egs_non_r18_penalty(&item.name, &expanded_targets, has_r18_release);
+        preliminary.push((item, best_sim, d_score, append_pen, non_r18_pen));
+    }
+
+    let has_clean_r18_peer = has_r18_release
+        && preliminary
+            .iter()
+            .any(|(_, sim, _, append_pen, non_r18_pen)| {
+                *append_pen == 0.0 && *non_r18_pen == 0.0 && *sim >= 0.72
+            });
+
+    let mut best: Option<(&EgsCandidate, f64, i32, f64, f64)> = None;
+    for (item, best_sim, d_score, append_pen, non_r18_pen) in preliminary {
         let mut total = best_sim * 100.0;
+        let suppress_pos_date = non_r18_pen < 0.0 && has_clean_r18_peer;
         match d_score {
-            3 => total += 45.0,
-            2 => total += 25.0,
-            1 => total += 8.0,
+            3 if !suppress_pos_date => total += 45.0,
+            2 if !suppress_pos_date => total += 25.0,
+            1 if !suppress_pos_date => total += 8.0,
             -1 => total -= 18.0,
             _ => {}
         }
+        total += append_pen + non_r18_pen;
         let votes = item.count.parse::<f64>().unwrap_or(0.0);
         if votes > 0.0 {
-            total += (votes + 1.0).log10().min(5.0);
+            total += ((votes + 1.0).log10() * 2.5).min(8.0);
         }
-        if best.is_none_or(|(_, _, _, prev)| total > prev) {
-            best = Some((item, best_sim, d_score, total));
+        if best.is_none_or(|(_, _, _, _, prev)| total > prev) {
+            best = Some((item, best_sim, d_score, append_pen, total));
         }
     }
 
-    let (top_item, best_sim, d_score, _) = best?;
+    let (top_item, best_sim, d_score, append_pen, _) = best?;
+    if append_pen < 0.0 {
+        return None;
+    }
     if d_score == 3 && (best_sim >= 0.15 || items.len() <= 5) {
         return Some(top_item);
     }
@@ -1228,6 +2147,8 @@ pub fn pick_best_egs_candidate<'a>(
 struct EgsCacheEntry {
     data: Value,
     expires_at: u64,
+    #[serde(default)]
+    matcher_version: u32,
 }
 
 fn unix_secs_now() -> u64 {
@@ -1259,7 +2180,7 @@ pub fn egs_cache_get_in(path: &std::path::Path, key: &str) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
     let map: HashMap<String, EgsCacheEntry> = serde_json::from_str(&text).ok()?;
     let entry = map.get(key)?;
-    if entry.expires_at > unix_secs_now() {
+    if entry.matcher_version == EGS_MATCHER_VERSION && entry.expires_at > unix_secs_now() {
         Some(entry.data.clone())
     } else {
         None
@@ -1273,7 +2194,7 @@ pub fn egs_cache_put_in(path: &std::path::Path, key: &str, data: &Value, matched
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    map.retain(|_, v| v.expires_at > now);
+    map.retain(|_, v| v.matcher_version == EGS_MATCHER_VERSION && v.expires_at > now);
     let ttl_days = if matched {
         EGS_MATCHED_CACHE_DAYS
     } else {
@@ -1284,6 +2205,7 @@ pub fn egs_cache_put_in(path: &std::path::Path, key: &str, data: &Value, matched
         EgsCacheEntry {
             data: data.clone(),
             expires_at: now + ttl_days * 86_400,
+            matcher_version: EGS_MATCHER_VERSION,
         },
     );
     if let Some(parent) = path.parent() {
@@ -1338,9 +2260,37 @@ pub fn fetch_erogamescape_with_opts(
     force_refresh: bool,
     client: Option<&Client>,
 ) -> Value {
-    if let Some(wv_val) =
-        fetch_via_webview_with_opts(titles, year, egs_id, skip_if_blocked, force_refresh)
-    {
+    fetch_erogamescape_with_r18(
+        titles,
+        year,
+        egs_id,
+        true,
+        timeout_secs,
+        skip_if_blocked,
+        force_refresh,
+        client,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_erogamescape_with_r18(
+    titles: &[String],
+    year: &str,
+    egs_id: &str,
+    has_r18_release: bool,
+    timeout_secs: u64,
+    skip_if_blocked: bool,
+    force_refresh: bool,
+    client: Option<&Client>,
+) -> Value {
+    if let Some(wv_val) = fetch_via_webview_with_r18(
+        titles,
+        year,
+        egs_id,
+        has_r18_release,
+        skip_if_blocked,
+        force_refresh,
+    ) {
         return wv_val;
     }
 
@@ -1446,7 +2396,28 @@ pub fn fetch_erogamescape_with_opts(
     let chosen = if !eid.is_empty() {
         &data_rows[0]
     } else {
-        pick_egs_candidate(&data_rows, &queries, year)
+        let candidates: Vec<EgsCandidate> = data_rows
+            .iter()
+            .map(|row| EgsCandidate {
+                name: row[1].clone(),
+                url: format!(
+                    "https://erogamescape.org/~ap2/ero/toukei_kaiseki/game.php?game={}",
+                    row[0]
+                ),
+                egs_id: row[0].clone(),
+                release_date: format_date_ymd(&row[2]),
+                median: (!row[3].is_empty() && !row[3].eq_ignore_ascii_case("null"))
+                    .then(|| row[3].clone()),
+                count: row[5].clone(),
+            })
+            .collect();
+        match pick_best_egs_candidate_with_r18(&candidates, &queries, year, has_r18_release) {
+            Some(best) => data_rows
+                .iter()
+                .find(|r| r[0] == best.egs_id)
+                .unwrap_or(&data_rows[0]),
+            None => return empty,
+        }
     };
     format_egs_row(chosen)
 }
@@ -1565,6 +2536,29 @@ pub fn plan_game_backfill_for_site(
     fetch_egs_flag: bool,
     force_refresh: bool,
 ) -> GameBackfillPlan {
+    plan_game_backfill_for_site_with_auth(
+        game,
+        site,
+        fetch_vndb_rank,
+        fetch_bangumi_flag,
+        fetch_egs_flag,
+        force_refresh,
+        false,
+    )
+}
+
+/// Auth-aware smart backfill planner: when `has_bangumi_token` is `true`, previously
+/// unauthenticated Bangumi records (`bangumi_checked_authed != true`) with `N/A` or
+/// `bangumi_checked_id` are automatically scheduled for re-check.
+pub fn plan_game_backfill_for_site_with_auth(
+    game: &Value,
+    site: RatingSiteFilter,
+    fetch_vndb_rank: bool,
+    fetch_bangumi_flag: bool,
+    fetch_egs_flag: bool,
+    force_refresh: bool,
+    has_bangumi_token: bool,
+) -> GameBackfillPlan {
     let has_vndb = game
         .get("vndb_id")
         .and_then(Value::as_str)
@@ -1605,16 +2599,35 @@ pub fn plan_game_backfill_for_site(
         && has_vndb
         && (is_missing_field(game, "vndb_rank") || is_missing_field(game, "vndb_votes"));
 
-    // Revalidate legacy unranked entries once. A genuine unranked subject must
-    // not generate a new request on every subsequent smart backfill.
+    // Revalidate legacy unranked entries once. A genuine unranked or N/A subject must
+    // not generate a new request on every subsequent smart backfill unless the
+    // user later adds a Bangumi token (upgrading from unauthenticated to authenticated).
     let unchecked_unranked = is_missing_field(game, "bangumi_rank")
         && game.get("bangumi_checked_id") != game.get("bangumi_id");
+    let checked_authed_opt = game.get("bangumi_checked_authed").and_then(Value::as_bool);
+    let checked_authed = checked_authed_opt.unwrap_or(false);
+    let already_checked_na_at_current_auth = !has_bgm_ref
+        && is_missing_field(game, "bangumi_rating")
+        && match checked_authed_opt {
+            Some(true) => true,
+            Some(false) => !has_bangumi_token,
+            None => false,
+        };
+    let need_authed_upgrade = has_bangumi_token
+        && !checked_authed
+        && (is_missing_field(game, "bangumi_rating")
+            || is_missing_field(game, "bangumi_rank")
+            || is_missing_field(game, "bangumi_votes")
+            || !is_missing_field(game, "bangumi_checked_id")
+            || !has_bgm_ref);
     let need_bangumi = allow_bgm
         && (has_title || has_vndb || has_bgm_ref)
-        && (is_missing_field(game, "bangumi_rating")
-            || is_missing_field(game, "bangumi_votes")
-            || !has_bgm_ref
-            || unchecked_unranked);
+        && ((!already_checked_na_at_current_auth
+            && (is_missing_field(game, "bangumi_rating")
+                || is_missing_field(game, "bangumi_votes")
+                || !has_bgm_ref
+                || unchecked_unranked))
+            || need_authed_upgrade);
 
     let need_egs = allow_egs
         && (has_title || has_vndb || has_egs_ref)
@@ -1727,10 +2740,59 @@ pub fn fetch_all_ratings_with_opts(
     )
 }
 
+fn merge_titles_with_release_aliases(titles: &[String], release_aliases: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(titles.len() + release_aliases.len());
+    if let Some(first) = titles.first() {
+        merged.push(first.clone());
+    }
+    for alias in release_aliases {
+        let trimmed = alias.trim();
+        if !trimmed.is_empty() && !merged.iter().any(|t| t == trimmed) {
+            merged.push(trimmed.to_string());
+        }
+    }
+    for t in titles.iter().skip(1) {
+        if !merged.iter().any(|existing| existing == t) {
+            merged.push(t.clone());
+        }
+    }
+    merged
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_all_ratings_for_site(
     game: &Value,
     token: &str,
+    site: RatingSiteFilter,
+    fetch_vndb_rank: bool,
+    fetch_bangumi_flag: bool,
+    fetch_egs_flag: bool,
+    skip_egs_if_blocked: bool,
+    force_refresh: bool,
+    prefetched_vn: Option<&Value>,
+    client: Option<&Client>,
+) -> Value {
+    let runtime_bgm = runtime_bangumi_token();
+    fetch_all_ratings_for_site_with_bgm(
+        game,
+        token,
+        &runtime_bgm,
+        site,
+        fetch_vndb_rank,
+        fetch_bangumi_flag,
+        fetch_egs_flag,
+        skip_egs_if_blocked,
+        force_refresh,
+        prefetched_vn,
+        client,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_all_ratings_for_site_with_bgm(
+    game: &Value,
+    token: &str,
+    bangumi_token: &str,
     site: RatingSiteFilter,
     fetch_vndb_rank: bool,
     fetch_bangumi_flag: bool,
@@ -1762,10 +2824,26 @@ pub fn fetch_all_ratings_for_site(
         }
     }
 
+    // Complete-release enrichment from VNDB `/kana/release` when fetching Bangumi or EGS
+    let enrichment = if (run_bgm || run_egs) && vid_opt.is_some() {
+        vid_opt
+            .as_deref()
+            .map(|vid| fetch_complete_release_enrichment(vid, Some(token), 8, Some(http), None))
+            .unwrap_or_default()
+    } else {
+        VnReleaseEnrichment::default()
+    };
+
     let info_val = Value::Object(info.clone());
-    let titles = collect_titles(Some(&info_val), game);
+    let base_titles = collect_titles(Some(&info_val), game);
+    let egs_titles = merge_titles_with_release_aliases(&base_titles, &enrichment.release_aliases);
     let year = resolve_year(Some(&info_val), game);
-    let release_date = resolve_release_date(Some(&info_val), game, &year);
+    let vn_release_date = resolve_release_date(Some(&info_val), game, &year);
+    let effective_release_date = if !enrichment.preferred_release_date.is_empty() {
+        enrichment.preferred_release_date.clone()
+    } else {
+        vn_release_date.clone()
+    };
     let bgm_id = game_bangumi_ref(game);
     let egs_id = game
         .get("egs_id")
@@ -1776,11 +2854,15 @@ pub fn fetch_all_ratings_for_site(
     // Run VNDB rank, Bangumi, and ErogameScape concurrently on the shared keep-alive client
     let (ranks_opt, bgm_opt, egs_opt) = std::thread::scope(|s| {
         let vid_ref = vid_opt.as_deref();
-        let titles_ref = titles.as_slice();
-        let year_ref = year.as_str();
-        let rel_ref = release_date.as_str();
+        let base_titles_ref = base_titles.as_slice();
+        let aliases_ref = enrichment.release_aliases.as_slice();
+        let egs_titles_ref = egs_titles.as_slice();
+        let pref_date_ref = effective_release_date.as_str();
+        let vn_date_ref = vn_release_date.as_str();
         let bgm_ref = bgm_id.as_str();
+        let bgm_tok_ref = bangumi_token.trim();
         let egs_ref = egs_id.as_str();
+        let has_r18 = enrichment.has_r18_release;
 
         let h_rank = s.spawn(move || {
             if run_vndb_rank {
@@ -1793,8 +2875,16 @@ pub fn fetch_all_ratings_for_site(
         });
         let h_bgm = s.spawn(move || {
             if run_bgm {
-                Some(fetch_bangumi_cancellable(
-                    titles_ref, year_ref, bgm_ref, 6, Some(http), None,
+                Some(fetch_bangumi_with_context(
+                    base_titles_ref,
+                    aliases_ref,
+                    pref_date_ref,
+                    vn_date_ref,
+                    bgm_ref,
+                    bgm_tok_ref,
+                    8,
+                    Some(http),
+                    None,
                 ))
             } else {
                 None
@@ -1802,10 +2892,11 @@ pub fn fetch_all_ratings_for_site(
         });
         let h_egs = s.spawn(move || {
             if run_egs {
-                Some(fetch_erogamescape_with_opts(
-                    titles_ref,
-                    rel_ref,
+                Some(fetch_erogamescape_with_r18(
+                    egs_titles_ref,
+                    pref_date_ref,
                     egs_ref,
+                    has_r18,
                     4,
                     skip_egs_if_blocked,
                     force_refresh,
@@ -1936,6 +3027,36 @@ pub fn fetch_bulk_ratings_for_site(
     progress_cb: Option<&(dyn Fn(usize, usize) + Send + Sync)>,
     max_workers: usize,
 ) -> BulkRatingsResult {
+    let runtime_bgm = runtime_bangumi_token();
+    fetch_bulk_ratings_for_site_with_bgm(
+        games,
+        token,
+        &runtime_bgm,
+        site,
+        fetch_vndb_rank,
+        fetch_bangumi_flag,
+        fetch_egs_flag,
+        force_refresh,
+        cancel,
+        progress_cb,
+        max_workers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_bulk_ratings_for_site_with_bgm(
+    games: &[Value],
+    token: &str,
+    bangumi_token: &str,
+    site: RatingSiteFilter,
+    fetch_vndb_rank: bool,
+    fetch_bangumi_flag: bool,
+    fetch_egs_flag: bool,
+    force_refresh: bool,
+    cancel: Option<&AtomicBool>,
+    progress_cb: Option<&(dyn Fn(usize, usize) + Send + Sync)>,
+    max_workers: usize,
+) -> BulkRatingsResult {
     let started = Instant::now();
     if games.is_empty() {
         return BulkRatingsResult {
@@ -1948,17 +3069,21 @@ pub fn fetch_bulk_ratings_for_site(
         };
     }
 
-    // 1. Compute smart backfill plans per game (strictly filtered by `site`)
+    let bgm_tok = bangumi_token.trim();
+    let has_bgm_token = !bgm_tok.is_empty();
+
+    // 1. Compute smart backfill plans per game (strictly filtered by `site`, auth-aware)
     let plans: Vec<GameBackfillPlan> = games
         .iter()
         .map(|g| {
-            plan_game_backfill_for_site(
+            plan_game_backfill_for_site_with_auth(
                 g,
                 site,
                 fetch_vndb_rank,
                 fetch_bangumi_flag,
                 fetch_egs_flag,
                 force_refresh,
+                has_bgm_token,
             )
         })
         .collect();
@@ -1984,7 +3109,7 @@ pub fn fetch_bulk_ratings_for_site(
 
     let http = shared_http_client();
 
-    // 2. Batched VNDB API v2 query (up to 100 VN IDs per POST /kana/vn call)
+    // 2. Batched VNDB API v2 metadata query + batched `/kana/release` enrichment
     let vids_to_fetch: Vec<String> = games
         .iter()
         .zip(plans.iter())
@@ -1992,11 +3117,40 @@ pub fn fetch_bulk_ratings_for_site(
         .filter_map(|(g, _)| g.get("vndb_id").and_then(Value::as_str))
         .filter_map(parse_vndb_id)
         .collect();
-    let vn_map = if !vids_to_fetch.is_empty() {
-        fetch_vndb_batch_cancellable(&vids_to_fetch, Some(token), 15, Some(http), cancel)
-    } else {
-        HashMap::new()
-    };
+    let vids_for_releases: Vec<String> = games
+        .iter()
+        .zip(plans.iter())
+        .filter(|(_, p)| p.need_bangumi || p.need_egs)
+        .filter_map(|(g, _)| g.get("vndb_id").and_then(Value::as_str))
+        .filter_map(parse_vndb_id)
+        .collect();
+
+    let (vn_map, release_map) = std::thread::scope(|s| {
+        let h_vn = s.spawn(|| {
+            if !vids_to_fetch.is_empty() {
+                fetch_vndb_batch_cancellable(&vids_to_fetch, Some(token), 15, Some(http), cancel)
+            } else {
+                HashMap::new()
+            }
+        });
+        let h_rel = s.spawn(|| {
+            if !vids_for_releases.is_empty() {
+                fetch_complete_release_enrichment_batch(
+                    &vids_for_releases,
+                    Some(token),
+                    12,
+                    Some(http),
+                    cancel,
+                )
+            } else {
+                HashMap::new()
+            }
+        });
+        (
+            h_vn.join().unwrap_or_default(),
+            h_rel.join().unwrap_or_default(),
+        )
+    });
 
     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return BulkRatingsResult {
@@ -2018,8 +3172,17 @@ pub fn fetch_bulk_ratings_for_site(
         .map(|p| AtomicUsize::new(p.async_stage_count()))
         .collect();
 
+    struct BgmBulkJob {
+        idx: usize,
+        titles: Vec<String>,
+        release_aliases: Vec<String>,
+        preferred_date: String,
+        vn_date: String,
+        bgm_id: String,
+    }
+
     let mut rank_jobs: VecDeque<(usize, String)> = VecDeque::new();
-    let mut bgm_jobs: VecDeque<(usize, Vec<String>, String, String)> = VecDeque::new();
+    let mut bgm_jobs: VecDeque<BgmBulkJob> = VecDeque::new();
     let mut egs_jobs: Vec<EgsBatchItem> = Vec::new();
 
     for (idx, (game, plan)) in games.iter().zip(plans.iter()).enumerate() {
@@ -2045,9 +3208,20 @@ pub fn fetch_bulk_ratings_for_site(
             continue;
         }
 
-        let titles = collect_titles(pre, game);
+        let enrichment = vid
+            .as_deref()
+            .and_then(|v| release_map.get(v))
+            .cloned()
+            .unwrap_or_default();
+        let base_titles = collect_titles(pre, game);
+        let egs_titles = merge_titles_with_release_aliases(&base_titles, &enrichment.release_aliases);
         let year = resolve_year(pre, game);
-        let release_date = resolve_release_date(pre, game, &year);
+        let vn_release_date = resolve_release_date(pre, game, &year);
+        let effective_release_date = if !enrichment.preferred_release_date.is_empty() {
+            enrichment.preferred_release_date.clone()
+        } else {
+            vn_release_date.clone()
+        };
 
         if plan.need_vndb_rank {
             if let Some(v) = vid {
@@ -2058,7 +3232,14 @@ pub fn fetch_bulk_ratings_for_site(
         }
         if plan.need_bangumi {
             let bgm_id = game_bangumi_ref(game);
-            bgm_jobs.push_back((idx, titles.clone(), year.clone(), bgm_id));
+            bgm_jobs.push_back(BgmBulkJob {
+                idx,
+                titles: base_titles,
+                release_aliases: enrichment.release_aliases,
+                preferred_date: effective_release_date.clone(),
+                vn_date: vn_release_date,
+                bgm_id,
+            });
         }
         if plan.need_egs {
             let egs_id = game
@@ -2068,9 +3249,10 @@ pub fn fetch_bulk_ratings_for_site(
                 .to_string();
             egs_jobs.push(EgsBatchItem {
                 index: idx,
-                titles,
-                release_date,
+                titles: egs_titles,
+                release_date: effective_release_date,
                 egs_id,
+                has_r18_release: enrichment.has_r18_release,
             });
         }
     }
@@ -2142,17 +3324,25 @@ pub fn fetch_bulk_ratings_for_site(
                         break;
                     }
                     let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                    let Some((idx, titles, year, bgm_id)) = next else {
+                    let Some(job) = next else {
                         break;
                     };
-                    let bgm = fetch_bangumi_cancellable(
-                        &titles, &year, &bgm_id, 6, Some(http), cancel,
+                    let bgm = fetch_bangumi_with_context(
+                        &job.titles,
+                        &job.release_aliases,
+                        &job.preferred_date,
+                        &job.vn_date,
+                        &job.bgm_id,
+                        bgm_tok,
+                        8,
+                        Some(http),
+                        cancel,
                     );
                     {
-                        let mut m = infos[idx].lock().unwrap_or_else(|e| e.into_inner());
+                        let mut m = infos[job.idx].lock().unwrap_or_else(|e| e.into_inner());
                         merge_object(&mut m, &bgm);
                     }
-                    done_fn(idx);
+                    done_fn(job.idx);
                 });
             }
         }
@@ -2184,10 +3374,11 @@ pub fn fetch_bulk_ratings_for_site(
                         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                             break;
                         }
-                        let val = fetch_erogamescape_with_opts(
+                        let val = fetch_erogamescape_with_r18(
                             &item.titles,
                             &item.release_date,
                             &item.egs_id,
+                            item.has_r18_release,
                             4,
                             true,
                             force_refresh,
@@ -2287,8 +3478,42 @@ pub fn merge_vndb(game: &mut Value, info: &Value) -> bool {
         .get("bangumi_id")
         .and_then(Value::as_str)
         .is_some_and(|s| !parse_bangumi_id(s).is_empty());
+    let bgm_cleared = imap
+        .get("bangumi_cleared")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if bgm_cleared {
+        for (k, cleared_val) in [
+            ("bangumi_id", ""),
+            ("bangumi_url", ""),
+            ("bangumi_checked_id", ""),
+            ("bangumi_rating", "N/A"),
+            ("bangumi_rank", "N/A"),
+            ("bangumi_votes", "N/A"),
+        ] {
+            let cur_str = val_as_str(gmap.get(k));
+            if cur_str != cleared_val {
+                gmap.insert(k.to_string(), Value::String(cleared_val.to_string()));
+                changed = true;
+            }
+        }
+    }
 
     for &key in RATING_FIELDS {
+        if bgm_cleared
+            && matches!(
+                key,
+                "bangumi_id"
+                    | "bangumi_url"
+                    | "bangumi_checked_id"
+                    | "bangumi_rating"
+                    | "bangumi_rank"
+                    | "bangumi_votes"
+            )
+        {
+            continue;
+        }
         let Some(value) = imap.get(key) else {
             continue;
         };
@@ -2311,6 +3536,13 @@ pub fn merge_vndb(game: &mut Value, info: &Value) -> bool {
         }
         if cur_str != val_str {
             gmap.insert(key.to_string(), Value::String(val_str));
+            changed = true;
+        }
+    }
+
+    if let Some(authed) = imap.get("bangumi_checked_authed").and_then(Value::as_bool) {
+        if gmap.get("bangumi_checked_authed").and_then(Value::as_bool) != Some(authed) {
+            gmap.insert("bangumi_checked_authed".to_string(), Value::Bool(authed));
             changed = true;
         }
     }

@@ -184,6 +184,9 @@ pub fn default_templates() -> Value {
 pub fn default_config() -> Value {
     json!({
         "client_id": "",
+        "bangumi_token": "",
+        "bangumi_username": "",
+        "bangumi_nickname": "",
         "templates": default_templates(),
         "theme": "dark",
         "debug_log": false,
@@ -553,9 +556,30 @@ fn load_config_base(path: &Path) -> Value {
         );
         let merge_gap = clamp_merge_sessions_gap(merged_map.get("merge_sessions_gap_minutes"));
         merged_map.insert("merge_sessions_gap_minutes".to_string(), json!(merge_gap));
+
+        // Normalize optional Bangumi Personal Access Token fields safely (never logged).
+        for key in ["bangumi_token", "bangumi_username", "bangumi_nickname"] {
+            let clean = merged_map
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            merged_map.insert(key.to_string(), Value::String(clean));
+        }
     }
 
     merged
+}
+
+/// Extract the optional Bangumi Personal Access Token from config without logging it.
+pub fn extract_bangumi_token(cfg: &Value) -> String {
+    cfg.get("bangumi_token")
+        .and_then(Value::as_str)
+        .or_else(|| cfg.pointer("/ratings/bangumi_token").and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
 }
 
 pub fn load_config() -> Value {
@@ -629,6 +653,17 @@ fn write_config(path: &Path, config: &Value) -> Result<(), String> {
         if out_map.contains_key("merge_sessions_gap_minutes") {
             let g = clamp_merge_sessions_gap(out_map.get("merge_sessions_gap_minutes"));
             out_map.insert("merge_sessions_gap_minutes".to_string(), json!(g));
+        }
+        for key in ["bangumi_token", "bangumi_username", "bangumi_nickname"] {
+            if out_map.contains_key(key) {
+                let clean = out_map
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                out_map.insert(key.to_string(), Value::String(clean));
+            }
         }
     }
     if out.is_object() {

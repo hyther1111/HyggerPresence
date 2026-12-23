@@ -26,12 +26,16 @@ pub const USER_AGENT: &str =
 
 pub const VNDB_HTML_COOLDOWN: f64 = 90.0;
 pub const VNDB_BATCH_CHUNK: usize = 100;
+pub const VNDB_RELEASE_BATCH_CHUNK: usize = 12;
 pub const COVER_WORKERS: usize = 4;
 pub const COVER_CACHE_FILES: usize = 400;
 
 pub const VN_FIELDS: &str = "id,title,alttitle,titles.title,titles.lang,image.url,\
 released,developers.name,average,rating,votecount,\
 length_minutes,length_votes";
+
+pub const VNDB_RELEASE_FIELDS: &str =
+    "id,title,alttitle,released,minage,platforms,languages{lang,title,latin},vns{id,rtype}";
 
 pub const ULIST_VN_FIELDS: &str = "id,vote,started,finished,notes,labels.id,labels.label,\
 releases.id,releases.title,releases.released,releases.list_status,\
@@ -1034,6 +1038,414 @@ pub fn fetch_vn_releases(
         page += 1;
     }
     releases
+}
+
+/// Complete-release enrichment extracted from VNDB `/kana/release` for accurate
+/// Bangumi and ErogameScape edition/date/R18 matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VnReleaseEnrichment {
+    pub preferred_release_date: String,
+    pub release_aliases: Vec<String>,
+    pub has_r18_release: bool,
+}
+
+impl Default for VnReleaseEnrichment {
+    fn default() -> Self {
+        Self {
+            preferred_release_date: String::new(),
+            release_aliases: Vec::new(),
+            has_r18_release: true,
+        }
+    }
+}
+
+fn release_matches_vn_complete(rel: &Value, vn_id_lower: &str) -> (bool, bool) {
+    let Some(vns) = rel.get("vns").and_then(Value::as_array) else {
+        return (true, false);
+    };
+    if vns.is_empty() {
+        return (true, false);
+    }
+    let matched = vns.iter().any(|entry| {
+        let id_ok = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case(vn_id_lower));
+        let rtype_ok = entry
+            .get("rtype")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r.eq_ignore_ascii_case("complete"));
+        id_ok && rtype_ok
+    });
+    let is_bundle = vns.len() > 1;
+    (matched, is_bundle)
+}
+
+fn release_has_ja_lang(rel: &Value) -> bool {
+    rel.get("languages")
+        .and_then(Value::as_array)
+        .is_some_and(|langs| {
+            langs.iter().any(|l| {
+                l.get("lang")
+                    .and_then(Value::as_str)
+                    .is_some_and(|code| code.eq_ignore_ascii_case("ja"))
+            })
+        })
+}
+
+fn release_platform_flags(rel: &Value) -> (bool, bool) {
+    let Some(plats) = rel.get("platforms").and_then(Value::as_array) else {
+        return (false, false);
+    };
+    let mut is_win = false;
+    let mut is_pc = false;
+    for p in plats {
+        if let Some(code) = p.as_str() {
+            let low = code.to_ascii_lowercase();
+            if low == "win" {
+                is_win = true;
+                is_pc = true;
+            } else if matches!(low.as_str(), "dos" | "lin" | "mac") {
+                is_pc = true;
+            }
+        }
+    }
+    (is_win, is_pc)
+}
+
+fn release_date_sort_key(raw: &str) -> (u8, String) {
+    let norm = crate::ratings::format_date_ymd(raw);
+    if norm.len() == 10 {
+        (0, norm)
+    } else if norm.len() == 7 {
+        (1, norm)
+    } else if norm.len() == 4 {
+        (2, norm)
+    } else {
+        (3, "9999-99-99".to_string())
+    }
+}
+
+fn is_compilation_or_noise_release_title(raw: &str) -> bool {
+    let low = crate::ratings::to_half_width(raw).to_lowercase();
+    const NOISE: &[&str] = &[
+        "ヌキコレ",
+        "コレクション",
+        "complete set",
+        "プレミアムbox",
+        "メモリアルbox",
+        "ベスト版",
+        "パック",
+        "アペンドディスク",
+        "アペンド",
+        "追加ディスク",
+        "体験版",
+        "デモ版",
+        "サウンドトラック",
+        "ファンブック",
+    ];
+    NOISE.iter().any(|term| low.contains(term))
+}
+
+fn extract_ja_release_titles(rel: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let cleaned = crate::ratings::strip_edition_suffix(raw);
+        let trimmed = cleaned.trim();
+        if trimmed.chars().count() >= 2 && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    if let Some(langs) = rel.get("languages").and_then(Value::as_array) {
+        for l in langs {
+            if l.get("lang")
+                .and_then(Value::as_str)
+                .is_some_and(|code| code.eq_ignore_ascii_case("ja"))
+            {
+                if let Some(t) = l.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    push(t);
+                }
+            }
+        }
+    }
+    if release_has_ja_lang(rel) {
+        if let Some(alt) = rel
+            .get("alttitle")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            push(alt);
+        }
+    }
+    out
+}
+
+/// Select the preferred complete Japanese PC/R18 release date, cleaned Japanese release aliases,
+/// and `has_r18_release` flag for `vn_id` from VNDB `/kana/release` records.
+pub fn select_release_enrichment(vn_id: &str, releases: &[Value]) -> VnReleaseEnrichment {
+    let vid_lower = parse_vndb_id(vn_id).unwrap_or_else(|| vn_id.trim().to_lowercase());
+    struct Candidate<'a> {
+        rel: &'a Value,
+        tier: u8,
+        is_bundle: bool,
+        non_win: bool,
+        is_ja: bool,
+        date_rank: u8,
+        date_norm: String,
+        rel_id: String,
+        minage: Option<i64>,
+    }
+
+    let mut cands = Vec::new();
+    for rel in releases {
+        let (matched, is_bundle) = release_matches_vn_complete(rel, &vid_lower);
+        if !matched {
+            continue;
+        }
+        let is_ja = release_has_ja_lang(rel);
+        let (is_win, is_pc) = release_platform_flags(rel);
+        let minage = rel.get("minage").and_then(Value::as_i64);
+        let is_r18 = minage.is_some_and(|age| age >= 18);
+        let tier = if is_ja && is_pc && is_r18 {
+            1
+        } else if is_ja && is_r18 {
+            2
+        } else if is_ja && is_pc {
+            3
+        } else {
+            4
+        };
+        let released_raw = rel.get("released").and_then(Value::as_str).unwrap_or("");
+        let (date_rank, date_norm) = release_date_sort_key(released_raw);
+        let rel_id = rel
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        cands.push(Candidate {
+            rel,
+            tier,
+            is_bundle,
+            non_win: !is_win,
+            is_ja,
+            date_rank,
+            date_norm,
+            rel_id,
+            minage,
+        });
+    }
+
+    if cands.is_empty() {
+        return VnReleaseEnrichment::default();
+    }
+
+    let has_any_r18 = cands.iter().any(|c| c.minage.is_some_and(|a| a >= 18));
+    let has_any_known_under18 = cands.iter().any(|c| c.minage.is_some_and(|a| a < 18));
+    let has_r18_release = if has_any_r18 {
+        true
+    } else if has_any_known_under18 {
+        false
+    } else {
+        true
+    };
+
+    cands.sort_by(|a, b| {
+        (
+            a.tier,
+            a.is_bundle,
+            a.non_win,
+            a.date_rank,
+            &a.date_norm,
+            &a.rel_id,
+        )
+            .cmp(&(
+                b.tier,
+                b.is_bundle,
+                b.non_win,
+                b.date_rank,
+                &b.date_norm,
+                &b.rel_id,
+            ))
+    });
+
+    let preferred = &cands[0];
+    let preferred_release_date = if preferred.date_rank < 3 {
+        preferred.date_norm.clone()
+    } else {
+        String::new()
+    };
+
+    let mut release_aliases = Vec::new();
+    let mut add_alias = |alias: String| {
+        if alias.chars().count() >= 2 && !release_aliases.contains(&alias) && release_aliases.len() < 4 {
+            release_aliases.push(alias);
+        }
+    };
+
+    // Prioritize Japanese titles from the preferred standalone release first, then other
+    // non-bundle Japanese releases in the same/best tier without compilation box noise.
+    if !preferred.is_bundle && preferred.is_ja {
+        for t in extract_ja_release_titles(preferred.rel) {
+            if !is_compilation_or_noise_release_title(&t) {
+                add_alias(t);
+            }
+        }
+    }
+    for cand in cands.iter().skip(1) {
+        if cand.is_bundle || !cand.is_ja {
+            continue;
+        }
+        if cand.tier > preferred.tier.saturating_add(2) {
+            continue;
+        }
+        for t in extract_ja_release_titles(cand.rel) {
+            if !is_compilation_or_noise_release_title(&t) {
+                add_alias(t);
+            }
+        }
+    }
+
+    VnReleaseEnrichment {
+        preferred_release_date,
+        release_aliases,
+        has_r18_release,
+    }
+}
+
+/// Build a `POST /kana/release` payload filtering `complete` releases for 1..=12 VNDB IDs.
+pub fn build_vndb_release_batch_payload(chunk: &[String], page: usize) -> Value {
+    let capped = &chunk[..chunk.len().min(VNDB_RELEASE_BATCH_CHUNK)];
+    let vn_filter = if capped.len() == 1 {
+        json!(["id", "=", capped[0]])
+    } else {
+        let mut arr = Vec::with_capacity(capped.len() + 1);
+        arr.push(json!("or"));
+        for v in capped {
+            arr.push(json!(["id", "=", v]));
+        }
+        Value::Array(arr)
+    };
+    json!({
+        "filters": ["and", ["rtype", "=", "complete"], ["vn", "=", vn_filter]],
+        "fields": VNDB_RELEASE_FIELDS,
+        "sort": "released",
+        "results": 100,
+        "page": page.max(1),
+    })
+}
+
+/// Batched `/kana/release` enrichment for multiple VNDB IDs. Degrades gracefully on failure.
+pub fn fetch_complete_release_enrichment_batch(
+    vndb_ids: &[String],
+    token: Option<&str>,
+    timeout_secs: u64,
+    client: Option<&Client>,
+    cancel: Option<&AtomicBool>,
+) -> HashMap<String, VnReleaseEnrichment> {
+    let mut clean_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in vndb_ids {
+        if let Some(vid) = parse_vndb_id(raw) {
+            if seen.insert(vid.clone()) {
+                clean_ids.push(vid);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    if clean_ids.is_empty() {
+        return out;
+    }
+
+    let http = client.unwrap_or_else(|| shared_http_client());
+    let url = format!("{API_BASE}/release");
+
+    for chunk in clean_ids.chunks(VNDB_RELEASE_BATCH_CHUNK) {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            break;
+        }
+        let chunk_set: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+        let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut page: usize = 1;
+        while page <= 5 {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                break;
+            }
+            let payload = build_vndb_release_batch_payload(chunk, page);
+            let data = match send_with_backoff(
+                || {
+                    http.post(&url)
+                        .headers(build_headers(token, true))
+                        .json(&payload)
+                        .timeout(Duration::from_secs(timeout_secs))
+                },
+                2,
+                cancel,
+            )
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json::<Value>())
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    debug_log(&format!("VNDB release enrichment batch error: {e}"));
+                    break;
+                }
+            };
+            if let Some(arr) = data.get("results").and_then(Value::as_array) {
+                for rel in arr {
+                    if let Some(vns) = rel.get("vns").and_then(Value::as_array) {
+                        for entry in vns {
+                            let Some(vid) = entry.get("id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let low = vid.to_ascii_lowercase();
+                            if chunk_set.contains(low.as_str()) {
+                                grouped.entry(low).or_default().push(rel.clone());
+                            }
+                        }
+                    } else if chunk.len() == 1 {
+                        grouped
+                            .entry(chunk[0].clone())
+                            .or_default()
+                            .push(rel.clone());
+                    }
+                }
+            }
+            if !data.get("more").and_then(Value::as_bool).unwrap_or(false) {
+                break;
+            }
+            page += 1;
+        }
+
+        for vid in chunk {
+            if let Some(rels) = grouped.get(vid) {
+                out.insert(vid.clone(), select_release_enrichment(vid, rels));
+            }
+        }
+    }
+
+    out
+}
+
+/// Fetch complete-release enrichment for a single VNDB ID. Degrades gracefully on failure.
+pub fn fetch_complete_release_enrichment(
+    vndb_id: &str,
+    token: Option<&str>,
+    timeout_secs: u64,
+    client: Option<&Client>,
+    cancel: Option<&AtomicBool>,
+) -> VnReleaseEnrichment {
+    let Some(vid) = parse_vndb_id(vndb_id) else {
+        return VnReleaseEnrichment::default();
+    };
+    fetch_complete_release_enrichment_batch(
+        std::slice::from_ref(&vid),
+        token,
+        timeout_secs,
+        client,
+        cancel,
+    )
+    .remove(&vid)
+    .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize)]

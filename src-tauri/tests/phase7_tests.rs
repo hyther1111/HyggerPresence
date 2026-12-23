@@ -5,19 +5,27 @@ use hygger_presence_lib::backup::{
 };
 use hygger_presence_lib::egs_webview::{
     build_egs_batch_scraper_script, build_egs_scraper_script, build_egs_search_url,
-    build_initial_egs_batch_url, build_initial_egs_single_url, EgsJsTask, EGS_BATCH_DELAY_MS,
+    build_initial_egs_batch_url, build_initial_egs_single_url, egs_shared_js_helpers, EgsJsTask,
+    EGS_BATCH_DELAY_MS,
 };
 use hygger_presence_lib::ratings::{
-    bangumi_subject_url, egs_cached_entry_complete, fetch_all_ratings_for_site, fetch_bangumi,
-    fetch_bulk_ratings_for_site, fetch_bulk_ratings_with_opts, fmt_bgm_subject, merge_vndb, parse_bangumi_subject_html,
-    parse_egs_detail_html, plan_game_backfill, plan_game_backfill_for_site,
-    score_bgm_candidate_split, RatingSiteFilter,
+    bangumi_subject_url, build_bangumi_headers, egs_cache_get_in, egs_cache_put_in,
+    egs_cached_entry_complete, fetch_all_ratings_for_site, fetch_bangumi,
+    fetch_bangumi_with_context, fetch_bulk_ratings_for_site, fetch_bulk_ratings_with_opts,
+    fmt_bgm_subject, is_bgm_game_subject, merge_vndb, parse_bangumi_subject_html,
+    parse_bangumi_subject_html_for_targets, parse_egs_detail_html, pick_best_bgm_candidate,
+    pick_best_egs_candidate_with_r18, plan_game_backfill, plan_game_backfill_for_site,
+    plan_game_backfill_for_site_with_auth, score_bgm_candidate_split, search_bgm_v0_only,
+    verify_bangumi_token, EgsCandidate, RatingSiteFilter,
 };
 use hygger_presence_lib::stats::{compute_streaks, DayStat, StatsStore};
-use hygger_presence_lib::store::default_config;
+use hygger_presence_lib::store::{
+    default_config, extract_bangumi_token, load_config_from, save_config_to,
+};
 use hygger_presence_lib::vndb::{
-    build_vndb_batch_payload, extract_vn_info, parse_retry_after_secs, parse_vndb_ranks_html,
-    VNDB_BATCH_CHUNK,
+    build_vndb_batch_payload, build_vndb_release_batch_payload, extract_vn_info,
+    fetch_complete_release_enrichment_batch, parse_retry_after_secs, parse_vndb_ranks_html,
+    select_release_enrichment, VNDB_BATCH_CHUNK,
 };
 use serde_json::json;
 use std::fs::{self, File};
@@ -202,6 +210,7 @@ fn test_vndb_batch_query_100_and_egs_batch_script() {
         release_date: "2024-06-28".to_string(),
         queries: vec!["テスト作品".to_string()],
         explicit_egs_id: String::new(),
+        has_r18_release: true,
     }];
     let script = build_egs_batch_scraper_script(&tasks, EGS_BATCH_DELAY_MS);
     assert!(script.contains("credentials: 'include'"));
@@ -263,6 +272,7 @@ fn test_egs_initial_webview_url_always_has_required_query_params() {
             release_date: "2015-10-23".to_string(),
             queries: vec!["サクラノ詩".to_string()],
             explicit_egs_id: String::new(),
+            has_r18_release: true,
         },
         EgsJsTask {
             task_idx: 1,
@@ -270,6 +280,7 @@ fn test_egs_initial_webview_url_always_has_required_query_params() {
             release_date: "2010-03-26".to_string(),
             queries: vec!["素晴らしき日々".to_string()],
             explicit_egs_id: String::new(),
+            has_r18_release: true,
         },
     ];
     let batch_u = build_initial_egs_batch_url(&batch_tasks);
@@ -283,6 +294,7 @@ fn test_egs_initial_webview_url_always_has_required_query_params() {
         release_date: String::new(),
         queries: vec![],
         explicit_egs_id: "12345".to_string(),
+        has_r18_release: true,
     }];
     let fallback_u = build_initial_egs_batch_url(&id_only_tasks);
     assert_valid_search_url(&fallback_u);
@@ -469,6 +481,12 @@ fn test_complete_i18n_keys_across_all_locales() {
         "December",
         // Tray
         "Hide",
+        // Option A: Bangumi token settings & upgraded token guide dialogs
+        "How to get a token?",
+        "Bangumi access token (optional)",
+        "How to get a Bangumi access token?",
+        "No Bangumi token linked (optional).",
+        "365 days",
     ];
 
     for key in required_keys {
@@ -896,4 +914,638 @@ fn test_backup_auto_rotation_and_zip_restore_roundtrip() {
         serde_json::from_str(&fs::read_to_string(base.join("config.json")).unwrap()).unwrap();
     assert_eq!(restored_cfg["theme"], "m3e_dark");
     assert_eq!(restored_cfg["idle_seconds"], 180);
+}
+
+#[test]
+fn test_egs_hanahime_append_vs_main_game_and_tsukikage_r18_vs_non_r18() {
+    // Case 1: ハナヒメ＊アブソリュート！ (v15727)
+    // Append Disc (game=22044, 2015-07-03, 19 votes) vs Main Game (game=20866, 2016-08-26, 179 votes)
+    let hanahime_cands = vec![
+        EgsCandidate {
+            egs_id: "22044".to_string(),
+            url: "https://erogamescape.org/~ap2/ero/toukei_kaiseki/game.php?game=22044".to_string(),
+            name: "ハナヒメ＊アブソリュート! アペンドディスク".to_string(),
+            release_date: "2015-07-03".to_string(),
+            median: Some("60".to_string()),
+            count: "19".to_string(),
+        },
+        EgsCandidate {
+            egs_id: "20866".to_string(),
+            url: "https://erogamescape.org/~ap2/ero/toukei_kaiseki/game.php?game=20866".to_string(),
+            name: "ハナヒメ＊アブソリュート!".to_string(),
+            release_date: "2016-08-26".to_string(),
+            median: Some("70".to_string()),
+            count: "179".to_string(),
+        },
+    ];
+    let hanahime_targets = vec!["ハナヒメ＊アブソリュート！".to_string()];
+
+    // Main Game wins BOTH with legacy VN-level 2015 date AND release-enriched 2016-08-26!
+    let picked_legacy =
+        pick_best_egs_candidate_with_r18(&hanahime_cands, &hanahime_targets, "2015-07-03", true)
+            .expect("Main game must win even with legacy 2015 date");
+    assert_eq!(picked_legacy.egs_id, "20866");
+
+    let picked_enriched =
+        pick_best_egs_candidate_with_r18(&hanahime_cands, &hanahime_targets, "2016-08-26", true)
+            .expect("Main game must win with enriched 2016-08-26 date");
+    assert_eq!(picked_enriched.egs_id, "20866");
+
+    // Case 2: 月影のシミュラクル (v19964)
+    // Non-R18 (game=24233, 2016-10-01) vs R18 main edition 月影のシミュラクル -解放の羽- (game=24428, 2017-01-27, 513 votes)
+    let tsukikage_cands = vec![
+        EgsCandidate {
+            egs_id: "24233".to_string(),
+            url: "https://erogamescape.org/~ap2/ero/toukei_kaiseki/game.php?game=24233".to_string(),
+            name: "月影のシミュラクル(非18禁)".to_string(),
+            release_date: "2016-10-01".to_string(),
+            median: Some("75".to_string()),
+            count: "14".to_string(),
+        },
+        EgsCandidate {
+            egs_id: "24428".to_string(),
+            url: "https://erogamescape.org/~ap2/ero/toukei_kaiseki/game.php?game=24428".to_string(),
+            name: "月影のシミュラクル -解放の羽-".to_string(),
+            release_date: "2017-01-27".to_string(),
+            median: Some("79".to_string()),
+            count: "513".to_string(),
+        },
+    ];
+
+    // With VNDB release-enriched alias + 2017-01-27
+    let tsukikage_enriched_targets = vec![
+        "月影のシミュラクル".to_string(),
+        "月影のシミュラクル -解放の羽-".to_string(),
+    ];
+    let picked_tsuki_enriched = pick_best_egs_candidate_with_r18(
+        &tsukikage_cands,
+        &tsukikage_enriched_targets,
+        "2017-01-27",
+        true,
+    )
+    .expect("R18 月影のシミュラクル -解放の羽- must win");
+    assert_eq!(picked_tsuki_enriched.egs_id, "24428");
+
+    // Even with only base title + 2016-10-01, non-R18 penalty + vote confidence still prefers 24428!
+    let tsukikage_base_targets = vec!["月影のシミュラクル".to_string()];
+    let picked_tsuki_base = pick_best_egs_candidate_with_r18(
+        &tsukikage_cands,
+        &tsukikage_base_targets,
+        "2016-10-01",
+        true,
+    )
+    .expect("R18 24428 must beat non-R18 24233 even on base title");
+    assert_eq!(picked_tsuki_base.egs_id, "24428");
+
+    // Case 3: Genuine all-ages VN with ONLY a (非18禁) EGS entry still matches cleanly!
+    let all_ages_cands = vec![EgsCandidate {
+        egs_id: "99001".to_string(),
+        url: "https://erogamescape.org/~ap2/ero/toukei_kaiseki/game.php?game=99001".to_string(),
+        name: "星降る夜の約束(非18禁)".to_string(),
+        release_date: "2020-04-24".to_string(),
+        median: Some("81".to_string()),
+        count: "185".to_string(),
+    }];
+    let all_ages_targets = vec!["星降る夜の約束".to_string()];
+    let picked_all_ages = pick_best_egs_candidate_with_r18(
+        &all_ages_cands,
+        &all_ages_targets,
+        "2020-04-24",
+        false,
+    )
+    .expect("Strictly all-ages VN must match its (非18禁) EGS entry");
+    assert_eq!(picked_all_ages.egs_id, "99001");
+
+    // Even if has_r18_release is unknown (true default), a lone matching (非18禁) entry still passes threshold
+    let picked_all_ages_default = pick_best_egs_candidate_with_r18(
+        &all_ages_cands,
+        &all_ages_targets,
+        "2020-04-24",
+        true,
+    )
+    .expect("Lone all-ages entry must still match when no R18 edition exists");
+    assert_eq!(picked_all_ages_default.egs_id, "99001");
+}
+
+#[test]
+fn test_vndb_release_enrichment_priority_and_r18_detection() {
+    // 1. Batch release payload uses rtype=complete and OR-ed vn id filter
+    let batch = build_vndb_release_batch_payload(&["v15727".to_string(), "v19964".to_string()], 1);
+    assert_eq!(batch["page"], 1);
+    assert_eq!(batch["results"], 100);
+    assert_eq!(
+        batch["filters"],
+        json!([
+            "and",
+            ["rtype", "=", "complete"],
+            ["vn", "=", ["or", ["id", "=", "v15727"], ["id", "=", "v19964"]]]
+        ])
+    );
+
+    // 2. 月影のシミュラクル (v19964): ja+win+R18 complete release (2017-01-27) beats earlier all-ages (2016-10-01),
+    // multi-VN bundles, and compilation packs (ヌキコレ).
+    let tsuki_releases = vec![
+        json!({
+            "id": "r47000",
+            "title": "Tsukikage no Simulacre",
+            "alttitle": "月影のシミュラクル",
+            "released": "2016-10-01",
+            "minage": 0,
+            "platforms": ["win"],
+            "languages": [{"lang": "ja", "title": "月影のシミュラクル", "latin": "Tsukikage no Simulacre"}],
+            "vns": [{"id": "v19964", "rtype": "complete"}]
+        }),
+        json!({
+            "id": "r48762",
+            "title": "Tsukikage no Simulacre -Kaihou no Hane- Limited Edition",
+            "alttitle": "月影のシミュラクル -解放の羽- 初回限定版",
+            "released": "2017-01-27",
+            "minage": 18,
+            "platforms": ["win"],
+            "languages": [{"lang": "ja", "title": "月影のシミュラクル -解放の羽- 初回限定版", "latin": "Tsukikage no Simulacre -Kaihou no Hane-"}],
+            "vns": [{"id": "v19964", "rtype": "complete"}]
+        }),
+        json!({
+            "id": "r64110",
+            "title": "Applique Twin Pack",
+            "alttitle": "アプリーク ツインパック",
+            "released": "2019-01-25",
+            "minage": 18,
+            "platforms": ["win"],
+            "languages": [{"lang": "ja", "title": "アプリーク ツインパック"}],
+            "vns": [{"id": "v19964", "rtype": "complete"}, {"id": "v12345", "rtype": "complete"}]
+        }),
+        json!({
+            "id": "r157769",
+            "title": "Nukikore vol.101",
+            "alttitle": "ヌキコレvol.101",
+            "released": "2024-01-01",
+            "minage": 18,
+            "platforms": ["win"],
+            "languages": [{"lang": "ja", "title": "ヌキコレvol.101"}],
+            "vns": [{"id": "v19964", "rtype": "complete"}]
+        }),
+    ];
+    let tsuki = select_release_enrichment("v19964", &tsuki_releases);
+    assert_eq!(tsuki.preferred_release_date, "2017-01-27");
+    assert!(tsuki.has_r18_release);
+    assert!(
+        tsuki
+            .release_aliases
+            .iter()
+            .any(|a| a == "月影のシミュラクル -解放の羽-"),
+        "expected cleaned R18 alias, got {:?}",
+        tsuki.release_aliases
+    );
+    assert!(
+        !tsuki.release_aliases.iter().any(|a| a.contains("ヌキコレ") || a.contains("ツインパック")),
+        "compilation/bundle aliases must be excluded: {:?}",
+        tsuki.release_aliases
+    );
+
+    // 3. Strictly all-ages VN (with one null-minage fan patch) -> has_r18_release == false
+    let all_ages_releases = vec![
+        json!({
+            "id": "r10",
+            "title": "CLANNAD",
+            "alttitle": "クラナド",
+            "released": "2004-04-28",
+            "minage": 0,
+            "platforms": ["win"],
+            "languages": [{"lang": "ja", "title": "クラナド"}],
+            "vns": [{"id": "v4", "rtype": "complete"}]
+        }),
+        json!({
+            "id": "r11",
+            "title": "CLANNAD Fan Patch",
+            "released": "2010-01-01",
+            "minage": null,
+            "platforms": ["win"],
+            "languages": [{"lang": "en"}],
+            "vns": [{"id": "v4", "rtype": "complete"}]
+        }),
+    ];
+    let clannad = select_release_enrichment("v4", &all_ages_releases);
+    assert_eq!(clannad.preferred_release_date, "2004-04-28");
+    assert!(!clannad.has_r18_release);
+
+    // 4. Empty releases degrades safely to has_r18_release == true
+    let empty = select_release_enrichment("v99999", &[]);
+    assert!(empty.preferred_release_date.is_empty());
+    assert!(empty.has_r18_release);
+}
+
+#[test]
+fn test_bangumi_strict_type4_guard_self_heal_bearer_and_auth_backfill() {
+    // 1. Strict type == 4 (Games ONLY) enforcement
+    assert!(is_bgm_game_subject(&json!({"id": 155757, "type": 4})));
+    assert!(!is_bgm_game_subject(&json!({"id": 296754, "type": 3}))); // Music CD
+    assert!(!is_bgm_game_subject(&json!({"id": 1, "type": 1}))); // Book
+    assert!(!is_bgm_game_subject(&json!({"id": 2, "type": 2}))); // Anime
+    assert!(!is_bgm_game_subject(&json!({"id": 3, "type": 6}))); // Real
+    assert!(!is_bgm_game_subject(&json!({"id": 4}))); // Missing type
+
+    // 2. Candidate picker hard-rejects music CD (296754, 10.0 / 1 vote) & unrelated 1-vote entries -> None (clean N/A)
+    let music_cd = json!({
+        "id": 296754,
+        "type": 3,
+        "name": "恋と恋するユートピア VOCAL CLLECTION",
+        "date": "2016-06-24",
+        "rating": { "score": 10.0, "total": 1 }
+    });
+    let unrelated = json!({
+        "id": 999999,
+        "type": 4,
+        "name": "全然関係ない別のゲーム",
+        "date": "2016-06-24",
+        "rating": { "score": 10.0, "total": 1 }
+    });
+    let utopia_targets = vec!["恋と恋するユートピア".to_string()];
+    assert!(
+        pick_best_bgm_candidate(
+            &[music_cd.clone(), unrelated.clone()],
+            &utopia_targets,
+            &[],
+            "2016-06-24",
+            "2016-06-24"
+        )
+        .is_none(),
+        "Music CD and unrelated 1-vote subjects must be rejected cleanly"
+    );
+
+    // When the real R18 game (155757) is present (authed v0 search), it wins decisively
+    let real_utopia = json!({
+        "id": 155757,
+        "type": 4,
+        "name": "恋と恋するユートピア",
+        "date": "2016-06-24",
+        "rating": { "score": 5.8, "total": 53 }
+    });
+    let utopia_pool = [music_cd, unrelated, real_utopia];
+    let picked = pick_best_bgm_candidate(
+        &utopia_pool,
+        &utopia_targets,
+        &[],
+        "2016-06-24",
+        "2016-06-24",
+    )
+    .expect("Real game 155757 must win");
+    assert_eq!(picked.0["id"], 155757);
+
+    // 月影のシミュラクル: R18 196972 (2017-01-27, 2299 votes) beats non-R18 194343 (2016-10-01, 69 votes)
+    let tsuki_non_r18 = json!({
+        "id": 194343,
+        "type": 4,
+        "name": "月影のシミュラクル",
+        "date": "2016-10-01",
+        "rating": { "score": 6.4, "total": 69 }
+    });
+    let tsuki_r18 = json!({
+        "id": 196972,
+        "type": 4,
+        "name": "月影のシミュラクル -解放の羽-",
+        "date": "2017-01-27",
+        "rating": { "score": 6.9, "total": 2299 }
+    });
+    let tsuki_pool = [tsuki_non_r18, tsuki_r18];
+    let tsuki_picked = pick_best_bgm_candidate(
+        &tsuki_pool,
+        &[
+            "月影のシミュラクル".to_string(),
+            "月影のシミュラクル -解放の羽-".to_string(),
+        ],
+        &["月影のシミュラクル".to_string()],
+        "2017-01-27",
+        "2016-10-01",
+    )
+    .expect("R18 196972 must win");
+    assert_eq!(tsuki_picked.0["id"], 196972);
+
+    // 3. HTML fallback parser hard-rejects Music pages and VOCAL CLLECTION / SOUNDTRACK pages
+    let music_html = r#"
+        <html><head><title>恋と恋するユートピア VOCAL CLLECTION | Bangumi 番组计划</title></head>
+        <body>
+            <h1 class="nameSingle"><a href="/subject/296754">恋と恋するユートピア VOCAL CLLECTION</a></h1>
+            <div class="global_score"><span class="number" property="v:average">10.0</span></div>
+            <p class="rateInfo">Bangumi Music Ranked: <small class="alarm">#999</small></p>
+            <span property="v:votes">1</span>
+        </body></html>
+    "#;
+    assert!(parse_bangumi_subject_html(music_html, "296754").is_none());
+    assert!(parse_bangumi_subject_html_for_targets(music_html, "296754", &utopia_targets).is_none());
+
+    // 4. Bearer header inclusion when token set & omission when empty
+    let h_unauthed = build_bangumi_headers(true, "");
+    assert!(h_unauthed.get("authorization").is_none());
+    assert!(h_unauthed["user-agent"].to_str().unwrap().contains("HyggerPresence"));
+    let h_authed = build_bangumi_headers(true, "secret-test-tok");
+    assert_eq!(h_authed["authorization"].to_str().unwrap(), "Bearer secret-test-tok");
+
+    // Empty token verify returns ok=false cleanly without making a network request
+    let empty_verify = verify_bangumi_token("   ", 2);
+    assert_eq!(empty_verify["ok"], false);
+    assert!(!empty_verify["error"].as_str().unwrap().is_empty());
+
+    // 5. Self-healing stale 10.0 / 1 votes entry via merge_vndb (`bangumi_cleared: true`)
+    let mut poisoned = json!({
+        "title": "恋と恋するユートピア",
+        "vndb_id": "v18696",
+        "bangumi_id": "296754",
+        "bangumi_url": "https://bgm.tv/subject/296754",
+        "bangumi_checked_id": "296754",
+        "bangumi_rating": "10.0",
+        "bangumi_rank": "N/A",
+        "bangumi_votes": "1"
+    });
+    let cleared_info = json!({
+        "bangumi_id": "",
+        "bangumi_url": "",
+        "bangumi_checked_id": "",
+        "bangumi_rating": "N/A",
+        "bangumi_rank": "N/A",
+        "bangumi_votes": "N/A",
+        "bangumi_cleared": true,
+        "bangumi_cleared_from": "296754",
+        "bangumi_checked_authed": false
+    });
+    assert!(merge_vndb(&mut poisoned, &cleared_info));
+    assert_eq!(poisoned["bangumi_id"], "");
+    assert_eq!(poisoned["bangumi_url"], "");
+    assert_eq!(poisoned["bangumi_checked_id"], "");
+    assert_eq!(poisoned["bangumi_rating"], "N/A");
+    assert_eq!(poisoned["bangumi_votes"], "N/A");
+    assert_eq!(poisoned["bangumi_checked_authed"], false);
+
+    // 6. Smart backfill auth trigger: when bangumi_token is later added, unauthenticated N/A game is re-checked!
+    let mut unauthed_na = json!({
+        "title": "恋と恋するユートピア",
+        "vndb_id": "v18696",
+        "developer": "LoveMatic",
+        "year": "2016",
+        "rating_weighted": "6.50",
+        "rating_average": "6.60",
+        "vndb_rank": "#8000",
+        "vndb_votes": "150",
+        "egs_id": "22222",
+        "egs_median": "65",
+        "egs_average": "63",
+        "egs_votes": "104",
+        "bangumi_id": "",
+        "bangumi_rating": "N/A",
+        "bangumi_rank": "N/A",
+        "bangumi_votes": "N/A",
+        "bangumi_checked_authed": false
+    });
+    // Without token: already checked unauthed -> skipped
+    let p_no_tok = plan_game_backfill_for_site_with_auth(
+        &unauthed_na,
+        RatingSiteFilter::All,
+        true,
+        true,
+        true,
+        false,
+        false,
+    );
+    assert!(!p_no_tok.need_bangumi, "unauthed N/A must not re-loop without token");
+
+    // With token added: automatically scheduled for Bangumi backfill!
+    let p_with_tok = plan_game_backfill_for_site_with_auth(
+        &unauthed_na,
+        RatingSiteFilter::All,
+        true,
+        true,
+        true,
+        false,
+        true,
+    );
+    assert!(p_with_tok.need_bangumi, "adding bangumi_token must trigger smart backfill of unauthed N/A");
+    assert!(!p_with_tok.need_vndb_meta && !p_with_tok.need_egs);
+
+    // Once checked while authed, do not re-loop
+    unauthed_na["bangumi_checked_authed"] = json!(true);
+    let p_after_authed = plan_game_backfill_for_site_with_auth(
+        &unauthed_na,
+        RatingSiteFilter::All,
+        true,
+        true,
+        true,
+        false,
+        true,
+    );
+    assert!(!p_after_authed.need_bangumi);
+
+    // 7. store.rs bangumi_token persistence roundtrip (isolated temp config)
+    let tmp = test_tempdir();
+    let cfg_path = tmp.path().join("config.json");
+    let mut cfg = default_config();
+    assert_eq!(extract_bangumi_token(&cfg), "");
+    cfg["bangumi_token"] = json!("  bgm_tok_roundtrip_123  ");
+    cfg["bangumi_username"] = json!("bgmuser");
+    cfg["bangumi_nickname"] = json!("BgmNick");
+    save_config_to(&cfg_path, &cfg).unwrap();
+    let reloaded = load_config_from(&cfg_path);
+    assert_eq!(extract_bangumi_token(&reloaded), "bgm_tok_roundtrip_123");
+    assert_eq!(reloaded["bangumi_username"], "bgmuser");
+    assert_eq!(reloaded["bangumi_nickname"], "BgmNick");
+    // Clearing resets back to default empty string cleanly
+    let mut cleared_cfg = reloaded;
+    cleared_cfg["bangumi_token"] = json!("");
+    save_config_to(&cfg_path, &cleared_cfg).unwrap();
+    let reloaded_empty = load_config_from(&cfg_path);
+    assert_eq!(extract_bangumi_token(&reloaded_empty), "");
+}
+
+#[test]
+fn test_egs_cache_matcher_version_2_invalidation() {
+    let tmp = test_tempdir();
+    let cache_path = tmp.path().join("egs_cache.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Seed legacy v1 cache entries (missing matcher_version and matcher_version: 1)
+    let legacy_cache = json!({
+        "k_hanahime": {
+            "ts": now,
+            "matched": true,
+            "data": { "egs_id": "22044", "egs_median": "60", "egs_average": "61", "egs_votes": "19" }
+        },
+        "k_tsukikage": {
+            "ts": now,
+            "matched": true,
+            "matcher_version": 1,
+            "data": { "egs_id": "24233", "egs_median": "75", "egs_average": "74", "egs_votes": "14" }
+        }
+    });
+    fs::write(&cache_path, serde_json::to_string_pretty(&legacy_cache).unwrap()).unwrap();
+
+    // Both legacy entries MUST be invalidated (return None)
+    assert!(egs_cache_get_in(&cache_path, "k_hanahime").is_none());
+    assert!(egs_cache_get_in(&cache_path, "k_tsukikage").is_none());
+
+    // Storing fresh v2 entries writes matcher_version: 2 and reads back cleanly
+    egs_cache_put_in(
+        &cache_path,
+        "k_hanahime",
+        &json!({ "egs_id": "20866", "egs_median": "70", "egs_average": "66", "egs_votes": "179" }),
+        true,
+    );
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(raw["k_hanahime"]["matcher_version"], 2);
+
+    let hit = egs_cache_get_in(&cache_path, "k_hanahime").expect("v2 entry must hit");
+    assert_eq!(hit["egs_id"], "20866");
+    assert_eq!(hit["egs_votes"], "179");
+}
+
+#[test]
+fn test_egs_webview_js_helpers_parity_with_rust() {
+    let helpers = egs_shared_js_helpers();
+    assert!(helpers.contains("egsAppendPenalty"));
+    assert!(helpers.contains("egsNonR18Penalty"));
+    assert!(helpers.contains("hasR18Release"));
+    assert!(helpers.contains("Math.log10"));
+
+    // Run Node directly on the exact embedded EGS WebView2 JS matcher to assert 1:1 parity with Rust!
+    let script = format!(
+        r#"
+{helpers}
+const assert = require('assert');
+const hCands = [
+  {{ gameId: '22044', name: 'ハナヒメ＊アブソリュート! アペンドディスク', releaseDate: '2015-07-03', median: '60', average: '61', count: '19' }},
+  {{ gameId: '20866', name: 'ハナヒメ＊アブソリュート!', releaseDate: '2016-08-26', median: '70', average: '66', count: '179' }}
+];
+assert.strictEqual(pickBestCandidate(hCands, ['ハナヒメ＊アブソリュート！'], '2015-07-03', true)?.gameId, '20866');
+assert.strictEqual(pickBestCandidate(hCands, ['ハナヒメ＊アブソリュート！'], '2016-08-26', true)?.gameId, '20866');
+
+const tCands = [
+  {{ gameId: '24233', name: '月影のシミュラクル(非18禁)', releaseDate: '2016-10-01', median: '75', average: '74', count: '14' }},
+  {{ gameId: '24428', name: '月影のシミュラクル -解放の羽-', releaseDate: '2017-01-27', median: '79', average: '77', count: '513' }}
+];
+assert.strictEqual(pickBestCandidate(tCands, ['月影のシミュラクル', '月影のシミュラクル -解放の羽-'], '2017-01-27', true)?.gameId, '24428');
+assert.strictEqual(pickBestCandidate(tCands, ['月影のシミュラクル'], '2016-10-01', true)?.gameId, '24428');
+
+const aCands = [
+  {{ gameId: '99001', name: '星降る夜の約束(非18禁)', releaseDate: '2020-04-24', median: '81', average: '80', count: '185' }}
+];
+assert.strictEqual(pickBestCandidate(aCands, ['星降る夜の約束'], '2020-04-24', false)?.gameId, '99001');
+assert.strictEqual(pickBestCandidate(aCands, ['星降る夜の約束'], '2020-04-24', true)?.gameId, '99001');
+console.log('EGS_JS_PARITY_OK');
+"#
+    );
+    let out = std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+        .expect("node must be available to verify EGS JS parity");
+    assert!(
+        out.status.success(),
+        "EGS JS parity script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("EGS_JS_PARITY_OK"));
+}
+
+#[test]
+#[ignore = "uses live VNDB /kana/release and Bangumi APIs"]
+fn live_verify_option_a_four_titles_vndb_release_and_bangumi_guards() {
+    let ids = vec![
+        "v15727".to_string(),
+        "v18696".to_string(),
+        "v22152".to_string(),
+        "v19964".to_string(),
+    ];
+    let enriched = fetch_complete_release_enrichment_batch(&ids, None, 15, None, None);
+
+    let cases = [
+        ("v15727", "ハナヒメ＊アブソリュート！", "2015-07-03", "2016-08-26", ""),
+        ("v18696", "恋と恋するユートピア", "2016-06-24", "2016-06-24", "296754"),
+        ("v22152", "恋するココロと魔法のコトバ", "2018-05-25", "2018-05-25", ""),
+        ("v19964", "月影のシミュラクル", "2016-10-01", "2017-01-27", ""),
+    ];
+
+    println!("=== LIVE OPTION A VERIFICATION TABLE ===");
+    for (vid, title, vn_date, expected_pref_date, stale_bgm_id) in cases {
+        let rel = enriched
+            .get(vid)
+            .unwrap_or_else(|| panic!("VNDB /kana/release missing enrichment for {vid}"));
+        assert_eq!(
+            rel.preferred_release_date, expected_pref_date,
+            "{vid} ({title}) preferred release date mismatch"
+        );
+        assert!(rel.has_r18_release, "{vid} ({title}) expected has_r18_release=true");
+        if vid == "v19964" {
+            assert!(
+                rel.release_aliases
+                    .iter()
+                    .any(|a| a.contains("解放の羽")),
+                "v19964 expected 月影のシミュラクル -解放の羽- alias, got {:?}",
+                rel.release_aliases
+            );
+        }
+
+        let titles = vec![title.to_string()];
+        // 1. Unauthenticated v0 search must return clean None (never a music CD or 1-vote mismatch!)
+        let v0_unauthed = search_bgm_v0_only(
+            &titles,
+            &rel.release_aliases,
+            &rel.preferred_release_date,
+            vn_date,
+            "",
+            12,
+            None,
+            None,
+        );
+        if let Some(ref item) = v0_unauthed {
+            assert!(
+                is_bgm_game_subject(item),
+                "{vid}: v0 search returned non-game subject: {item}"
+            );
+            let votes = item
+                .pointer("/rating/total")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            assert!(
+                votes != 1,
+                "{vid}: v0 search returned suspicious 1-vote mismatch: {item}"
+            );
+        }
+
+        // 2. Full unauthenticated fetch_bangumi_with_context (including stale music CD 296754 heal check)
+        let bgm_unauthed = fetch_bangumi_with_context(
+            &titles,
+            &rel.release_aliases,
+            &rel.preferred_release_date,
+            vn_date,
+            stale_bgm_id,
+            "",
+            12,
+            None,
+            None,
+        );
+        assert_ne!(
+            bgm_unauthed["bangumi_id"], "296754",
+            "{vid}: music CD 296754 must NEVER be returned!"
+        );
+        assert!(
+            !(bgm_unauthed["bangumi_rating"] == "10.0" && bgm_unauthed["bangumi_votes"] == "1"),
+            "{vid}: bogus 10.0 / 1 votes must NEVER be returned: {bgm_unauthed}"
+        );
+
+        println!(
+            "| {vid} | {title} | pref_date={} | has_r18={} | aliases={:?} | v0_unauthed={} | bgm_unauthed=id:{},score:{},votes:{} |",
+            rel.preferred_release_date,
+            rel.has_r18_release,
+            rel.release_aliases,
+            v0_unauthed
+                .as_ref()
+                .map(|v| format!("id={} score={}", v["id"], v["rating"]["score"]))
+                .unwrap_or_else(|| "N/A".to_string()),
+            bgm_unauthed["bangumi_id"].as_str().unwrap_or(""),
+            bgm_unauthed["bangumi_rating"].as_str().unwrap_or("N/A"),
+            bgm_unauthed["bangumi_votes"].as_str().unwrap_or("N/A"),
+        );
+    }
 }

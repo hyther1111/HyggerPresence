@@ -678,6 +678,17 @@ async function run() {
               return removed;
             }
           }
+          if (cmd === "bangumi_verify_token_cmd") {
+            if (args.token === "bad-token") {
+              return {
+                ok: false,
+                username: "",
+                nickname: "",
+                error: "Invalid or expired Bangumi access token (401).",
+              };
+            }
+            return { ok: true, username: "bgmuser", nickname: "BgmNick", error: "" };
+          }
           if (cmd === "stats_sessions_cmd")
             return history
               .filter((r) => !args.title || args.title === r.title)
@@ -2011,8 +2022,128 @@ async function run() {
         await save("vote-" + theme);
         await esc();
       }
+
+      // Option A: Bangumi token settings (verify success + 401 error + save/clear) & upgraded VNDB/Bangumi token guide dialogs
+      await nav(5);
+      await tab(0);
+      await el("select:has(option[value=dark])").first().selectOption("dark");
+      await el("select:has(option[value=en])").first().selectOption("en");
+      await tab(2);
+
+      const bgmSection = el('[data-provider="bangumi"]');
+      const vndbSection = el('[data-provider="vndb"]');
+      const bgmInput = bgmSection.locator("input.settings-token-input");
+      assert.equal(await bgmInput.getAttribute("type"), "password");
+      await bgmSection.getByRole("button", { name: "Show", exact: true }).click();
+      assert.equal(await bgmInput.getAttribute("type"), "text");
+      await bgmSection.getByRole("button", { name: "Show", exact: true }).click();
+      assert.equal(await bgmInput.getAttribute("type"), "password");
+
+      // 401 error path
+      await bgmInput.fill("bad-token");
+      await bgmSection.getByRole("button", { name: "Verify", exact: true }).click();
+      await el(".modal-dialog").getByText(/401/).waitFor();
+      await click("OK");
+      await bgmSection.locator('.help[data-error="true"]').getByText(/401/).waitFor();
+
+      // Valid token verification + config persistence
+      await bgmInput.fill("valid-bgm-token");
+      await bgmSection.getByRole("button", { name: "Verify", exact: true }).click();
+      await bgmSection.getByText("Linked Bangumi account: BgmNick (@bgmuser)").waitFor();
+      const savedAfterVerify = (await calls("save_config_cmd")).at(-1).config;
+      assert.equal(savedAfterVerify.bangumi_token, "valid-bgm-token");
+      assert.equal(savedAfterVerify.bangumi_username, "bgmuser");
+      assert.equal(savedAfterVerify.bangumi_nickname, "BgmNick");
+
+      // Clear token via Save
+      await bgmInput.fill("");
+      await el(".settings-save-bar .btn-primary").click();
+      const savedAfterClear = (await calls("save_config_cmd")).at(-1).config;
+      assert.equal(savedAfterClear.bangumi_token, "");
+
+      // Upgraded VNDB token guide modal: 4 steps, scope chips, clickable hyperlink via open_url_cmd
+      await vndbSection.getByRole("button", { name: "How to get a token?", exact: true }).click();
+      const vndbGuide = el('.token-guide-body[data-provider="vndb"]');
+      await vndbGuide.waitFor();
+      assert.equal(await vndbGuide.locator(".token-guide-step").count(), 4);
+      await vndbGuide.locator(".token-scope-chip", { hasText: "listread" }).waitFor();
+      await vndbGuide.locator(".token-scope-chip", { hasText: "listwrite" }).waitFor();
+      await vndbGuide.locator("a.token-guide-link").click();
+      assert.equal((await calls("open_url_cmd")).at(-1).url, "https://vndb.org/u/tokens");
+      assert.ok(p.url().startsWith("http://localhost/"), "guide link must not navigate WebView2");
+      await esc();
+
+      // Upgraded Bangumi token guide modal: 4 steps, scope chips, tip note, clickable hyperlink via open_url_cmd
+      await bgmSection.getByRole("button", { name: "How to get a token?", exact: true }).click();
+      const bgmGuide = el('.token-guide-body[data-provider="bangumi"]');
+      await bgmGuide.waitFor();
+      assert.equal(await bgmGuide.locator(".token-guide-step").count(), 4);
+      await bgmGuide.locator(".token-scope-chip", { hasText: "read:user" }).waitFor();
+      await bgmGuide.locator(".token-scope-chip", { hasText: "write:*" }).waitFor();
+      await bgmGuide.locator(".token-guide-tip").waitFor();
+      await bgmGuide.locator("a.token-guide-link").click();
+      assert.equal(
+        (await calls("open_url_cmd")).at(-1).url,
+        "https://next.bgm.tv/demo/access-token/create",
+      );
+      assert.ok(p.url().startsWith("http://localhost/"), "guide link must not navigate WebView2");
+      await esc();
+
+      // 0 layout overflow across all 4 themes x 3 locales at 940x640 and 1120x780 for Settings tab 2 & both guides
+      const assertNoOverflow = async (selector, label) => {
+        const res = await el(selector).evaluate((root) => {
+          const r = root.getBoundingClientRect();
+          const overflowX = root.scrollWidth > root.clientWidth + 1;
+          const clipped = [...root.querySelectorAll("button, input, a, code, .token-guide-step")]
+            .filter((node) => {
+              const nr = node.getBoundingClientRect();
+              return nr.width > 0 && nr.height > 0 && (nr.right > r.right + 2 || nr.left < r.left - 2);
+            })
+            .map((node) => `${node.tagName}.${node.className}`);
+          return { overflowX, scrollW: root.scrollWidth, clientW: root.clientWidth, clipped };
+        });
+        assert.equal(
+          res.overflowX,
+          false,
+          `${label}: horizontal overflow ${res.scrollW} > ${res.clientW}`,
+        );
+        assert.deepEqual(res.clipped, [], `${label}: clipped elements`);
+      };
+
+      for (const vp of [
+        { width: 940, height: 640 },
+        { width: 1120, height: 780 },
+      ]) {
+        await p.setViewportSize(vp);
+        for (const theme of ["dark", "light", "m3e_dark", "m3e_light"]) {
+          await tab(0);
+          await el("select:has(option[value=dark])").first().selectOption(theme);
+          for (const lang of ["en", "zh_TW", "zh_CN"]) {
+            await tab(0);
+            await el("select:has(option[value=en])").first().selectOption(lang);
+            await tab(2);
+            const tag = `${theme}/${lang}/${vp.width}x${vp.height}`;
+            await assertNoOverflow(".settings-scroll-body", `settings-tab2 ${tag}`);
+
+            await vndbSection.locator(".settings-token-row button").last().click();
+            await el('.token-guide-body[data-provider="vndb"]').waitFor();
+            await assertNoOverflow(".modal-dialog", `vndb-guide ${tag}`);
+            await esc();
+
+            await bgmSection.locator(".settings-token-row button").last().click();
+            await el('.token-guide-body[data-provider="bangumi"]').waitFor();
+            await assertNoOverflow(".modal-dialog", `bgm-guide ${tag}`);
+            await esc();
+          }
+        }
+      }
+      await p.setViewportSize({ width: 1120, height: 780 });
+      await tab(0);
+      await el("select:has(option[value=dark])").first().selectOption("dark");
+      await el("select:has(option[value=en])").first().selectOption("en");
+
       await check("ratings");
-      console.log("PASS bulk and four modal fetches, loading, tiles, View on, calendar and decimal edits in all themes");
+      console.log("PASS bulk and four modal fetches, loading, tiles, View on, calendar, decimal edits, Bangumi token & token guides in all themes/locales");
       return;
     }
     if (process.env.HYGGER_READING_TEST) {
@@ -2560,7 +2691,16 @@ async function run() {
     await nav(5);await tab(0);
     await click("Import 1.x data…");
     await el(".modal-dialog").getByText(/Imported.*games.json/).waitFor();await click("OK");
-    await tab(2);await click("Verify");assert.equal((await calls("vndb_verify_token_cmd")).length,1);
+    await tab(2);
+    await el('[data-provider="vndb"]').getByRole("button",{name:"Verify",exact:true}).click();
+    assert.equal((await calls("vndb_verify_token_cmd")).length,1);
+    await el('[data-provider="bangumi"] input.settings-token-input').fill("sample-bgm-tok");
+    await el('[data-provider="bangumi"]').getByRole("button",{name:"Verify",exact:true}).click();
+    assert.equal((await calls("bangumi_verify_token_cmd")).length,1);
+    await el('[data-provider="bangumi"]').getByRole("button",{name:"How to get a token?",exact:true}).click();
+    await el('.token-guide-body[data-provider="bangumi"] a.token-guide-link').click();
+    assert.equal((await calls("open_url_cmd")).at(-1).url,"https://next.bgm.tv/demo/access-token/create");
+    await esc();
     await tab(3);await el(".settings-launchers-body").getByText("Add…",{exact:true}).click();await el(".context-menu").getByText("Custom command…").click();
     await el(".modal-dialog").last().waitFor();await click("Cancel");
     await tab(4);await el('[data-component="app"]').getByText("Check now").click();await click("Later");await click("Yes");

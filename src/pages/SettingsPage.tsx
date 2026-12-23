@@ -14,10 +14,14 @@ import { NumberInput } from "../components/NumberInput";
 import { UpdateCards, useToolUpdates } from "../components/ToolUpdates";
 import {
   ColorPickerDialog,
+  ExternalGuideLink,
   HotkeyDialog,
   LauncherDialog,
   LeProfilesDialog,
   MessageDialog,
+  renderRichTemplate,
+  ScopeChip,
+  TokenGuideDialog,
   type MessageDialogState,
 } from "../components/Dialogs";
 import { useI18n } from "../i18n";
@@ -287,6 +291,11 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   const [showToken, setShowToken] = useState(false);
   const [verifyingToken, setVerifyingToken] = useState(false);
   const [tokenErrorMsg, setTokenErrorMsg] = useState("");
+  const [bangumiToken, setBangumiToken] = useState(config.bangumi_token || "");
+  const [showBangumiToken, setShowBangumiToken] = useState(false);
+  const [verifyingBangumiToken, setVerifyingBangumiToken] = useState(false);
+  const [bangumiTokenError, setBangumiTokenError] = useState("");
+  const [tokenGuide, setTokenGuide] = useState<"vndb" | "bangumi" | null>(null);
   const [vndbSearch, setVndbSearch] = useState(config.vndb?.enable_search !== false);
   const [vndbSync, setVndbSync] = useState(Boolean(config.vndb?.enable_list_sync));
   const [syncLabels, setSyncLabels] = useState<number[]>(
@@ -380,6 +389,9 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
 
       const v = cfg.vndb || {};
       setVndbToken(v.api_token || "");
+      setTokenErrorMsg("");
+      setBangumiToken(cfg.bangumi_token || "");
+      setBangumiTokenError("");
       setVndbSearch(v.enable_search !== false);
       setVndbSync(Boolean(v.enable_list_sync));
       setSyncLabels(Array.isArray(v.sync_labels) ? v.sync_labels.map(Number) : []);
@@ -752,6 +764,67 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     }
   };
 
+  // ---- Bangumi token helpers ----
+  const bangumiStatusText = (() => {
+    if (bangumiTokenError) return bangumiTokenError;
+    const user = (config.bangumi_username || "").trim();
+    const nick = (config.bangumi_nickname || "").trim();
+    const savedTok = (config.bangumi_token || "").trim();
+    if ((user || nick) && bangumiToken.trim() && bangumiToken.trim() === savedTok) {
+      if (nick && user && nick !== user) {
+        return fmtTr(tr("Linked Bangumi account: %s (@%s)"), nick, user);
+      }
+      return fmtTr(tr("Linked Bangumi account: @%s"), user || nick);
+    }
+    if (bangumiToken.trim()) {
+      return tr("Token entered \u2014 click Verify to check your Bangumi account.");
+    }
+    return tr("No Bangumi token linked (optional).");
+  })();
+
+  const handleVerifyBangumiToken = async () => {
+    const token = bangumiToken.trim();
+    setBangumiTokenError("");
+    if (!token) {
+      const nextCfg: AppConfig = {
+        ...configRef.current,
+        bangumi_token: "",
+        bangumi_username: "",
+        bangumi_nickname: "",
+      };
+      await onPersistConfig(nextCfg);
+      return;
+    }
+    setVerifyingBangumiToken(true);
+    try {
+      const res = await invoke<{
+        ok?: boolean;
+        username?: string;
+        nickname?: string;
+        error?: string;
+      }>("bangumi_verify_token_cmd", { token });
+      if (res?.ok) {
+        const nextCfg: AppConfig = {
+          ...configRef.current,
+          bangumi_token: token,
+          bangumi_username: res.username || "",
+          bangumi_nickname: res.nickname || "",
+        };
+        await onPersistConfig(nextCfg);
+      } else {
+        const err = res?.error || tr("Verification failed.");
+        setBangumiTokenError(err);
+        setDialog({ title: "Bangumi", message: err, kind: "warning" });
+      }
+    } catch (err) {
+      const msg = String(err);
+      setBangumiTokenError(msg);
+      setDialog({ title: "Bangumi", message: msg, kind: "warning" });
+    } finally {
+      setVerifyingBangumiToken(false);
+    }
+  };
+
   // ---- Launchers helpers ----
   const launchers = config.launchers || [];
   const launchersRef = useRef(launchers);
@@ -971,6 +1044,8 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     const prevVcfg = configRef.current.vndb || {};
     const trimmedToken = vndbToken.trim();
     const tokenChanged = trimmedToken !== (prevVcfg.api_token || "").trim();
+    const trimmedBgmToken = bangumiToken.trim();
+    const bgmTokenChanged = trimmedBgmToken !== (configRef.current.bangumi_token || "").trim();
 
     const nextVndb = {
       ...prevVcfg,
@@ -997,6 +1072,9 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       merge_sessions_gap_minutes: clampMergeGap(mergeSessionsGap),
       auto_fetch_vndb: autoFetchVndb,
       vndb: nextVndb,
+      bangumi_token: trimmedBgmToken,
+      bangumi_username: bgmTokenChanged ? "" : configRef.current.bangumi_username || "",
+      bangumi_nickname: bgmTokenChanged ? "" : configRef.current.bangumi_nickname || "",
       ratings: {
         fetch_vndb_rank: rateVndbRank,
         fetch_bangumi: rateBangumi,
@@ -1818,13 +1896,12 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
           {/* ============ TAB 2: VNDB & RATINGS ============ */}
           {mainTab === 2 && (
             <div className="settings-scroll-body">
-              <div className="settings-field-group">
+              <div className="settings-field-group" data-provider="vndb">
                 <label className="settings-label">{tr("VNDB API token (optional)")}</label>
-                <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+                <div className="row settings-token-row">
                   <input
                     type={showToken ? "text" : "password"}
-                    className="input"
-                    style={{ flex: 1 }}
+                    className="input settings-token-input"
                     value={vndbToken}
                     placeholder={tr("Optional \u2014 paste your personal VNDB token")}
                     onChange={(e) => {
@@ -1851,22 +1928,67 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                   <button
                     type="button"
                     className="btn"
-                    onClick={() =>
-                      setDialog({
-                        title: tr("How to get a VNDB API token?"),
-                        message: tr(
-                          "1. Log in to https://vndb.org and open your profile \u2192 Applications (https://vndb.org/u/tokens)\n2. Click \u201cCreate new token\u201d and give it a label\n3. Tick \u201clistread\u201d (to sync your VNDB library) and optionally \u201clistwrite\u201d (to auto-mark games as Playing)\n4. Copy the token, paste it above, and click Verify",
-                        ),
-                      })
-                    }
+                    onClick={() => setTokenGuide("vndb")}
                   >
-                    {tr("How to get token?")}
+                    {tr("How to get a token?")}
                   </button>
                 </div>
-                <div className="help">{tokenStatusText}</div>
+                <div className="help" data-error={tokenErrorMsg ? "true" : undefined}>
+                  {tokenStatusText}
+                </div>
                 <div className="help">
                   {tr(
                     "Your token is stored locally in config.json and only sent to api.vndb.org. Every feature below is optional and can be toggled on or off independently.",
+                  )}
+                </div>
+              </div>
+
+              <div className="settings-field-group" data-provider="bangumi" style={{ marginTop: 12 }}>
+                <label className="settings-label">{tr("Bangumi access token (optional)")}</label>
+                <div className="row settings-token-row">
+                  <input
+                    type={showBangumiToken ? "text" : "password"}
+                    className="input settings-token-input"
+                    value={bangumiToken}
+                    placeholder={tr("Optional \u2014 paste your Bangumi personal access token")}
+                    onChange={(e) => {
+                      setBangumiToken(e.target.value);
+                      setBangumiTokenError("");
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-pressed={showBangumiToken}
+                    onClick={() => setShowBangumiToken((s) => !s)}
+                  >
+                    {tr("Show")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={verifyingBangumiToken}
+                    onClick={() => void handleVerifyBangumiToken()}
+                  >
+                    {verifyingBangumiToken ? tr("Checking\u2026") : tr("Verify")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setTokenGuide("bangumi")}
+                  >
+                    {tr("How to get a token?")}
+                  </button>
+                </div>
+                <div className="help" data-error={bangumiTokenError ? "true" : undefined}>
+                  {bangumiStatusText}
+                </div>
+                <div className="help">
+                  {renderRichTemplate(
+                    tr(
+                      "Optional \u2014 enables R18 / NSFW visual novel ratings from Bangumi. Only read-only {scope} is needed. Stored locally in config.json and only sent to api.bgm.tv.",
+                    ),
+                    { scope: <ScopeChip>read:user</ScopeChip> },
                   )}
                 </div>
               </div>
@@ -2305,6 +2427,99 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       )}
 
       {dialog && <MessageDialog dialog={dialog} onClose={() => setDialog(null)} />}
+
+      {tokenGuide === "vndb" && (
+        <TokenGuideDialog
+          provider="vndb"
+          title={tr("How to get a VNDB API token?")}
+          steps={[
+            {
+              content: renderRichTemplate(
+                tr("Log in to VNDB and open your token page: {link} (Profile \u2192 Applications)."),
+                { link: <ExternalGuideLink href="https://vndb.org/u/tokens" /> },
+              ),
+            },
+            {
+              content: renderRichTemplate(
+                tr("Click \u201cCreate new token\u201d and give it a label (e.g., {label})."),
+                { label: <ScopeChip>HyggerPresence</ScopeChip> },
+              ),
+            },
+            {
+              content: renderRichTemplate(
+                tr(
+                  "Tick {listread} (to sync your VNDB library) and optionally {listwrite} (to auto-mark games as Playing and edit votes/lists).",
+                ),
+                {
+                  listread: <ScopeChip>listread</ScopeChip>,
+                  listwrite: <ScopeChip>listwrite</ScopeChip>,
+                },
+              ),
+            },
+            {
+              content: tr("Copy the token, paste it into the field above, and click Verify."),
+            },
+          ]}
+          onClose={() => setTokenGuide(null)}
+        />
+      )}
+
+      {tokenGuide === "bangumi" && (
+        <TokenGuideDialog
+          provider="bangumi"
+          title={tr("How to get a Bangumi access token?")}
+          steps={[
+            {
+              content: renderRichTemplate(
+                tr("Log in to Bangumi and open the Personal Access Token page: {link}."),
+                {
+                  link: (
+                    <ExternalGuideLink href="https://next.bgm.tv/demo/access-token/create" />
+                  ),
+                },
+              ),
+            },
+            {
+              content: renderRichTemplate(
+                tr("Enter a name (e.g., {label}) and choose an expiration period (e.g., {days})."),
+                {
+                  label: <ScopeChip>HyggerPresence</ScopeChip>,
+                  days: <ScopeChip>{tr("365 days")}</ScopeChip>,
+                },
+              ),
+            },
+            {
+              content: renderRichTemplate(
+                tr(
+                  "Tick only {read_user} (read-only \u2014 used to verify your account and unlock R18/NSFW game ratings; leave all {write_scopes} scopes unchecked) and click Submit.",
+                ),
+                {
+                  read_user: <ScopeChip>read:user</ScopeChip>,
+                  write_scopes: <ScopeChip>write:*</ScopeChip>,
+                },
+              ),
+            },
+            {
+              content: tr(
+                "Copy the generated token immediately (shown once), paste it into the field above, and click Verify.",
+              ),
+            },
+          ]}
+          tip={renderRichTemplate(
+            tr(
+              "Tip: After saving your token, run {action} (or Force refresh) in Library to backfill any previously N/A R18 titles.",
+            ),
+            {
+              action: (
+                <strong>
+                  {tr("Fetch info & ratings")} {"\u2192"} {tr("Bangumi only")}
+                </strong>
+              ),
+            },
+          )}
+          onClose={() => setTokenGuide(null)}
+        />
+      )}
 
       {showColorPicker && (
         <ColorPickerDialog

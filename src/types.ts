@@ -134,6 +134,7 @@ export interface GameEntry {
   vndb_votes?: string | number;
   bangumi_id?: string;
   bangumi_checked_id?: string;
+  bangumi_checked_authed?: boolean;
   bangumi_url?: string;
   bangumi_rating?: string;
   bangumi_rank?: string;
@@ -474,6 +475,9 @@ export interface AppConfig {
   presence?: PresenceConfig;
   launchers?: LauncherEntry[];
   vndb?: VndbConfig;
+  bangumi_token?: string;
+  bangumi_username?: string;
+  bangumi_nickname?: string;
   ratings?: RatingsConfig;
   screenshot?: ScreenshotConfig;
   texthook?: TextHookConfig;

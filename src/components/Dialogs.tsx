@@ -1190,3 +1190,111 @@ export function LeProfilesDialog({
     </ModalShell>
   );
 }
+
+// ============================================================================
+// Upgraded Token Guide Dialog (VNDB & Bangumi with clickable hyperlinks & chips)
+// ============================================================================
+
+export interface TokenGuideStep {
+  content: React.ReactNode;
+}
+
+export function ExternalGuideLink({
+  href,
+  label,
+}: {
+  href: string;
+  label?: string;
+}) {
+  return (
+    <a
+      href={href}
+      className="token-guide-link"
+      rel="noreferrer"
+      onClick={(e) => {
+        e.preventDefault();
+        void invoke("open_url_cmd", { url: href }).catch(() => {});
+      }}
+    >
+      <span className="token-guide-link-text">{label || href}</span>
+      <span className="token-guide-link-arrow" aria-hidden="true">
+        &#8599;
+      </span>
+    </a>
+  );
+}
+
+export function ScopeChip({ children }: { children: React.ReactNode }) {
+  return <code className="token-scope-chip">{children}</code>;
+}
+
+/** Split a localized template on `{token}` markers and substitute React nodes safely. */
+export function renderRichTemplate(
+  template: string,
+  tokens: Record<string, React.ReactNode>,
+): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const re = /\{(\w+)\}/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(template)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(template.slice(lastIndex, match.index));
+    }
+    const key = match[1];
+    const replacement = tokens[key];
+    parts.push(
+      replacement !== undefined ? (
+        <React.Fragment key={`${key}-${match.index}`}>{replacement}</React.Fragment>
+      ) : (
+        match[0]
+      ),
+    );
+    lastIndex = re.lastIndex;
+  }
+  if (lastIndex < template.length) {
+    parts.push(template.slice(lastIndex));
+  }
+  return parts;
+}
+
+export function TokenGuideDialog({
+  title,
+  provider,
+  subtitle,
+  steps,
+  tip,
+  onClose,
+}: {
+  title: string;
+  provider: "vndb" | "bangumi";
+  subtitle?: string;
+  steps: TokenGuideStep[];
+  tip?: React.ReactNode;
+  onClose: () => void;
+}) {
+  const { tr } = useI18n();
+  return (
+    <ModalShell title={title} width={540} onClose={onClose}>
+      <div className="token-guide-body" data-provider={provider}>
+        {subtitle && <div className="token-guide-subtitle">{subtitle}</div>}
+        <ol className="token-guide-steps">
+          {steps.map((step, idx) => (
+            <li key={idx} className="token-guide-step">
+              <span className="token-guide-badge" aria-hidden="true">
+                {idx + 1}
+              </span>
+              <div className="token-guide-step-content">{step.content}</div>
+            </li>
+          ))}
+        </ol>
+        {tip && <div className="token-guide-tip">{tip}</div>}
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 4 }}>
+          <button type="button" className="btn-primary" onClick={onClose}>
+            {tr("OK")}
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
