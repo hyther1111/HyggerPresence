@@ -158,6 +158,20 @@ function clampMergeGap(val: unknown): number {
   return Math.max(MERGE_GAP_MIN, Math.min(MERGE_GAP_MAX, Math.round(num)));
 }
 
+function normalizeShotPath(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  let s = raw.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function isFullConfigLoaded(cfg: AppConfig | null | undefined): boolean {
+  if (!cfg || typeof cfg !== "object") return false;
+  return "theme" in cfg || "screenshot" in cfg || "templates" in cfg || "presence" in cfg;
+}
+
 function buildTemplatesDraft(config: AppConfig): Record<"Reading" | "Paused" | "Idle", TemplateConfig> {
   const src = config.templates || {};
   return {
@@ -331,13 +345,24 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   const [updateReadyVersion, setUpdateReadyVersion] = useState<string | null>(null);
 
   // ---- Screenshots state ----
-  const [shotPath, setShotPath] = useState(config.screenshot?.path || shotDir || "");
+  const [shotPath, setShotPath] = useState(() => normalizeShotPath(config.screenshot?.path));
   const [shotHotkey, setShotHotkey] = useState(config.screenshot?.hotkey || "");
-  const [shotSound, setShotSound] = useState(config.screenshot?.sound || "");
+  const [shotSound, setShotSound] = useState(() => normalizeShotPath(config.screenshot?.sound));
   const [shotTrim, setShotTrim] = useState(config.screenshot?.trim_bars !== false);
   const [shotCopy, setShotCopy] = useState(Boolean(config.screenshot?.copy_clipboard));
   const [shotHideCursor, setShotHideCursor] = useState(Boolean(config.screenshot?.hide_cursor));
   const [showHotkeyDialog, setShowHotkeyDialog] = useState(false);
+
+  const shotDraftRef = useRef({
+    path: normalizeShotPath(config.screenshot?.path),
+    hotkey: config.screenshot?.hotkey || "",
+    sound: normalizeShotPath(config.screenshot?.sound),
+    trim_bars: config.screenshot?.trim_bars !== false,
+    copy_clipboard: Boolean(config.screenshot?.copy_clipboard),
+    hide_cursor: Boolean(config.screenshot?.hide_cursor),
+  });
+  const shotDirtyRef = useRef(false);
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   // ---- Color picker & generic dialogs & Saved flash ----
   const [showColorPicker, setShowColorPicker] = useState(false);
@@ -348,6 +373,18 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   const hydratedRef = useRef(false);
   const configRef = useRef(config);
   configRef.current = config;
+
+  const enqueuePersistConfig = useCallback(
+    (nextCfg: AppConfig): Promise<void> => {
+      configRef.current = nextCfg;
+      const run = persistQueueRef.current
+        .catch(() => {})
+        .then(() => onPersistConfig(nextCfg));
+      persistQueueRef.current = run;
+      return run;
+    },
+    [onPersistConfig],
+  );
 
   useImperativeHandle(
     ref,
@@ -404,28 +441,59 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       setRateEgs(r.fetch_erogamescape !== false);
 
       const s = cfg.screenshot || {};
-      setShotPath(s.path || shotDir || "");
-      setShotHotkey(s.hotkey || "");
-      setShotSound(s.sound || "");
-      setShotTrim(s.trim_bars !== false);
-      setShotCopy(Boolean(s.copy_clipboard));
-      setShotHideCursor(Boolean(s.hide_cursor));
+      const nextShot = {
+        path: normalizeShotPath(s.path),
+        hotkey: (s.hotkey || "").trim(),
+        sound: normalizeShotPath(s.sound),
+        trim_bars: s.trim_bars !== false,
+        copy_clipboard: Boolean(s.copy_clipboard),
+        hide_cursor: Boolean(s.hide_cursor),
+      };
+      shotDraftRef.current = nextShot;
+      shotDirtyRef.current = false;
+      setShotPath(nextShot.path);
+      setShotHotkey(nextShot.hotkey);
+      setShotSound(nextShot.sound);
+      setShotTrim(nextShot.trim_bars);
+      setShotCopy(nextShot.copy_clipboard);
+      setShotHideCursor(nextShot.hide_cursor);
     },
-    [shotDir],
+    [],
   );
 
   useEffect(() => {
-    if (!hydratedRef.current && config && Object.keys(config).length > 0) {
+    if (!hydratedRef.current && isFullConfigLoaded(config)) {
       hydratedRef.current = true;
       syncFromConfig(config);
+    } else if (hydratedRef.current && !shotDirtyRef.current && config.screenshot) {
+      const s = config.screenshot;
+      const nextShot = {
+        path: normalizeShotPath(s.path),
+        hotkey: (s.hotkey || "").trim(),
+        sound: normalizeShotPath(s.sound),
+        trim_bars: s.trim_bars !== false,
+        copy_clipboard: Boolean(s.copy_clipboard),
+        hide_cursor: Boolean(s.hide_cursor),
+      };
+      const cur = shotDraftRef.current;
+      if (
+        cur.path !== nextShot.path ||
+        cur.hotkey !== nextShot.hotkey ||
+        cur.sound !== nextShot.sound ||
+        cur.trim_bars !== nextShot.trim_bars ||
+        cur.copy_clipboard !== nextShot.copy_clipboard ||
+        cur.hide_cursor !== nextShot.hide_cursor
+      ) {
+        shotDraftRef.current = nextShot;
+        setShotPath(nextShot.path);
+        setShotHotkey(nextShot.hotkey);
+        setShotSound(nextShot.sound);
+        setShotTrim(nextShot.trim_bars);
+        setShotCopy(nextShot.copy_clipboard);
+        setShotHideCursor(nextShot.hide_cursor);
+      }
     }
   }, [config, syncFromConfig]);
-
-  useEffect(() => {
-    if (!shotPath && shotDir) {
-      setShotPath(shotDir);
-    }
-  }, [shotDir, shotPath]);
 
   // Refresh Windows startup shortcut status when Settings tab is opened
   const refreshStartupStatus = useCallback(async () => {
@@ -995,48 +1063,81 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
   };
 
   // ---- Screenshots immediate section updates (`ScreenshotSettingsMixin`) ----
-  const updateShotOption = async (patch: Record<string, unknown>) => {
+  const updateShotOption = async (patch: Partial<typeof shotDraftRef.current>) => {
+    shotDirtyRef.current = true;
+    const merged = {
+      ...shotDraftRef.current,
+      ...patch,
+    };
+    merged.path = normalizeShotPath(merged.path);
+    merged.hotkey = (merged.hotkey || "").trim();
+    merged.sound = normalizeShotPath(merged.sound);
+    shotDraftRef.current = merged;
     const nextCfg: AppConfig = {
       ...configRef.current,
       screenshot: {
         ...(configRef.current.screenshot || {}),
-        ...patch,
+        ...merged,
       },
     };
-    await onPersistConfig(nextCfg);
+    await enqueuePersistConfig(nextCfg);
   };
 
   const pickShotFolder = async () => {
     const folder = await invoke<string | null>("pick_folder_cmd", {
       title: tr("Screenshot folder"),
-      initialDir: shotPath || null,
+      initialDir: normalizeShotPath(shotDraftRef.current.path) || shotDir || null,
     }).catch(() => null);
     if (folder) {
-      setShotPath(folder);
-      await updateShotOption({ path: folder });
+      const clean = normalizeShotPath(folder);
+      setShotPath(clean);
+      await updateShotOption({ path: clean });
     }
+  };
+
+  const resetShotFolder = async () => {
+    setShotPath("");
+    await updateShotOption({ path: "" });
+  };
+
+  const handleOpenShotFolder = async () => {
+    const clean = normalizeShotPath(shotPath);
+    if (clean !== shotPath) {
+      setShotPath(clean);
+    }
+    const persistedPath = normalizeShotPath(configRef.current.screenshot?.path);
+    if (clean !== persistedPath) {
+      await updateShotOption({ path: clean });
+    } else {
+      await persistQueueRef.current.catch(() => {});
+    }
+    await invoke("screenshot_open_folder_cmd", { folder: null }).catch(() => {});
   };
 
   const pickShotSound = async () => {
     const file = await invoke<string | null>("pick_file_cmd", {
       title: tr("Choose a sound"),
-      initialDir: shotSound || null,
+      initialDir: normalizeShotPath(shotDraftRef.current.sound) || null,
       filters: [{ name: tr("Sound files (*.wav)"), pattern: "*.wav" }],
     }).catch(() => null);
     if (file) {
-      setShotSound(file);
-      await updateShotOption({ sound: file });
+      const clean = normalizeShotPath(file);
+      setShotSound(clean);
+      await updateShotOption({ sound: clean });
     }
   };
 
   const applyHotkey = async (spec: string) => {
-    setShotHotkey(spec);
+    const clean = spec.trim();
+    setShotHotkey(clean);
+    shotDraftRef.current = { ...shotDraftRef.current, hotkey: clean };
+    shotDirtyRef.current = true;
     try {
-      await invoke("hotkey_set_cmd", { spec });
+      await invoke("hotkey_set_cmd", { spec: clean });
     } catch {
       // ignore outside Tauri
     }
-    await updateShotOption({ hotkey: spec });
+    await updateShotOption({ hotkey: clean });
   };
 
   // ---- Save All Settings ----
@@ -1046,6 +1147,24 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
     const tokenChanged = trimmedToken !== (prevVcfg.api_token || "").trim();
     const trimmedBgmToken = bangumiToken.trim();
     const bgmTokenChanged = trimmedBgmToken !== (configRef.current.bangumi_token || "").trim();
+
+    const cleanShotPath = normalizeShotPath(shotPath);
+    if (cleanShotPath !== shotPath) {
+      setShotPath(cleanShotPath);
+    }
+    const cleanShotSound = normalizeShotPath(shotSound);
+    if (cleanShotSound !== shotSound) {
+      setShotSound(cleanShotSound);
+    }
+    const nextShot = {
+      path: cleanShotPath,
+      hotkey: shotHotkey.trim(),
+      sound: cleanShotSound,
+      trim_bars: shotTrim,
+      copy_clipboard: shotCopy,
+      hide_cursor: shotHideCursor,
+    };
+    shotDraftRef.current = nextShot;
 
     const nextVndb = {
       ...prevVcfg,
@@ -1101,16 +1220,11 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
       },
       screenshot: {
         ...(configRef.current.screenshot || {}),
-        path: shotPath.trim(),
-        hotkey: shotHotkey,
-        sound: shotSound,
-        trim_bars: shotTrim,
-        copy_clipboard: shotCopy,
-        hide_cursor: shotHideCursor,
+        ...nextShot,
       },
     };
 
-    await onPersistConfig(nextConfig);
+    await enqueuePersistConfig(nextConfig);
     void invoke("set_debug_enabled", { enabled: debugLog }).catch(() => {});
 
     // Sync Windows Startup shortcut if toggled
@@ -1121,7 +1235,7 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
         if (ok && startWindows) {
           const st = await invoke<StartupStatusInfo>("startup_status_cmd");
           if (st.current_exe) {
-            await onPersistConfig({ ...nextConfig, startup_exe: st.current_exe });
+            await enqueuePersistConfig({ ...nextConfig, startup_exe: st.current_exe });
           }
         } else if (!ok) {
           setStartWindows(currentEnabled);
@@ -2236,16 +2350,42 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
           {/* ============ TAB 5: SCREENSHOTS ============ */}
           {mainTab === 5 && (
             <div className="settings-scroll-body">
-              <div className="settings-field-group">
-                <label className="settings-label">{tr("Screenshot folder")}</label>
+              <div className="settings-field-group" data-section="screenshot-folder">
+                <label className="settings-label" htmlFor="shot-folder-input">
+                  {tr("Screenshot folder")}
+                </label>
                 <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
                   <input
+                    id="shot-folder-input"
                     type="text"
                     className="input"
-                    style={{ flex: 1 }}
+                    style={{ flex: 1, minWidth: 0 }}
                     value={shotPath}
-                    onChange={(e) => setShotPath(e.target.value)}
-                    onBlur={() => void updateShotOption({ path: shotPath.trim() })}
+                    placeholder={shotDir || ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      shotDirtyRef.current = true;
+                      shotDraftRef.current = {
+                        ...shotDraftRef.current,
+                        path: normalizeShotPath(val),
+                      };
+                      setShotPath(val);
+                    }}
+                    onBlur={(e) => {
+                      const clean = normalizeShotPath(e.currentTarget.value);
+                      if (clean !== shotPath) {
+                        setShotPath(clean);
+                      }
+                      shotDraftRef.current = { ...shotDraftRef.current, path: clean };
+                      const nextTarget = e.relatedTarget as HTMLElement | null;
+                      if (nextTarget?.closest(".settings-save-bar")) {
+                        return;
+                      }
+                      const persisted = normalizeShotPath(configRef.current.screenshot?.path);
+                      if (clean !== persisted) {
+                        void updateShotOption({ path: clean });
+                      }
+                    }}
                   />
                   <button
                     type="button"
@@ -2257,9 +2397,16 @@ export const SettingsPage = forwardRef<SettingsPageHandle, SettingsPageProps>(fu
                   <button
                     type="button"
                     className="btn"
-                    onClick={() =>
-                      void invoke("screenshot_open_folder_cmd", { folder: null }).catch(() => {})
-                    }
+                    title={tr("Reset to default")}
+                    disabled={!shotPath.trim()}
+                    onClick={() => void resetShotFolder()}
+                  >
+                    {tr("Reset")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleOpenShotFolder()}
                   >
                     {tr("Open folder")}
                   </button>

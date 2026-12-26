@@ -1,6 +1,6 @@
 [package]
 name = "hygger-presence"
-version = "2.4.12"
+version = "2.4.13"
 license = "GPL-3.0-or-later"
 description = "Hygger Presence - Visual Novel Playtime Tracker & Discord Rich Presence"
 authors = ["Hygger Presence"]

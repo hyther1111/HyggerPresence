@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.13 - 2026-12-26
+
+- **Fixed custom Screenshot folder not saving reliably (`Settings → Screenshots`)**:
+  - Removed the forced default-folder snap-back effect so clearing or editing the Screenshot folder path (including paths with spaces, Unicode/CJK characters, or Windows Explorer `"Copy as path"` quotes) works cleanly without reverting to `Pictures\HyggerPresence`, and added a **Reset** button alongside **Browse…** and **Open folder** with the default path shown as a placeholder.
+  - Prevented premature Settings hydration on partial startup config updates and serialized Screenshot option persistence with a synchronous draft snapshot so rapid edits (e.g., typing a custom folder then toggling **Hide cursor** / **Copy to clipboard** / **Trim black bars**, clicking **Save** from any Settings tab, or clicking **Open folder**) can no longer clobber the custom folder or sibling Screenshot settings.
+  - Synchronized `eng.config` with the normalized persisted `config.json` on save, retargeted `ScreenshotWatcher` live to the resolved custom directory (creating it on demand and emitting `screenshots://changed`), and cleared stale gallery search queries when switching folders so **Screenshots** and **Open folder** reflect the new directory immediately without restarting.
+
+Windows x64 `HyggerPresence.exe` SHA-256 is `2BACF5CEE5919CDA5A400D1509A7DEB66D519CC43C44230CF157029309761B88`.
+
 ## 2.4.12 - 2026-12-24
 
 - **Optional Bangumi Personal Access Token & stricter rating matching**: Add an optional read-only Bangumi access token (`read:user`) in **Settings → VNDB & Ratings** (with live account verification via `api.bgm.tv/v0/me` and smart backfill of previously `N/A` R18 titles) to unlock R18/NSFW visual novel ratings directly through `api.bgm.tv/v0`. Bangumi matching now strictly enforces game subjects (`type == 4`), rejects music CDs/OSTs/append discs and low-similarity 1-vote mismatches, and self-heals stale non-game IDs cleanly instead of keeping bogus `10.0 / 1 votes` entries.

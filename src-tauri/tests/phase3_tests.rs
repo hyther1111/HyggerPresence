@@ -12,9 +12,10 @@ use hygger_presence_lib::ratings::{
     score_bgm_candidate,
 };
 use hygger_presence_lib::screenshot::{
-    cached_thumb_in, sanitise, thumb_cache_key, trim_bars, RgbaFrame, ScreenRect, ScreenshotStore,
-    FOLDER_FALLBACK,
+    cached_thumb_in, default_base_dir, sanitise, thumb_cache_key, trim_bars, CaptureOptions,
+    RgbaFrame, ScreenRect, ScreenshotStore, ScreenshotWatcher, FOLDER_FALLBACK,
 };
+use hygger_presence_lib::store;
 use hygger_presence_lib::texthook::installer::sha256_hex;
 use hygger_presence_lib::updater::{
     build_update_command, is_newer, parse_sha256_digest, pick_exe, safe_update_temp_path,
@@ -904,4 +905,114 @@ fn test_engine_phase3_wiring_and_api() {
     assert_eq!(eng.games[0]["image"], "https://custom.cover/keep.jpg");
     assert_eq!(eng.games[0]["vndb_labels"], json!(["Playing"]));
     eng.close();
+}
+
+#[test]
+fn test_screenshot_custom_folder_persistence_unicode_store_watcher_and_siblings() {
+    let dir = test_tempdir();
+    let cfg_path = dir.path().join("config.json");
+
+    // 1. Custom folder with spaces + CJK + surrounding Explorer "Copy as path" quotes
+    let custom_dir = dir.path().join("My VN Shots").join("截圖 テスト");
+    let quoted_custom_dir = format!("  \"{}\"  ", custom_dir.display());
+    let custom_sound = dir.path().join("sounds").join("shutter 音.wav");
+    let quoted_sound = format!("\"{}\"", custom_sound.display());
+
+    let mut cfg = store::load_config_from(&cfg_path);
+    cfg["screenshot"] = json!({
+        "path": quoted_custom_dir,
+        "hotkey": "  Ctrl+Shift+F10  ",
+        "sound": quoted_sound,
+        "trim_bars": false,
+        "copy_clipboard": true,
+        "hide_cursor": true,
+        "screen_hotkey": "F11"
+    });
+    store::save_config_to(&cfg_path, &cfg).unwrap();
+
+    // 2. Full reload from disk: custom folder & every sibling setting round-trip verbatim
+    let reloaded = store::load_config_from(&cfg_path);
+    let expected_path = custom_dir.to_string_lossy().into_owned();
+    let expected_sound = custom_sound.to_string_lossy().into_owned();
+    assert_eq!(reloaded["screenshot"]["path"], expected_path);
+    assert_eq!(reloaded["screenshot"]["hotkey"], "Ctrl+Shift+F10");
+    assert_eq!(reloaded["screenshot"]["sound"], expected_sound);
+    assert_eq!(reloaded["screenshot"]["trim_bars"], false);
+    assert_eq!(reloaded["screenshot"]["copy_clipboard"], true);
+    assert_eq!(reloaded["screenshot"]["hide_cursor"], true);
+    assert!(reloaded["screenshot"].get("screen_hotkey").is_none());
+
+    // 3. CaptureOptions & ScreenshotStore resolve & save screenshots under the custom folder
+    let opts = CaptureOptions::from_config(&reloaded);
+    assert_eq!(opts.base_dir.as_deref(), Some(custom_dir.as_path()));
+    assert!(!opts.trim_bars);
+    assert!(opts.copy_clipboard);
+    assert!(opts.hide_cursor);
+    assert_eq!(opts.sound, expected_sound);
+
+    let resolved_root = ScreenshotStore::resolved_root_for_config(&reloaded);
+    assert_eq!(resolved_root, custom_dir);
+    assert!(custom_dir.is_dir());
+
+    let store_inst = ScreenshotStore::new(opts.base_dir);
+    assert_eq!(store_inst.root(), custom_dir.as_path());
+    let frame = RgbaFrame::new(4, 4, vec![255; 4 * 4 * 4]).unwrap();
+    let when = Local.with_ymd_and_hms(2026, 12, 26, 20, 45, 0).unwrap();
+    let saved_png = store_inst.save(&frame, "終のステラ", Some(when)).unwrap();
+    assert!(saved_png.starts_with(&custom_dir));
+    assert!(saved_png.is_file());
+    let games = store_inst.games_with_shots();
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].folder, "終のステラ");
+    assert_eq!(games[0].count, 1);
+
+    // 4. ScreenshotWatcher retargets live without leaking old watched directories
+    let dir_a = dir.path().join("InitialDir");
+    fs::create_dir_all(&dir_a).unwrap();
+    let watcher = ScreenshotWatcher::start(dir_a.clone(), || {});
+    assert!(watcher.watched_paths().contains(&dir_a));
+    assert!(watcher.set_root(custom_dir.clone()));
+    assert!(!watcher.set_root(custom_dir.clone()));
+    let watched = watcher.watched_paths();
+    assert!(!watched.contains(&dir_a));
+    assert!(watched.contains(&custom_dir));
+    assert!(watched.contains(&custom_dir.join("終のステラ")));
+
+    // 5. Clearing/resetting screenshot.path restores default_base_dir() while keeping sibling settings
+    let mut cleared = reloaded.clone();
+    cleared["screenshot"]["path"] = json!("");
+    store::save_config_to(&cfg_path, &cleared).unwrap();
+    let after_clear = store::load_config_from(&cfg_path);
+    assert_eq!(after_clear["screenshot"]["path"], "");
+    assert_eq!(after_clear["screenshot"]["hotkey"], "Ctrl+Shift+F10");
+    assert_eq!(after_clear["screenshot"]["sound"], expected_sound);
+    assert_eq!(after_clear["screenshot"]["trim_bars"], false);
+    assert_eq!(after_clear["screenshot"]["copy_clipboard"], true);
+    assert_eq!(after_clear["screenshot"]["hide_cursor"], true);
+    assert!(CaptureOptions::from_config(&after_clear).base_dir.is_none());
+    assert_eq!(
+        ScreenshotStore::resolved_root_for_config(&after_clear),
+        default_base_dir()
+    );
+
+    // 6. Section update normalizes custom path and dropping all defaults reloads clean defaults
+    store::update_config_section_in(
+        &cfg_path,
+        "screenshot",
+        &json!({ "path": quoted_custom_dir }),
+    )
+    .unwrap();
+    let after_section = store::load_config_from(&cfg_path);
+    assert_eq!(after_section["screenshot"]["path"], expected_path);
+
+    let mut all_defaults = after_section.clone();
+    all_defaults["screenshot"] = store::default_config()["screenshot"].clone();
+    store::save_config_to(&cfg_path, &all_defaults).unwrap();
+    let after_reset_all = store::load_config_from(&cfg_path);
+    assert_eq!(after_reset_all["screenshot"]["path"], "");
+    assert_eq!(after_reset_all["screenshot"]["hotkey"], "");
+    assert_eq!(after_reset_all["screenshot"]["sound"], "");
+    assert_eq!(after_reset_all["screenshot"]["trim_bars"], true);
+    assert_eq!(after_reset_all["screenshot"]["copy_clipboard"], false);
+    assert_eq!(after_reset_all["screenshot"]["hide_cursor"], false);
 }

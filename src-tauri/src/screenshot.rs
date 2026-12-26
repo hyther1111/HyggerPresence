@@ -353,6 +353,16 @@ impl ScreenshotStore {
         &self.base_dir
     }
 
+    /// Resolve the active screenshot root directory from `config`, creating a
+    /// configured custom folder on demand (falling back to `default_base_dir()`
+    /// only if creation fails). Keeps `ScreenshotStore` and `ScreenshotWatcher`
+    /// 100% consistent.
+    pub fn resolved_root_for_config(config: &serde_json::Value) -> PathBuf {
+        Self::new(CaptureOptions::from_config(config).base_dir)
+            .root()
+            .to_path_buf()
+    }
+
     pub fn folder_for(&self, title: &str) -> PathBuf {
         self.base_dir.join(sanitise(title, FOLDER_FALLBACK))
     }
@@ -1416,12 +1426,28 @@ impl ScreenshotWatcher {
         inst
     }
 
-    pub fn set_root(&self, new_root: PathBuf) {
-        {
+    /// Retarget the watcher to `new_root`, unwatching any stale directories and
+    /// watching `new_root` + up to 40 subfolders without holding locks across I/O.
+    /// Returns `true` when the root path actually changed.
+    pub fn set_root(&self, new_root: PathBuf) -> bool {
+        let changed = {
             let mut r = self.root.lock().unwrap_or_else(|e| e.into_inner());
-            *r = new_root;
-        }
+            if *r == new_root {
+                false
+            } else {
+                *r = new_root;
+                true
+            }
+        };
         self.sync_paths();
+        changed
+    }
+
+    pub fn watched_paths(&self) -> HashSet<PathBuf> {
+        self.watched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn sync_paths(&self) {
@@ -1478,9 +1504,14 @@ impl CaptureOptions {
         let path = opts
             .and_then(|o| o.get("path"))
             .and_then(serde_json::Value::as_str)
-            .map(str::trim)
+            .map(crate::store::normalize_screenshot_path)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let sound = opts
+            .and_then(|o| o.get("sound"))
+            .and_then(serde_json::Value::as_str)
+            .map(crate::store::normalize_screenshot_path)
+            .unwrap_or_default();
         Self {
             base_dir: path,
             trim_bars: opts
@@ -1495,11 +1526,7 @@ impl CaptureOptions {
                 .and_then(|o| o.get("hide_cursor"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
-            sound: opts
-                .and_then(|o| o.get("sound"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            sound,
         }
     }
 }

@@ -119,7 +119,7 @@ npm install
 npm run tauri dev
 ```
 
-To build the standalone single-file executable (`outputs/v2.4.12/HyggerPresence.exe`):
+To build the standalone single-file executable (`outputs/v2.4.13/HyggerPresence.exe`):
 
 ```bash
 npm run build:release

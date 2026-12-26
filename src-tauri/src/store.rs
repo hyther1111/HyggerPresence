@@ -135,6 +135,52 @@ fn sanitize_ui_fields_if_present(ui: &mut Map<String, Value>) {
     }
 }
 
+/// Normalize a user-supplied screenshot folder or sound path:
+/// trims whitespace and strips matching surrounding `"..."` quotes
+/// (e.g. from Windows Explorer's "Copy as path"), while preserving
+/// spaces and Unicode/CJK characters verbatim.
+pub fn normalize_screenshot_path(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = s[1..s.len() - 1].trim();
+    }
+    s.to_string()
+}
+
+fn normalize_screenshot_fields_if_present(shot: &mut Map<String, Value>) {
+    shot.remove("screen_hotkey");
+    if let Some(v) = shot.get("path") {
+        let clean = v
+            .as_str()
+            .map(normalize_screenshot_path)
+            .unwrap_or_default();
+        shot.insert("path".to_string(), Value::String(clean));
+    }
+    if let Some(v) = shot.get("hotkey") {
+        let clean = v.as_str().map(str::trim).unwrap_or("").to_string();
+        shot.insert("hotkey".to_string(), Value::String(clean));
+    }
+    if let Some(v) = shot.get("sound") {
+        let clean = v
+            .as_str()
+            .map(normalize_screenshot_path)
+            .unwrap_or_default();
+        shot.insert("sound".to_string(), Value::String(clean));
+    }
+    if let Some(v) = shot.get("trim_bars") {
+        let b = v.as_bool().unwrap_or(true);
+        shot.insert("trim_bars".to_string(), Value::Bool(b));
+    }
+    if let Some(v) = shot.get("copy_clipboard") {
+        let b = v.as_bool().unwrap_or(false);
+        shot.insert("copy_clipboard".to_string(), Value::Bool(b));
+    }
+    if let Some(v) = shot.get("hide_cursor") {
+        let b = v.as_bool().unwrap_or(false);
+        shot.insert("hide_cursor".to_string(), Value::Bool(b));
+    }
+}
+
 /// Exact default presence options (`hp2/store.py:19-32`).
 pub fn default_presence() -> Value {
     json!({
@@ -535,6 +581,7 @@ fn load_config_base(path: &Path) -> Value {
                 shot.insert("hotkey".to_string(), Value::String(fallback));
             }
             shot.remove("screen_hotkey");
+            normalize_screenshot_fields_if_present(shot);
         }
 
         // Normalize Phase 2 tracking & visual session-merge preferences safely.
@@ -610,6 +657,8 @@ fn update_section(path: &Path, section: &str, values: &Value) -> Result<(), Stri
         }
         if section == "ui" {
             sanitize_ui_fields_if_present(curr_map);
+        } else if section == "screenshot" {
+            normalize_screenshot_fields_if_present(curr_map);
         }
     }
     write_json_atomic(path, &data)
@@ -634,6 +683,9 @@ fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     };
     if let Some(ui_map) = out.get_mut("ui").and_then(Value::as_object_mut) {
         sanitize_ui_fields_if_present(ui_map);
+    }
+    if let Some(shot_map) = out.get_mut("screenshot").and_then(Value::as_object_mut) {
+        normalize_screenshot_fields_if_present(shot_map);
     }
     if let Some(out_map) = out.as_object_mut() {
         if out_map.contains_key("stop_counting_finished_games") {

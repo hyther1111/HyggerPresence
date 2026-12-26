@@ -53,6 +53,10 @@ async function run() {
         ui: location.search === "?missing-font" ? {font_family: "Absent Family"} : {},
         vndb: { api_token: "fixture", enable_search: true, enable_list_sync: Boolean(libEnhance) },
       };
+      try {
+        const persisted = sessionStorage.getItem("__hygger_test_config");
+        if (persisted) config = JSON.parse(persisted);
+      } catch {}
       const auto = tools && location.search === "?auto";
       if (auto) config.updates = {
         app: {check_on_startup:false, auto_update:true},
@@ -594,7 +598,14 @@ async function run() {
             }
           }
           if (cmd === "i18n_set_language_cmd") lang = args.code;
-          if (cmd === "save_config_cmd") config = args.config;
+          if (cmd === "save_config_cmd") {
+            config = args.config;
+            try {
+              if (sessionStorage.getItem("__hygger_persist_config") === "1") {
+                sessionStorage.setItem("__hygger_test_config", JSON.stringify(config));
+              }
+            } catch {}
+          }
           if ((ratings || libEnhance) && cmd === "save_games_cmd") games.splice(0, games.length, ...args.games);
           if (cmd === "ratings_fetch_bulk_cmd") {
             return { results: ratings ? [{ index: 0, info: bangumi }] : [], failed: 0 };
@@ -708,7 +719,7 @@ async function run() {
               load_games_cmd: structuredClone(games),
               startup_enabled_cmd: false,
               startup_status_cmd: { enabled: false, target: "", exists: false, current_exe: "" },
-              app_info: { app_dir: "Fixture", version: "2.4.12" },
+              app_info: { app_dir: "Fixture", version: "2.4.13" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -735,8 +746,12 @@ async function run() {
               stats_delete_sessions_cmd: 2,
               stats_delete_range_cmd: 121,
               stats_delete_range_for_cmd: 13,
+              screenshot_default_dir_cmd: "C:\\Users\\Fixture\\Pictures\\HyggerPresence",
               screenshot_reveal_cmd: true,
-              screenshot_games_cmd: titles.slice(0, 6).map((folder) => ({ folder, count: 64 })),
+              screenshot_open_folder_cmd: true,
+              screenshot_games_cmd: config.screenshot?.path
+                ? [{ folder: "CustomShotGame", count: 3 }]
+                : titles.slice(0, 6).map((folder) => ({ folder, count: 64 })),
               screenshot_list_cmd: shots,
               screenshot_copy_files_cmd: true,
               screenshot_delete_cmd: 1,
@@ -2709,7 +2724,52 @@ async function run() {
     await el(".modal-dialog").getByRole("button",{name:"Save",exact:true}).click();
     assert.match((await calls("hotkey_set_cmd")).at(-1).spec,/F9/i);
     await click("Test");assert.ok((await calls("screenshot_play_sound_cmd")).length);
-    await check("settings actions");console.log("PASS detection toggles, import summary, token, launcher, update skip, hotkey and sound requests");
+    // Regression: custom screenshot folder persistence across Browse, manual edit + sibling toggle + tab switch + Save + reload + ScreenshotsPage + Reset
+    const shotInput = el("#shot-folder-input");
+    const shotSection = el('[data-section="screenshot-folder"]');
+    assert.equal(await shotInput.inputValue(), "");
+    assert.equal(await shotInput.getAttribute("placeholder"), "C:\\Users\\Fixture\\Pictures\\HyggerPresence");
+    assert.equal(await shotSection.getByRole("button", { name: "Reset", exact: true }).isDisabled(), true);
+    await shotSection.getByRole("button", { name: "Browse…", exact: true }).click();
+    await p.waitForTimeout(80);
+    assert.equal(await shotInput.inputValue(), "C:\\Fixture\\GalgameShelf");
+    assert.equal((await calls("save_config_cmd")).at(-1).config.screenshot.path, "C:\\Fixture\\GalgameShelf");
+    const customCjkPath = "D:\\VN Shots\\截圖 テスト";
+    await p.evaluate(() => sessionStorage.setItem("__hygger_persist_config", "1"));
+    await shotInput.fill('  "' + customCjkPath + '"  ');
+    // Immediately click sibling Hide cursor checkbox while input is focused (verifies zero blur/sibling race clobber)
+    await el(".settings-tab-pane").getByText("Hide cursor when taking screenshots", { exact: true }).click();
+    await p.waitForTimeout(80);
+    assert.equal(await shotInput.inputValue(), customCjkPath);
+    // Switch to another Settings tab before clicking Save and verify custom folder persists intact
+    await tab(0);
+    await saveSettings();
+    await p.waitForTimeout(80);
+    const savedShotCfg = (await calls("save_config_cmd")).at(-1).config.screenshot;
+    assert.equal(savedShotCfg.path, customCjkPath);
+    assert.equal(savedShotCfg.hide_cursor, true);
+    // Verify ScreenshotsPage immediately picks up the new folder
+    await nav(3);
+    await el(".shot-folder").filter({ hasText: "CustomShotGame" }).first().waitFor();
+    assert.equal(await el(".shot-folder").first().innerText(), "CustomShotGame\n3 Screenshot(s)");
+    // Full page reload simulating app restart: verify custom folder remains displayed (not reverted to default)
+    await p.reload();
+    await el(".library-table tbody tr").first().waitFor();
+    await nav(5);
+    await tab(5);
+    assert.equal(await el("#shot-folder-input").inputValue(), customCjkPath);
+    assert.equal(await el('[data-section="screenshot-folder"]').getByRole("button", { name: "Reset", exact: true }).isDisabled(), false);
+    await check("settings screenshots custom folder");
+    // Reset back to default and verify input clears cleanly (never snaps back to shotDir)
+    await el('[data-section="screenshot-folder"]').getByRole("button", { name: "Reset", exact: true }).click();
+    await p.waitForTimeout(80);
+    assert.equal(await el("#shot-folder-input").inputValue(), "");
+    assert.equal((await calls("save_config_cmd")).at(-1).config.screenshot.path, "");
+    await p.evaluate(() => {
+      sessionStorage.removeItem("__hygger_persist_config");
+      sessionStorage.removeItem("__hygger_test_config");
+    });
+    await check("settings actions");console.log("PASS detection toggles, import summary, token, launcher, update skip, hotkey, sound and custom screenshot folder requests");
   } catch (e) {
     console.error(errors, await elText(p));
     await save("failure");

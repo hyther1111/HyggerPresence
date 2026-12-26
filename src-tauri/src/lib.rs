@@ -152,6 +152,26 @@ async fn load_config_cmd() -> Result<Value, String> {
     }).await
 }
 
+fn sync_screenshot_runtime(app: &AppHandle, state: &AppState, cfg: &Value) {
+    let spec = cfg
+        .get("screenshot")
+        .and_then(|s| s.get("hotkey"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    state.hotkey_service.set_hotkey_spec(spec);
+    let shot_root = ScreenshotStore::resolved_root_for_config(cfg);
+    let watcher = state
+        .shot_watcher
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(watcher) = watcher {
+        if watcher.set_root(shot_root) {
+            let _ = app.emit("screenshots://changed", json!({}));
+        }
+    }
+}
+
 #[tauri::command]
 async fn save_config_cmd(
     config: Value,
@@ -160,68 +180,60 @@ async fn save_config_cmd(
     blocking(move || {
         let state = app.state::<AppState>();
         let saved = config.clone();
-        let th_sync = state.engine_service.engine.call(move |eng| {
+        let (th_sync, persisted) = state.engine_service.engine.call(move |eng| {
             let config = saved;
             store::save_config(&config)?;
-            let cid = config
+            let persisted = store::load_config();
+            let cid = persisted
                 .get("client_id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
             eng.client_id = cid.clone();
             eng.rpc.set_client_id(cid);
-            if let Some(t) = config.get("templates") {
+            if let Some(t) = persisted.get("templates") {
                 if t.is_object() {
                     eng.templates = t.clone();
                 }
             }
-            if let Some(p) = config.get("presence") {
+            if let Some(p) = persisted.get("presence") {
                 if p.is_object() {
                     eng.opts = p.clone();
                 }
             }
-            if let Some(idle) = config.get("idle_seconds").and_then(Value::as_f64) {
+            if let Some(idle) = persisted.get("idle_seconds").and_then(Value::as_f64) {
                 eng.set_idle_seconds(idle);
             }
-            if let Some(rt) = config.get("record_time").and_then(Value::as_bool) {
+            if let Some(rt) = persisted.get("record_time").and_then(Value::as_bool) {
                 eng.set_record_time(rt);
             }
-            if let Some(stop_fin) = config
+            if let Some(stop_fin) = persisted
                 .get("stop_counting_finished_games")
                 .and_then(Value::as_bool)
             {
                 eng.set_stop_counting_finished_games(stop_fin);
             }
-            if let Some(dbg) = config.get("debug_log").and_then(Value::as_bool) {
+            if let Some(dbg) = persisted.get("debug_log").and_then(Value::as_bool) {
                 core::set_debug_enabled(dbg);
             }
-            ratings::set_runtime_bangumi_token(&store::extract_bangumi_token(&config));
-            eng.config = config.clone();
+            ratings::set_runtime_bangumi_token(&store::extract_bangumi_token(&persisted));
+            eng.config = persisted.clone();
             eng.refresh_active_preview();
             eng.wake_for_new_settings();
-            Ok::<_, String>((eng.status.clone(), eng.effective_record_time(), eng.idle_seconds))
+            Ok::<_, String>((
+                (eng.status.clone(), eng.effective_record_time(), eng.idle_seconds),
+                persisted,
+            ))
         })?;
 
         state
             .texthook
             .on_engine_status_change(th_sync.0.as_deref(), th_sync.1, th_sync.2, 0.0);
 
-        // Sync hotkey & screenshot watcher root with updated config
-        let spec = config
-            .get("screenshot")
-            .and_then(|s| s.get("hotkey"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        state.hotkey_service.set_hotkey_spec(spec);
-        let shot_root = screenshot::CaptureOptions::from_config(&config)
-            .base_dir
-            .unwrap_or_else(screenshot::default_base_dir);
-        let watcher = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(watcher) = watcher {
-            watcher.set_root(shot_root);
-        }
+        // Sync hotkey & screenshot watcher root with updated canonical config
+        sync_screenshot_runtime(&app, &state, &persisted);
         if config.get("texthook").is_some() {
-            let th_settings = TextHookSettings::from_config(&config);
+            let th_settings = TextHookSettings::from_config(&persisted);
             let _ = state.texthook.update_settings(th_settings);
         }
         state.tray.refresh(&app);
@@ -233,16 +245,18 @@ async fn save_config_cmd(
 async fn update_config_section_cmd(section: String, values: Value, app: AppHandle) -> Result<(), String> {
     blocking(move || {
         let state = app.state::<AppState>();
-        state.engine_service.engine.call(move |eng| {
-            store::update_config_section(&section, &values)?;
-            let current = &mut eng.config[&section];
-            if !current.is_object() { *current = json!({}); }
-            if let (Some(dest), Some(patch)) = (current.as_object_mut(), values.as_object()) {
-                dest.extend(patch.clone());
-            }
+        let sec = section.clone();
+        let persisted = state.engine_service.engine.call(move |eng| {
+            store::update_config_section(&sec, &values)?;
+            let persisted = store::load_config();
+            eng.config = persisted.clone();
             ratings::set_runtime_bangumi_token(&store::extract_bangumi_token(&eng.config));
-            Ok(())
-        })
+            Ok::<_, String>(persisted)
+        })?;
+        if section == "screenshot" {
+            sync_screenshot_runtime(&app, &state, &persisted);
+        }
+        Ok(())
     }).await?
 }
 
@@ -596,22 +610,8 @@ fn reload_state_from_disk(
     });
 
     state.bgm_reconcile.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let spec = fresh_cfg
-        .get("screenshot")
-        .and_then(|s| s.get("hotkey"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    state.hotkey_service.set_hotkey_spec(spec);
+    sync_screenshot_runtime(app, state, &fresh_cfg);
     state.tray.refresh(app);
-
-    let watcher = state.shot_watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(watcher) = watcher {
-        watcher.set_root(
-            screenshot::CaptureOptions::from_config(&fresh_cfg)
-                .base_dir
-                .unwrap_or_else(screenshot::default_base_dir),
-        );
-    }
     state.texthook.on_engine_status_change(
         engine_state.status.as_deref(),
         engine_state.record_time && !engine_state.time_suppressed_finished,
@@ -2896,9 +2896,7 @@ pub fn run() {
     }
     core::debug_log("startup: Engine ready");
 
-    let shot_root_init = screenshot::CaptureOptions::from_config(&eng.config)
-        .base_dir
-        .unwrap_or_else(screenshot::default_base_dir);
+    let shot_root_init = ScreenshotStore::resolved_root_for_config(&eng.config);
 
     let engine_service = EngineService::new(eng);
     let engine_service_setup = Arc::clone(&engine_service);

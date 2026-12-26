@@ -88,6 +88,7 @@ export function ScreenshotsPage({ active, config, games, flash }: Props) {
   const error = (e: unknown) => ask({ title: tr("Screenshots"), message: String(e) });
   useEffect(() => {
     open("");
+    search("");
   }, [path]);
   useEffect(() => {
     if (!active) return;
