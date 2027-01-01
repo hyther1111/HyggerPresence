@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("en", "English"),
@@ -85,7 +85,7 @@ pub fn default_locale_dir() -> PathBuf {
 pub struct I18n {
     locale_dir: Mutex<PathBuf>,
     current: Mutex<String>,
-    tables: Mutex<HashMap<String, HashMap<String, String>>>,
+    tables: Mutex<HashMap<String, Arc<HashMap<String, String>>>>,
     use_embedded_fallback: bool,
 }
 
@@ -130,19 +130,19 @@ impl I18n {
             .clone()
     }
 
-    /// Load a single locale JSON file (UTF-8 with optional BOM). Cached until `reload_locales()`.
-    pub fn load_table(&self, code: &str) -> HashMap<String, String> {
+    /// Load a cached locale table handle (O(1) clone, zero full-table allocation on cache hits).
+    fn load_table_arc(&self, code: &str) -> Arc<HashMap<String, String>> {
         {
             let cache = self.tables.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(code) {
-                return existing.clone();
+                return Arc::clone(existing);
             }
         }
 
         let dir = self.locale_dir();
         let path = dir.join(format!("{code}.json"));
         let disk_table = read_locale_file(&path, code);
-        let table = if self.use_embedded_fallback {
+        let table = Arc::new(if self.use_embedded_fallback {
             let mut merged = embedded_locale_table(code);
             for (k, v) in disk_table {
                 if !v.is_empty() {
@@ -152,11 +152,16 @@ impl I18n {
             merged
         } else {
             disk_table
-        };
+        });
 
         let mut cache = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(code.to_string(), table.clone());
+        cache.insert(code.to_string(), Arc::clone(&table));
         table
+    }
+
+    /// Load a single locale JSON file (UTF-8 with optional BOM). Cached until `reload_locales()`.
+    pub fn load_table(&self, code: &str) -> HashMap<String, String> {
+        (*self.load_table_arc(code)).clone()
     }
 
     /// Forget cached tables so edited JSON files on disk are picked up immediately.
@@ -174,7 +179,7 @@ impl I18n {
             "en".to_string()
         };
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = valid.clone();
-        let _ = self.load_table(&valid);
+        let _ = self.load_table_arc(&valid);
         valid
     }
 
@@ -188,7 +193,7 @@ impl I18n {
     /// Translate `text` in the active language, falling back to the English key `text`.
     pub fn tr(&self, text: &str) -> String {
         let lang = self.language();
-        let table = self.load_table(&lang);
+        let table = self.load_table_arc(&lang);
         table
             .get(text)
             .cloned()
@@ -209,7 +214,7 @@ impl I18n {
     pub fn all_sources(&self) -> HashSet<String> {
         let mut sources = HashSet::new();
         for (code, _) in LANGUAGES {
-            for key in self.load_table(code).keys() {
+            for key in self.load_table_arc(code).keys() {
                 sources.insert(key.clone());
             }
         }

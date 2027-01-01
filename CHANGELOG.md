@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.4.14 - 2027-01-02
+
+- **Hardened Windows stability (native heap safety, tray responsiveness & crash diagnostics)**:
+  - Fixed Windows overlapped named-pipe `WriteFile` / `ReadFile` calls in the Discord IPC client (`discord_rpc.rs`) to pass `NULL` (`None`) for `lpNumberOfBytesWritten` / `lpNumberOfBytesRead` and always collect transferred bytes (and drain cancelled I/O) via `GetOverlappedResult`, strictly following Win32 overlapped I/O rules.
+  - Replaced full locale `HashMap` cloning on every `I18n::tr()` call (`i18n.rs`) with `Arc`-cached tables, eliminating thousands of redundant string heap allocations and frees per tray refresh.
+  - Deduplicated system tray icon & tooltip updates (`tray.rs`) so Win32 `CreateIcon` and synchronous `Shell_NotifyIconW` calls on the UI thread only run when the badge state, tooltip text, or tray registration actually changes, preventing long-session UI hangs (`AppHangB1`).
+  - Added a zero-heap-allocation Windows `SetUnhandledExceptionFilter` crash logger (`core.rs`) that appends native exception codes, thread IDs, and basename-only `module+0xoffset` entries to `%APPDATA%\HyggerPresence\crash.log` even if the process heap is damaged.
+- **Statistics UI cleanup**: Removed the duplicate **All time** chip button next to the **Range** dropdown in **Statistics** (the dropdown already includes **All time**).
+
+Windows x64 `HyggerPresence.exe` SHA-256 is `069B6CAF92D757BF0D7517ACF36277A61D0E035D8B4C412662A9A7556B3B555D`.
+
 ## 2.4.13 - 2026-12-26
 
 - **Fixed custom Screenshot folder not saving reliably (`Settings → Screenshots`)**:

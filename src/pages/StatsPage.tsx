@@ -417,9 +417,6 @@ export function StatsPage({ active, config, games, palette, statsRevision, curre
           ))}
           {key === "custom" && <option value="custom">{label}</option>}
         </select>
-        <button className="btn-chip" aria-pressed={key === "all"} onClick={() => setPeriod("all")}>
-          {tr("All time")}
-        </button>
       </div>
       {error && <div role="alert">{error}</div>}
       <div className="kpi-grid">

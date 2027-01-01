@@ -323,8 +323,10 @@ mod win_pipe {
                 ov.hEvent = event;
 
                 let mut written: u32 = 0;
+                // Win32 overlapped I/O requires lpNumberOfBytesWritten = NULL; always
+                // collect the transferred count via GetOverlappedResult.
                 let res = unsafe {
-                    WriteFile(h, Some(&data[offset..]), Some(&mut written), Some(&mut ov))
+                    WriteFile(h, Some(&data[offset..]), None, Some(&mut ov))
                 };
                 if let Err(e) = res {
                     if e.code() == ERROR_IO_PENDING.to_hresult() {
@@ -332,7 +334,8 @@ mod win_pipe {
                         if wait != WAIT_OBJECT_0 {
                             unsafe {
                                 let _ = CancelIoEx(h, Some(&ov));
-                                let _ = WaitForSingleObject(event, u32::MAX);
+                                let mut drained: u32 = 0;
+                                let _ = GetOverlappedResult(h, &ov, &mut drained, true);
                                 let _ = CloseHandle(event);
                             }
                             return Err("Discord IPC write timed out".to_string());
@@ -349,9 +352,11 @@ mod win_pipe {
                         return Err(format!("Discord IPC write failed: {e}"));
                     }
                 } else {
+                    let ok = unsafe { GetOverlappedResult(h, &ov, &mut written, false) };
                     unsafe {
                         let _ = CloseHandle(event);
                     }
+                    ok.map_err(|ge| format!("Discord IPC write failed: {ge}"))?;
                 }
 
                 if written == 0 {
@@ -379,8 +384,10 @@ mod win_pipe {
                 ov.hEvent = event;
 
                 let mut read_n: u32 = 0;
+                // Win32 overlapped I/O requires lpNumberOfBytesRead = NULL; always
+                // collect the transferred count via GetOverlappedResult.
                 let res = unsafe {
-                    ReadFile(h, Some(&mut buf[offset..]), Some(&mut read_n), Some(&mut ov))
+                    ReadFile(h, Some(&mut buf[offset..]), None, Some(&mut ov))
                 };
                 if let Err(e) = res {
                     if e.code() == ERROR_IO_PENDING.to_hresult() {
@@ -388,7 +395,8 @@ mod win_pipe {
                         if wait != WAIT_OBJECT_0 {
                             unsafe {
                                 let _ = CancelIoEx(h, Some(&ov));
-                                let _ = WaitForSingleObject(event, u32::MAX);
+                                let mut drained: u32 = 0;
+                                let _ = GetOverlappedResult(h, &ov, &mut drained, true);
                                 let _ = CloseHandle(event);
                             }
                             return Err("Discord IPC read timed out".to_string());
@@ -405,9 +413,11 @@ mod win_pipe {
                         return Err(format!("Discord IPC read failed: {e}"));
                     }
                 } else {
+                    let ok = unsafe { GetOverlappedResult(h, &ov, &mut read_n, false) };
                     unsafe {
                         let _ = CloseHandle(event);
                     }
+                    ok.map_err(|ge| format!("Discord IPC read failed: {ge}"))?;
                 }
 
                 if read_n == 0 {

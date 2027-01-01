@@ -719,7 +719,7 @@ async function run() {
               load_games_cmd: structuredClone(games),
               startup_enabled_cmd: false,
               startup_status_cmd: { enabled: false, target: "", exists: false, current_exe: "" },
-              app_info: { app_dir: "Fixture", version: "2.4.13" },
+              app_info: { app_dir: "Fixture", version: "2.4.14" },
               data_summary_cmd: { games: 9, sessions: 121 },
               i18n_get_language_cmd: lang,
               i18n_set_language_cmd: lang,
@@ -1141,6 +1141,18 @@ async function run() {
             await check(label + " Detection");
             await nav(2);
             await check(label + " Statistics");
+            // Regression guard (v2.4.14): no duplicate "All time" chip button next to the Range dropdown,
+            // while the dropdown still exposes the "all" ("All time") preset cleanly.
+            assert.equal(
+              await el(".stats-period .btn-chip").count(),
+              0,
+              label + " duplicate All time chip button must stay removed",
+            );
+            assert.equal(
+              await el('.stats-period select.btn-range option[value="all"]').count(),
+              1,
+              label + " Range dropdown must still contain All time option",
+            );
             const kh = await el(".kpi-grid > div").evaluateAll((nodes) =>
               nodes.map((n) => Math.round(n.getBoundingClientRect().height)),
             );

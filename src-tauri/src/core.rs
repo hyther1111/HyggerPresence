@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 // ====================== CONFIG CONSTANTS ======================
 
 /// Match `hp2/core.py:39` (bump on every release to match the GitHub tag).
-pub const APP_VERSION: &str = "2.4.13";
+pub const APP_VERSION: &str = "2.4.14";
 pub const GITHUB_REPO: &str = "hyther1111/HyggerPresence";
 
 pub const DATA_DIR_NAME: &str = "HyggerPresence";
@@ -320,12 +320,205 @@ pub fn write_crash_entry(crash_path: &Path, payload: &str, location: Option<&str
     }
 }
 
-/// Install a process-wide panic hook writing crash diagnostics to `APP_DIR/crash.log`.
+/// Stack-only timestamp used by the heap-free native exception crash logger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeCrashTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+}
+
+/// Format a native Windows SEH crash entry directly into a caller-provided stack buffer
+/// with zero heap allocations (safe even when the NT process heap is corrupted).
+pub fn format_native_crash_entry(
+    buf: &mut [u8],
+    ts: NativeCrashTime,
+    code: u32,
+    addr: usize,
+    tid: u32,
+    module_basename: &str,
+    module_offset: Option<usize>,
+) -> usize {
+    struct StackWriter<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+    impl<'a> std::fmt::Write for StackWriter<'a> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.pos);
+            let n = bytes.len().min(avail);
+            self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+            self.pos += n;
+            Ok(())
+        }
+    }
+    use std::fmt::Write as _;
+    let mut w = StackWriter { buf, pos: 0 };
+    let _ = writeln!(
+        w,
+        "=== NATIVE CRASH {:04}-{:02}-{:02} {:02}:{:02}:{:02} (v{APP_VERSION}) ===",
+        ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
+    );
+    let _ = writeln!(w, "Exception: 0x{code:08X} at 0x{addr:016X} (tid={tid})");
+    match module_offset {
+        Some(off) if !module_basename.is_empty() => {
+            let _ = writeln!(w, "Module: {module_basename}+0x{off:X}");
+        }
+        _ => {
+            let _ = writeln!(w, "Module: <unknown>");
+        }
+    }
+    let _ = writeln!(w);
+    w.pos
+}
+
+#[cfg(windows)]
+mod win_seh {
+    use super::{format_native_crash_entry, NativeCrashTime};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HMODULE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, WriteFile, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
+    use windows::Win32::System::Diagnostics::Debug::{
+        SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+
+    static CRASH_PATH_WIDE: OnceLock<Vec<u16>> = OnceLock::new();
+    static IN_CRASH_HANDLER: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        if IN_CRASH_HANDLER.swap(true, Ordering::AcqRel) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let Some(path_wide) = CRASH_PATH_WIDE.get() else {
+            return EXCEPTION_CONTINUE_SEARCH;
+        };
+
+        let (code, addr) = if !info.is_null() {
+            let rec = (*info).ExceptionRecord;
+            if !rec.is_null() {
+                ((*rec).ExceptionCode.0 as u32, (*rec).ExceptionAddress as usize)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+
+        // Resolve faulting module basename & relative offset using stack buffers only
+        // (zero heap allocations and no full personal directory paths).
+        let mut mod_utf8 = [0u8; 128];
+        let mut mod_len = 0usize;
+        let mut mod_offset: Option<usize> = None;
+        if addr != 0 {
+            let mut hmod = HMODULE::default();
+            let ok = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(addr as *const u16),
+                &mut hmod,
+            )
+            .is_ok();
+            if ok && !hmod.0.is_null() {
+                let base = hmod.0 as usize;
+                if addr >= base {
+                    mod_offset = Some(addr - base);
+                }
+                let mut wpath = [0u16; 260];
+                let n = GetModuleFileNameW(hmod, &mut wpath) as usize;
+                let n = n.min(wpath.len());
+                let mut start = 0usize;
+                for (i, &ch) in wpath[..n].iter().enumerate() {
+                    if ch == b'\\' as u16 || ch == b'/' as u16 {
+                        start = i + 1;
+                    }
+                }
+                for &ch in &wpath[start..n] {
+                    if mod_len >= mod_utf8.len() {
+                        break;
+                    }
+                    mod_utf8[mod_len] = if (0x20..=0x7E).contains(&ch) {
+                        ch as u8
+                    } else {
+                        b'?'
+                    };
+                    mod_len += 1;
+                }
+            }
+        }
+        let mod_name = std::str::from_utf8(&mod_utf8[..mod_len]).unwrap_or("");
+
+        let st = GetLocalTime();
+        let ts = NativeCrashTime {
+            year: st.wYear,
+            month: st.wMonth,
+            day: st.wDay,
+            hour: st.wHour,
+            minute: st.wMinute,
+            second: st.wSecond,
+        };
+        let tid = GetCurrentThreadId();
+
+        let mut out = [0u8; 512];
+        let written_len = format_native_crash_entry(&mut out, ts, code, addr, tid, mod_name, mod_offset);
+
+        if let Ok(h) = CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_APPEND_DATA.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            if h != INVALID_HANDLE_VALUE {
+                let mut written: u32 = 0;
+                let _ = WriteFile(h, Some(&out[..written_len]), Some(&mut written), None);
+                let _ = CloseHandle(h);
+            }
+        }
+
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn install(crash_path: &Path) {
+        let _ = CRASH_PATH_WIDE.get_or_init(|| {
+            crash_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+        unsafe {
+            SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+        }
+    }
+}
+
+/// Install a process-wide panic hook (and Windows SEH filter) writing crash diagnostics to `APP_DIR/crash.log`.
 pub fn install_crash_log() {
     let crash_path = crash_log_file();
     if let Some(parent) = crash_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    #[cfg(windows)]
+    win_seh::install(&crash_path);
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {

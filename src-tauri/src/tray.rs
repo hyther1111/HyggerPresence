@@ -62,10 +62,31 @@ pub struct TrayMenuState {
     pub labels: TrayMenuLabels,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TrayAppliedState {
+    badge_shown: Option<bool>,
+    tooltip: Option<String>,
+}
+
+/// Pure diff check so `TrayController::refresh` skips redundant Win32 `CreateIcon` /
+/// `Shell_NotifyIconW` calls on the UI thread when icon & tooltip are unchanged.
+pub(crate) fn tray_updates_needed(
+    registered: bool,
+    last_badge: Option<bool>,
+    last_tooltip: Option<&str>,
+    show_badge: bool,
+    tooltip: &str,
+) -> (bool, bool) {
+    let need_icon = !registered || last_badge != Some(show_badge);
+    let need_tip = !registered || last_tooltip != Some(tooltip);
+    (need_icon, need_tip)
+}
+
 pub struct TrayController {
     tray: Mutex<Option<TrayIcon>>,
     registered: AtomicBool,
     badge: Mutex<TrayBadgeState>,
+    applied: Mutex<TrayAppliedState>,
     open_seq: AtomicU64,
     last_anchor: Mutex<Option<(i32, i32)>>,
 }
@@ -76,6 +97,7 @@ impl TrayController {
             tray: Mutex::new(None),
             registered: AtomicBool::new(false),
             badge: Mutex::new(TrayBadgeState::default()),
+            applied: Mutex::new(TrayAppliedState::default()),
             open_seq: AtomicU64::new(0),
             last_anchor: Mutex::new(None),
         }
@@ -217,27 +239,8 @@ impl TrayController {
             }
         }
 
-        // Update icon (normal vs red-dot badged)
-        let (rgba, w, h) = if show_badge {
-            badged_app_icon_rgba()
-        } else {
-            base_app_icon_rgba()
-        };
-        match tray.set_icon(Some(Image::new_owned(rgba, w, h))) {
-            Ok(()) => {
-                if !self.registered.swap(true, Ordering::AcqRel) {
-                    crate::core::debug_log(
-                        "Explorer accepted tray icon update (including overflow)",
-                    );
-                }
-            }
-            Err(e) => {
-                self.registered.store(false, Ordering::Release);
-                crate::core::debug_log(&format!("tray icon update failed: {e}"));
-            }
-        }
-
-        // Update tooltip matching `hp2/ui.py:12655-12680`
+        // Build tooltip matching `hp2/ui.py:12655-12680` before deciding whether Win32
+        // Shell_NotifyIconW updates are actually needed on the UI thread.
         let tip = if show_badge && !badge.tooltip.is_empty() {
             format!("Hygger Presence \u{2013} {}", badge.tooltip)
         } else {
@@ -259,7 +262,52 @@ impl TrayController {
             }
             lines.join("\n")
         };
-        let _ = tray.set_tooltip(Some(&tip));
+
+        let (need_icon, need_tip) = {
+            let applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+            tray_updates_needed(
+                self.registered.load(Ordering::Acquire),
+                applied.badge_shown,
+                applied.tooltip.as_deref(),
+                show_badge,
+                &tip,
+            )
+        };
+
+        // Update icon (normal vs red-dot badged) only when changed or recovering registration
+        if need_icon {
+            let (rgba, w, h) = if show_badge {
+                badged_app_icon_rgba()
+            } else {
+                base_app_icon_rgba()
+            };
+            match tray.set_icon(Some(Image::new_owned(rgba, w, h))) {
+                Ok(()) => {
+                    self.applied.lock().unwrap_or_else(|e| e.into_inner()).badge_shown =
+                        Some(show_badge);
+                    if !self.registered.swap(true, Ordering::AcqRel) {
+                        crate::core::debug_log(
+                            "Explorer accepted tray icon update (including overflow)",
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.registered.store(false, Ordering::Release);
+                    *self.applied.lock().unwrap_or_else(|e| e.into_inner()) =
+                        TrayAppliedState::default();
+                    crate::core::debug_log(&format!("tray icon update failed: {e}"));
+                }
+            }
+        }
+
+        // Update tooltip only when changed (avoids redundant synchronous Shell_NotifyIconW calls)
+        if need_tip {
+            if tray.set_tooltip(Some(&tip)).is_ok() {
+                self.applied.lock().unwrap_or_else(|e| e.into_inner()).tooltip = Some(tip);
+            } else {
+                self.applied.lock().unwrap_or_else(|e| e.into_inner()).tooltip = None;
+            }
+        }
     }
 }
 
@@ -766,8 +814,40 @@ fn register_icon(app: &AppHandle, icon: Image<'static>) -> tauri::Result<()> {
 
     tray.set_visible(true)?;
     state.tray.registered.store(true, Ordering::Release);
+    *state.tray.applied.lock().unwrap_or_else(|e| e.into_inner()) = TrayAppliedState {
+        badge_shown: Some(false),
+        tooltip: None,
+    };
     let old = state.tray.tray.lock().unwrap_or_else(|e| e.into_inner()).replace(tray);
     drop(old);
     refresh_async(app);
     Ok(())
+}
+
+#[cfg(test)]
+mod tray_diff_tests {
+    use super::tray_updates_needed;
+
+    #[test]
+    fn skips_redundant_win32_tray_updates_when_unchanged() {
+        assert_eq!(
+            tray_updates_needed(true, Some(false), Some("Hygger Presence\nPresence: ON"), false, "Hygger Presence\nPresence: ON"),
+            (false, false)
+        );
+        // Badge flip triggers icon update only
+        assert_eq!(
+            tray_updates_needed(true, Some(false), Some("tip"), true, "tip"),
+            (true, false)
+        );
+        // Tooltip change triggers tooltip update only
+        assert_eq!(
+            tray_updates_needed(true, Some(false), Some("Presence: ON"), false, "Presence: OFF"),
+            (false, true)
+        );
+        // Unregistered tray forces both updates for recovery
+        assert_eq!(
+            tray_updates_needed(false, Some(false), Some("tip"), false, "tip"),
+            (true, true)
+        );
+    }
 }

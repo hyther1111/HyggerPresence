@@ -142,6 +142,51 @@ fn test_crash_log_entry_and_base_dir_migration() {
     assert!(crash_text.contains("src/main.rs:10:5"));
     assert!(crash_text.contains("frame0"));
 
+    // Stack-only native SEH crash formatter (zero heap allocations, basename-only module)
+    let mut stack_buf = [0u8; 512];
+    let n = core::format_native_crash_entry(
+        &mut stack_buf,
+        core::NativeCrashTime {
+            year: 2027,
+            month: 1,
+            day: 2,
+            hour: 5,
+            minute: 45,
+            second: 12,
+        },
+        0xC000_0005,
+        0x0000_7FFB_7975_633C,
+        17628,
+        "ntdll.dll",
+        Some(0x2633C),
+    );
+    let native_text = std::str::from_utf8(&stack_buf[..n]).unwrap();
+    assert!(native_text.contains("NATIVE CRASH 2027-01-02 05:45:12"));
+    assert!(native_text.contains(&format!("(v{})", core::APP_VERSION)));
+    assert!(native_text.contains("0xC0000005"));
+    assert!(native_text.contains("tid=17628"));
+    assert!(native_text.contains("Module: ntdll.dll+0x2633C"));
+
+    let mut unknown_buf = [0u8; 512];
+    let n2 = core::format_native_crash_entry(
+        &mut unknown_buf,
+        core::NativeCrashTime {
+            year: 2027,
+            month: 1,
+            day: 2,
+            hour: 6,
+            minute: 0,
+            second: 0,
+        },
+        0xC000_0374,
+        0,
+        99,
+        "",
+        None,
+    );
+    let unknown_text = std::str::from_utf8(&unknown_buf[..n2]).unwrap();
+    assert!(unknown_text.contains("Module: <unknown>"));
+
     // Migration from install_dir -> HYGGER_DATA_DIR target
     let install = dir.path().join("install");
     let target = dir.path().join("appdata_override");
