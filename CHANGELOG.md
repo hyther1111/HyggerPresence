@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.15 - 2027-01-02
+
+- **Fixed random `0xC0000005` (`ntdll.dll`) crash caused by Windows legacy `DINPUT.DLL` heap corruption**:
+  - Pinpointed via Windows Page Heap + native crash dump (`DINPUT.DLL+0xFB52`): polling non-XInput controllers via legacy `winmm.dll!joyGetPosEx` in `winapi.rs` caused Windows' legacy DirectInput DLL (`DINPUT.DLL`) to read/write past the end of its own heap buffer during active game sessions, corrupting the process heap and triggering random `ntdll.dll` (`RtlFreeHeap` / `RtlAllocateHeap`) crashes hours later.
+  - Removed `winmm.dll!joyGetPosEx` completely and replaced non-XInput gamepad idle detection with modern Windows Raw Input (`WM_INPUT` + `hid.dll` `HidP_*` with coarse deadzone quantization and hot-plug cleanup) alongside `XInputGetState`, so `DINPUT.DLL` is never loaded into `HyggerPresence.exe`.
+
+Windows x64 `HyggerPresence.exe` SHA-256 is `7B3F0A133866114AB132C177A28B648A8990EE950F47CE8C011BD7E983737796`.
+
 ## 2.4.14 - 2027-01-02
 
 - **Hardened Windows stability (native heap safety, tray responsiveness & crash diagnostics)**:

@@ -1,6 +1,6 @@
 [package]
 name = "hygger-presence"
-version = "2.4.14"
+version = "2.4.15"
 license = "GPL-3.0-or-later"
 description = "Hygger Presence - Visual Novel Playtime Tracker & Discord Rich Presence"
 authors = ["Hygger Presence"]
@@ -65,6 +65,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Ole",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
+    "Win32_Devices_HumanInterfaceDevice",
 ] }
 
 [profile.dev.package.libsqlite3-sys]
